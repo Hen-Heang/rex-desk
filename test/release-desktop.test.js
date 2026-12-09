@@ -88,3 +88,9 @@ test('notes on the command line are only ever notes, never flags', () => {
   assert.throws(() => readArgs(['--notes', '--force']), /ambiguous/, 'a flag-like value without = stops the script');
   assert.throws(() => readArgs(['--republish']), /Unknown option/);
 });
+
+test('a release for the fork\'s own app points each update at the GitHub release that holds the file', () => {
+  const { manifest } = stage({ assetUrl: file => `https://github.com/owner/repo/releases/download/desktop-v0.3.0-build7/${encodeURIComponent(path.basename(file))}` });
+  assert.equal(manifest.platforms['darwin-arm64'].url, 'https://github.com/owner/repo/releases/download/desktop-v0.3.0-build7/Rex%20Desk_0.3.0_aarch64.app.tar.gz');
+  assert.equal(manifest.platforms['win32-x64'].url, 'https://github.com/owner/repo/releases/download/desktop-v0.3.0-build7/Rex%20Desk_0.3.0_x64-setup.exe');
+});

@@ -14,7 +14,7 @@ const installerTypes = /\.(exe|msi|zip|dmg|tar\.gz|deb|AppImage)$/i;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const walk = folder => readdirSync(folder, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? walk(path.join(folder, entry.name)) : [path.join(folder, entry.name)]);
 
-export function stageRelease({ files, out, channel = 'stable', notes = '', baseUrl = downloadsUrl, privateKey, publicKey, now = new Date() }) {
+export function stageRelease({ files, out, channel = 'stable', notes = '', baseUrl = downloadsUrl, privateKey, publicKey, now = new Date(), assetUrl }) {
   if (!channels.includes(channel)) throw new Error(`Channel must be one of: ${channels.join(', ')}.`);
   const found = walk(files).filter(file => installerTypes.test(file));
   const setups = found.filter(file => /-setup\.exe$/i.test(file));
@@ -27,7 +27,7 @@ export function stageRelease({ files, out, channel = 'stable', notes = '', baseU
   const downloads = found.map(file => {
     const name = path.basename(file).replace(/^Rex[ .]Desk/, 'Rex-Desk').replaceAll(' ', '-'), bytes = readFileSync(file);
     copyFileSync(file, path.join(folder, name));
-    const download = { name, url: `${base}/releases/${version}/${name}`, sha256: sha256(bytes), size: bytes.length };
+    const download = { name, url: assetUrl ? assetUrl(file) : `${base}/releases/${version}/${name}`, sha256: sha256(bytes), size: bytes.length };
     const platform = Object.keys(updaters).find(key => name.toLowerCase().endsWith(updaters[key]));
     if (platform) {
       platforms[platform] = { url: download.url, sha256: download.sha256, signature: sign(null, bytes, privateKey).toString('base64') };

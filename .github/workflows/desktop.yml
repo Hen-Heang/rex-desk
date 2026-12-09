@@ -7,6 +7,7 @@ name: Desktop installers
 # bucket (Cloudflare R2 or AWS S3). Installed apps on that channel then update themselves.
 #   beta    test releases; only apps started with REX_UPDATE_CHANNEL=beta take them
 #   stable  everyone
+#   github  this fork's own app (from master; needs the REX_OWN_RELEASE_KEY_PEM secret), no bucket
 #   none    build only, nothing is uploaded
 # Every run also publishes a pre-release in this repository, as before. A tag like desktop-v0.2.2 only builds that pre-release.
 #
@@ -18,10 +19,10 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: "Who gets this build as an update: beta (testers), stable (everyone), none (build only)"
+        description: "Who gets this build as an update: github (this fork's own app), beta (testers), stable (everyone), none (build only)"
         type: choice
-        options: [beta, stable, none]
-        default: beta
+        options: [github, beta, stable, none]
+        default: github
       version:
         description: "Version to build, like 0.3.0. Empty uses the version in desktop/src-tauri/tauri.conf.json"
         required: false
@@ -60,13 +61,13 @@ jobs:
           NOTES_ONLY: ${{ inputs.notes_only }}
         run: |
           if [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then exit 0; fi
-          if [ "$CHANNEL" != "none" ] && [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then echo "::error::Release notes are empty. Write what changed in the notes input."; exit 1; fi
+          if [ "$CHANNEL" != "none" ] && [ "$CHANNEL" != "github" ] && [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then echo "::error::Release notes are empty. Write what changed in the notes input."; exit 1; fi
           if [ "$NOTES_ONLY" = "true" ] && { [ "$CHANNEL" = "none" ] || [ -z "$VERSION" ]; }; then echo "::error::A notes correction needs a channel and the version that channel ships."; exit 1; fi
 
   # Puts new notes on the version a channel already ships: only its latest.json changes, never an installer or another version.
   notes:
     needs: check
-    if: github.event_name == 'workflow_dispatch' && inputs.notes_only && inputs.channel != 'none' && github.ref == 'refs/heads/master'
+    if: github.event_name == 'workflow_dispatch' && inputs.notes_only && inputs.channel != 'none' && inputs.channel != 'github' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     concurrency:
       group: desktop-publish-${{ inputs.channel }}
@@ -213,7 +214,7 @@ jobs:
   publish:
     needs: build
     # Only master ships: a run started from another branch builds, but its code never gets the release key or reaches people.
-    if: github.event_name == 'workflow_dispatch' && inputs.channel != 'none' && github.ref == 'refs/heads/master'
+    if: github.event_name == 'workflow_dispatch' && inputs.channel != 'none' && inputs.channel != 'github' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
@@ -247,15 +248,27 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      # The github channel: this fork's own app reads latest.json from the desktop-updates release, signed with REX_OWN_RELEASE_KEY_PEM.
       - name: Publish a pre-release with both installers
         env:
           GH_TOKEN: ${{ github.token }}
+          OWN_UPDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'github' && github.ref == 'refs/heads/master' }}
+          REX_OWN_RELEASE_KEY_PEM: ${{ secrets.REX_OWN_RELEASE_KEY_PEM }}
+          NOTES: ${{ inputs.notes }}
         run: |
-          version=$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")
+          if [ "$OWN_UPDATE" = "true" ] && [ -z "$REX_OWN_RELEASE_KEY_PEM" ]; then echo "::error::No REX_OWN_RELEASE_KEY_PEM secret, so the fork's app cannot trust this update."; exit 1; fi
+          # GitHub turns a space in an asset's name into a dot; renamed first, the signed links match the uploaded names.
+          find dist -type f -name '* *' | while read -r file; do mv "$file" "$(dirname "$file")/$(basename "$file" | tr ' ' '.')"; done
+          # The checkout is not stamped with the version input; the built installer's name is.
+          version=$(find dist -name '*-setup.exe' | sed -nE 's/.*_([0-9]+\.[0-9]+\.[0-9]+)_x64-setup\.exe$/\1/p' | head -1)
+          [ -n "$version" ] || version=$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then tag="$GITHUB_REF_NAME"; else tag="desktop-v${version}-build${GITHUB_RUN_NUMBER}"; fi
           cat > notes.md <<EOF
           Rex Desk ${version} desktop installers, built from ${GITHUB_SHA::7}.
@@ -268,6 +281,11 @@ jobs:
           EOF
           mapfile -t files < <(find dist -type f -name '*.exe' -o -type f -name '*.msi' -o -type f -name '*.dmg' -o -type f -name '*.zip' -o -type f -name '*.tar.gz' -o -type f -name '*.deb' -o -type f -name '*.AppImage')
           gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Rex Desk ${version} (unsigned build ${GITHUB_RUN_NUMBER})" --notes-file notes.md
+          if [ "$OWN_UPDATE" = "true" ]; then
+            node scripts/release-github.mjs --files dist --tag "$tag" --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/own" --notes="$NOTES"
+            gh release view desktop-updates --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 || gh release create desktop-updates --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Rex Desk updates" --notes "latest.json here tells this fork's own Rex Desk which build to update to."
+            gh release upload desktop-updates "$RUNNER_TEMP/own/stable/latest.json" --repo "$GITHUB_REPOSITORY" --clobber
+          fi
 
   # Installs what was just built on a clean GitHub machine, opens it and checks that its server answers (GET /api/boot on
   # 127.0.0.1:4317). Windows: the .exe and the .msi each upgrade the version people have now (stable latest.json) to this

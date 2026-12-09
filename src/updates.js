@@ -19,6 +19,11 @@ const releaseKeys = ['MCowBQYDK2VwAyEAJmCa3mqqjlD4lVjyGWHafrS3Sye2kdJDtyPJ1WndQt
 ${key}
 -----END PUBLIC KEY-----`));
 export const downloadsUrl = 'https://downloads.rexdesk.dev';
+// The fork's own build takes only this fork's releases, signed with the fork's own key: the upstream release would replace the fork.
+export const ownKeys = ['MCowBQYDK2VwAyEAbHzX8L+Ep0Bh7opyOTDy5PggZS6SiLz+hTDcbsTeslw='].map(key => createPublicKey(`-----BEGIN PUBLIC KEY-----
+${key}
+-----END PUBLIC KEY-----`));
+export const ownManifestUrl = 'https://github.com/Hen-Heang/rex-desk/releases/download/desktop-updates/latest.json';
 const manifestUrl = () => process.env.REX_UPDATE_MANIFEST || `${downloadsUrl}/${process.env.REX_UPDATE_CHANNEL || 'stable'}/latest.json`;
 
 export function newer(candidate, current) {
@@ -72,13 +77,12 @@ nohup "$APP" >/dev/null 2>&1 &
 }
 
 export class Updates {
-  constructor(dataDirectory, { ownBuild = process.env.REX_DESK_OWN_BUILD === '1' && !process.env.REX_UPDATE_MANIFEST, fetcher = fetch, version = process.env.REX_DESK_VERSION, executable = process.env.REX_DESK_EXE, key = releaseKeys, platform = `${process.platform}-${process.arch}`, appImage = appImageOf(), msi = fromMsi } = {}) {
+  constructor(dataDirectory, { ownBuild = process.env.REX_DESK_OWN_BUILD === '1' && !process.env.REX_UPDATE_MANIFEST, fetcher = fetch, version = process.env.REX_DESK_VERSION, executable = process.env.REX_DESK_EXE, key = ownBuild ? ownKeys : releaseKeys, platform = `${process.platform}-${process.arch}`, appImage = appImageOf(), msi = fromMsi } = {}) {
     // On Linux only an AppImage updates itself, and the file to swap is the AppImage, not the program inside its mount.
     if (platform.startsWith('linux')) { executable = appImage || ''; if (!appImage) platform = `${platform}-deb`; }
     if (platform.startsWith('win32') && executable && msi(executable)) platform = `${platform}-msi`;
-    Object.assign(this, { fetcher, version, executable, key, platform, directory: path.join(dataDirectory, 'updates') });
-    // The fork's own build never takes the upstream release: it is signed with a key this app trusts and would replace the fork.
-    this.state = { supported: Boolean(!ownBuild && version && executable && updaters[platform]), current: version || '', stage: 'Beta', checkedAt: '', available: null, ready: false, error: '', installFailed: null };
+    Object.assign(this, { fetcher, version, executable, key, platform, manifestUrl: ownBuild ? () => ownManifestUrl : manifestUrl, directory: path.join(dataDirectory, 'updates') });
+    this.state = { supported: Boolean(version && executable && updaters[platform]), current: version || '', stage: 'Beta', checkedAt: '', available: null, ready: false, error: '', installFailed: null };
     this.state.installFailed = this.lastInstall();
   }
   lastInstall() {
@@ -110,7 +114,7 @@ export class Updates {
     try {
       // Asked with the last answer's ETag: while nothing is new the bucket answers 304 with no body, so checking often is cheap.
       const headers = this.etag && this.state.checkedAt ? { 'If-None-Match': this.etag } : {};
-      const response = await this.fetcher(manifestUrl(), { redirect: 'follow', signal: AbortSignal.timeout(20000), headers });
+      const response = await this.fetcher(this.manifestUrl(), { redirect: 'follow', signal: AbortSignal.timeout(20000), headers });
       if (response.status === 304) { Object.assign(this.state, { checkedAt: new Date().toISOString(), error: '' }); return this.status(); }
       const etag = response.headers?.get?.('etag') || ''; this.etag = '';
       if (response.status === 404) { Object.assign(this.state, { checkedAt: new Date().toISOString(), available: null, error: '' }); return this.status(); }

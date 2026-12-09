@@ -56,7 +56,7 @@ Find the job in the first table, open that file, and search for the name given. 
 
 **Billing.** The desk opens Stripe through `billingCheckout` and `billingPortal` in `src/rexdesk-account.js`. `ui/src/features/settings/tab-backup.tsx` draws the plan. Everything else is in `rex-desk-api`.
 
-**Release.** `.github/workflows/desktop.yml` stamps the version (`desktop/version.mjs`), packs Node and the server (`desktop/stage.mjs`), builds the Tauri app in `desktop/src-tauri/`, tries the installers, and publishes with `scripts/release-desktop.mjs`. Installed apps update through `src/updates.js` and `ui/src/components/update.tsx`. This fork's desktop launcher sets `REX_DESK_OWN_BUILD=1`: its build turns off upstream updates and allows the person's own database without `REX_DESK_OWN_DATABASE`.
+**Release.** `.github/workflows/desktop.yml` stamps the version (`desktop/version.mjs`), packs Node and the server (`desktop/stage.mjs`), builds the Tauri app in `desktop/src-tauri/`, tries the installers, and publishes with `scripts/release-desktop.mjs`. Installed apps update through `src/updates.js` and `ui/src/components/update.tsx`. This fork's desktop launcher sets `REX_DESK_OWN_BUILD=1`: its build skips upstream updates, takes only the fork's own (the `github` channel: `scripts/release-github.mjs` signs them with the `REX_OWN_RELEASE_KEY_PEM` secret into the `desktop-updates` release), and allows the person's own database without `REX_DESK_OWN_DATABASE`.
 
 ## Server: `src/`
 
@@ -298,6 +298,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `scripts/verify.js`: syntax check of every file
 - `scripts/i18n-keys.mjs`: texts with no Khmer yet
 - `scripts/release-desktop.mjs`: publishes the installers
+- `scripts/release-github.mjs`: signs this fork's build for its own app
 - `scripts/try-installers.ps1`, `scripts/try-installers.sh`: try them in CI
 - `scripts/computer-windows.ps1`: Windows worker of `src/computer.js`
 - `scripts/electron-isolation.cjs`: keeps a tested Electron app apart

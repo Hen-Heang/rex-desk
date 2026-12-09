@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { Updates, newer, verifyInstaller } from '../src/updates.js';
+import { Updates, newer, verifyInstaller, ownManifestUrl } from '../src/updates.js';
 import { temporary } from './helpers.js';
 
 const keys = generateKeyPairSync('ed25519');
@@ -345,12 +345,14 @@ test('mac: an app opened from its disk image or a translocated copy is told to m
   assert.equal(calls.length, 0); assert.equal(existsSync(path.join(data, 'updates', 'install-update.json')), false, 'no record, so no false "did not install" later');
 });
 
-test('the fork\'s own build never asks the upstream release server, so an upstream update cannot replace it', async () => {
-  let asked = 0;
-  const own = new Updates(temporary('own-build'), { ownBuild: true, version: '0.1.0', executable: 'C:/Rex Desk/rex-desk.exe', platform: 'win32-x64', fetcher: async () => { asked++; throw new Error('must not be called'); } });
-  assert.equal(own.status().supported, false);
-  await own.check();
-  assert.equal(asked, 0);
-  const upstream = new Updates(temporary('upstream-build'), { ownBuild: false, version: '0.1.0', executable: 'C:/Rex Desk/rex-desk.exe', platform: 'win32-x64' });
-  assert.equal(upstream.status().supported, true);
+test('the fork\'s own build asks only the fork\'s GitHub release and refuses an installer not signed with the fork\'s key', async () => {
+  const asked = [], other = generateKeyPairSync('ed25519'), bytes = Buffer.from('upstream installer');
+  const manifest = { version: '0.2.0', platforms: { 'win32-x64': { url: 'https://example.test/Rex-Desk_0.2.0_x64-setup.exe', sha256: createHash('sha256').update(bytes).digest('hex'), signature: sign(null, bytes, other.privateKey).toString('base64') } } };
+  const fetcher = async url => { asked.push(String(url)); return String(url).endsWith('latest.json') ? new Response(JSON.stringify(manifest)) : new Response(bytes); };
+  const own = new Updates(temporary('own-build'), { ownBuild: true, version: '0.1.0', executable: 'C:/Rex Desk/rex-desk.exe', platform: 'win32-x64', fetcher });
+  assert.equal(own.status().supported, true);
+  const status = await own.check();
+  assert.equal(asked[0], ownManifestUrl);
+  assert.equal(status.ready, false);
+  assert.match(status.error, /not signed/);
 });
