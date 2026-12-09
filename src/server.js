@@ -44,6 +44,7 @@ import { transcribeGemini, transcribeElevenLabs } from './cloud-voice.js';
 import { mintScribeToken } from './cloud-voice-stream.js';
 const missingHeaders = (store, key) => { const why = store.cloud?.files?.why?.(key); return why ? { 'X-Rex-Missing': why.reason, ...(why.detail ? { 'X-Rex-Missing-Detail': encodeURIComponent(why.detail) } : {}) } : {}; };
 const MISSING_SAYS = {
+  'not-paid': ['This file is on another computer.', 'Open it there, or turn on Rex Desk Plus to open files from your other computers here.'],
   off: ['Pictures and files are left out of the cloud backup.', 'Turn them on in Settings, Cloud backup, on the computer that made it, or open it there.'],
   'not-connected': ['Cloud backup is not connected on this computer.', 'Sign in to the same Rex Desk account here, or open it on the computer that made it.'],
   'not-in-backup': ['This file is not in the cloud backup yet.', 'The computer that made it has not backed it up yet. Open it there, or try again later.'],
@@ -1571,6 +1572,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     void desk.rooms.awayTick().catch(error => store.event('', 'away-error', { message: error.message }, true));
     void desk.loopTick().catch(error => store.event('', 'loop-error', { message: error.message }, true));
     void desk.resumeTick().catch(error => store.event('', 'resume-error', { message: error.message }, true));
+    try { desk.storage.hiddenTick(); } catch (error) { store.event('', 'hidden-clean-error', { message: error.message }, true); }
     try { desk.storage.historyTick(); } catch (error) { store.event('', 'history-clean-error', { message: error.message }, true); }
     void desk.schedules.tick().catch(error => store.event('', 'schedule-message-error', { message: error.message }, true));
     if (++ticks % 8 === 0) void desk.findPullRequests();
