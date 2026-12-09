@@ -237,6 +237,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `public/rex-core.js`: Rex Agent's picture
 - `ui/src/components/pick-agents.tsx`: choose agents
 - `ui/src/classic/side.tsx`: which computer an agent works on
+- `ui/src/classic/panes.ts`: the list and side panel shown or hidden; on a phone the side panel is a sheet that starts closed (More, Info opens it)
 - `public/agent-loop.js`: loop with no task source
 - `public/ai-names.js`: AI names
 - `public/ai-logos.js`: AI logos
@@ -253,6 +254,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `public/social-icons.js`: brand icons in the survey
 - `ui/src/components/star.tsx`: GitHub star card
 - `ui/src/components/update.tsx`: update card
+- `ui/src/components/solid-slider.tsx`: see-through window slider
 
 ### Phone
 
@@ -281,7 +283,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `public/layers.js`: which popup is on top
 - `public/boot-watch.js`: notice when the page fails to load
 - `public/theme.js`: theme and text size
-- `public/see-through.js`: see-through window
+- `public/see-through.js`: see-through window value (Windows), shared by `ui/src/components/solid-slider.tsx` in the window bar and Settings
 - `public/win-bar.js`: desktop window bar
 - `public/waterfest-scene.js`: Water Festival scene
 - `public/pin-motion.js`: pin animation

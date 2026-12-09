@@ -1,12 +1,13 @@
 import { RexCore } from '../../classic/av';
 import { AppControl, MoveToChat, SplitCard } from './extras';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../lib/api';
 import { t } from '../../lib/i18n';
 import { FINISHED, FIRST_PAGE, WORKING, answeredItems, attachmentText, mainRun, personalAgent, provider, spokenText, transcript, type ChatEvent, type Step } from '../../lib/chat';
+import { useFollowEnd } from '../../lib/follow-end';
 import { messagesQuery, onPartial, useSnapshot, type LivePart } from '../../lib/query';
 import { markdown } from '../../lib/rich';
 import type { Run, Snapshot } from '../../lib/types';
@@ -24,6 +25,7 @@ import { Terminal } from './activity';
 import { CloneStrip } from './clones';
 import { cloneSlash } from '../../lib/clones';
 import { Viewer } from './viewer';
+import { askConfirm } from '../files/confirm';
 import { ReadAloudButton, VoiceMode, VoiceModeButton, openVoiceSettings, useReadAloud, useSpeakLive, useVoiceMode } from './voice';
 import { Stage } from '../../classic/stage';
 import { usePanes } from '../../classic/panes';
@@ -33,7 +35,6 @@ import { nav } from '../../classic/open';
 
 
 type Outgoing = { text: string; at: string; sent: boolean };
-type Confirm = { text: string; ok: string; run: () => Promise<void> } | null;
 
 const words = (text: string) => spokenText(String(text || '').split(/\n*Attached files \(read them from these paths\):/)[0]).text.replace(/\s+/g, ' ').trim().slice(0, 200);
 const outboxes = new Map<string, Outgoing[]>();
@@ -53,7 +54,6 @@ function Chat({ snap, run }: { snap: Snapshot; run: Run }) {
   const say = useUi(state => state.say);
   const [limit, setLimit] = useState(FIRST_PAGE);
   const [showEarlier, setShowEarlier] = useState(false);
-  const [confirm, setConfirm] = useState<Confirm>(null);
   const setSideTab = useSideTab(state => state.set);
   const sideOn = usePanes(state => state.side), togglePane = usePanes(state => state.toggle);
   const [outbox, setOutbox] = useState<Outgoing[]>(() => outboxes.get(run.id) || []);
@@ -109,6 +109,7 @@ function Chat({ snap, run }: { snap: Snapshot; run: Run }) {
     if (options.localNeedsSetup) { say(t('Open Settings, Local AI, and press Set up: it installs Ollama and a starter model.'), true); return false; }
     const text = `${typed || t('See the attached files.')}${attachmentText(files)}`, picked = options.payload();
     const away: Outgoing = { text, at: new Date().toISOString(), sent: false };
+    toEnd();
     setOutbox(current => [...current, away]);
     try {
       if (voice || WORKING.includes(run.state)) await api(`/runs/${run.id}/say`, { method: 'POST', data: { text, ...picked, ...(voice ? { voice: true } : {}) } });
@@ -120,7 +121,7 @@ function Chat({ snap, run }: { snap: Snapshot; run: Run }) {
     return true;
   }
   const stop = async () => { try { await api(`/runs/${run.id}/stop`, { method: 'POST', data: {} }); await refresh(); } catch (error) { say((error as Error).message, true); } };
-  const fresh = (text: string, ok: string, done: string) => setConfirm({ text, ok, run: async () => { await api(`/runs/${run.id}/fresh`, { method: 'POST', data: {} }); say(done); await refresh(); } });
+  const fresh = async (text: string, ok: string, done: string) => { if (!await askConfirm(text, { ok, danger: false })) return; try { await api(`/runs/${run.id}/fresh`, { method: 'POST', data: {} }); say(done); await refresh(); } catch (error) { say((error as Error).message, true); } };
   const handoff = () => fresh(working ? t('Hand off now? The agent stops, and a new chat starts with your next message and reads a summary of this one.') : t('Hand off to a new chat? The agent starts fresh with your next message and reads a summary of this one.'), t('Hand off'), t('Handed off. Your next message starts a fresh chat.'));
   const unsend = async (sequence: number) => {
     try { const result = await api<{ seen?: boolean }>(`/runs/${run.id}/messages/${sequence}`, { method: 'DELETE' }); say(result.seen ? t('Unsent. The agent had already read it.') : t('Unsent before the agent read it.')); await refresh(); }
@@ -128,7 +129,9 @@ function Chat({ snap, run }: { snap: Snapshot; run: Run }) {
   };
   const commands: Command[] = [
     { name: 'stop', hint: t('Stop the agent'), run: stop },
-    { name: 'clear', hint: t('Fresh start: the agent gets a summary of this chat and starts again'), run: () => fresh(t('Clear this conversation? The agent starts fresh with your next message and reads a summary of what was said. The messages stay on screen.'), t('Clear'), t('Cleared. Your next message starts a fresh session.')) },
+    { name: 'clear', hint: t('Fresh start: the agent gets a summary of this chat and starts again'), run: () => fresh(`${t('Clear conversation?')}
+
+${t('The agent starts fresh and keeps a summary. Messages stay on screen.')}`, t('Clear'), t('Cleared. Your next message starts a fresh session.')) },
     ...(agent && agent.kind !== 'main' ? [{ name: 'loop', hint: t('Check its own tasks now and start on one'), run: async () => { await api(`/specialists/${agent.id}/loop`, { method: 'POST', data: {} }); say(t('Checking its tasks now.')); await refresh(); } }] : []),
     ...(run.main ? [{ name: 'setup', hint: t('Show the setup checklist'), run: () => showSetup() }] : []),
     ...[cloneSlash(snap, { type: 'run', id: run.id }, () => {})].filter(item => item !== null),
@@ -137,23 +140,15 @@ function Chat({ snap, run }: { snap: Snapshot; run: Run }) {
   ];
 
   // The feed: only the messages on screen are drawn (TanStack Virtual), and it follows the newest while you are at the end.
-  const scroller = useRef<HTMLDivElement>(null), content = useRef<HTMLDivElement>(null), stick = useRef(true);
+  const scroller = useRef<HTMLDivElement>(null), content = useRef<HTMLDivElement>(null);
   const [atEnd, setAtEnd] = useState(true);
-  useLayoutEffect(() => {
-    const box = scroller.current, inner = box?.querySelector<HTMLElement>('#feed-inner'); if (!box || !inner) return;
-    const follow = () => { if (stick.current) box.scrollTop = box.scrollHeight; };
-    follow();
-    const watch = new ResizeObserver(follow); watch.observe(inner);
-    return () => watch.disconnect();
-  }, []);
-  const onScroll = () => { const box = scroller.current!; const end = box.scrollHeight - box.scrollTop - box.clientHeight < 80; stick.current = end; if (end !== atEnd) setAtEnd(end); };
-  const toEnd = () => { stick.current = true; setAtEnd(true); const box = scroller.current; if (box) box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' }); };
+  const loading = !messages.data && messages.isPending;
+  const { onScroll, toEnd } = useFollowEnd(scroller, !loading, setAtEnd);
 
   const where = agent?.device || t('the other computer');
   // As the classic: the box names the AI (Claude Code, Codex...), not the agent.
   const aiName = String((run as { model?: string }).model || '').startsWith('local:') ? t('Local AI') : provider(run.provider);
   const placeholder = working ? t`Message ${aiName}…` : t`Message ${aiName}. It picks up where it left off…`;
-  const loading = !messages.data && messages.isPending;
   const head = { title: run.main ? t('Rex Agent') : agent?.name || run.title || name, meta: agent ? '' : `${String(run.model || '').startsWith('local:') ? t('Local AI') : provider(run.provider)}${(run as { branch?: string }).branch ? ` · ${(run as { branch?: string }).branch}` : ''}`,
     chips: run.inApp ? <span className="chip working">{t('In Claude app')}</span> : agent ? (run.stuckStopped && FINISHED.includes(run.state) ? <span className="chip warn">{t('Stopped')}</span> : null) : <span className={`chip ${run.state === 'failed' || run.state === 'interrupted' ? 'bad' : WORKING.includes(run.state) ? 'working' : 'good'}`}>{stateLabel(run)}</span>,
     actions: <>
@@ -162,7 +157,7 @@ function Chat({ snap, run }: { snap: Snapshot; run: Run }) {
       <ReadAloudButton on={reads.on} onClick={reads.toggle} />
       <VoiceModeButton on={voiceMode.on} onClick={() => voiceMode.toggle()} />
       {run.external || run.inApp ? null : <button type="button" className="btn small head-handoff" onClick={handoff} title={t('The agent starts fresh and reads a summary of this chat.')}><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /><path d="M9 14h6M12.5 11.5 15 14l-2.5 2.5" /></svg>{t('Hand off')}</button>}
-      {!(run.external || run.inApp) || agent ? <HeadMore personal={Boolean(agent)} onHandoff={handoff} onAdd={() => void go({ to: '/$section', params: { section: 'rooms' } })} /> : null}
+      {!(run.external || run.inApp) || agent ? <HeadMore personal={Boolean(agent)} side={Boolean(agent)} onHandoff={handoff} onAdd={() => void go({ to: '/$section', params: { section: 'rooms' } })} /> : null}
       {agent ? <>
         <button type="button" className="icon-btn head-add" data-action="chat-to-room" onClick={() => void go({ to: '/$section', params: { section: 'rooms' } })} title={t('Add agents: start a meeting with this agent and others')} aria-label={t('Add agents')}><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M19 8v6M22 11h-6" /></svg></button>{' '}
         {live || run.state === 'waiting' ? <button type="button" className="btn small danger" onClick={() => void stop()}>{t('Stop')}</button> : null}
@@ -205,16 +200,16 @@ function Chat({ snap, run }: { snap: Snapshot; run: Run }) {
       {voiceMode.on ? <VoiceMode chatKey={run.id} runId={run.id} agentWriting={live} onSend={async text => { await send(text, [], true); }} onExit={() => voiceMode.toggle(true)} /> : null}
       <PinFloat chat={pinChat} />
       <Viewer />
-      {confirm ? <ConfirmDialog confirm={confirm} close={() => setConfirm(null)} /> : null}
     </AgentId.Provider></PinChat.Provider>
   );
 }
 
 // The classic "..." in the chat head: lists the head buttons the window is too narrow to show.
 const HANDOFF_ICON = <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /><path d="M9 14h6M12.5 11.5 15 14l-2.5 2.5" /></svg>;
-function HeadMore({ personal, onHandoff, onAdd }: { personal: boolean; onHandoff: () => void; onAdd: () => void }) {
+function HeadMore({ personal, side, onHandoff, onAdd }: { personal: boolean; side: boolean; onHandoff: () => void; onAdd: () => void }) {
   const [open, setOpen] = useState<{ hand: boolean; add: boolean; app: HTMLElement | null; top: number; right: number } | null>(null);
   const button = useRef<HTMLButtonElement>(null);
+  const sideOn = usePanes(state => state.side), toggleSide = usePanes(state => state.toggle);
   const show = () => {
     const hidden = (selector: string) => { const found = document.querySelector(`.head-actions ${selector}`); return Boolean(found) && getComputedStyle(found!).display === 'none'; };
     const at = button.current!.getBoundingClientRect();
@@ -231,6 +226,7 @@ function HeadMore({ personal, onHandoff, onAdd }: { personal: boolean; onHandoff
             {open.hand ? <button type="button" className="m-sheet-item" onClick={() => { setOpen(null); onHandoff(); }}><span className="av sm icon">{HANDOFF_ICON}</span><span className="m-sheet-text"><span>{t('Hand off to a new chat')}</span><small>{t('The agent starts fresh and reads a summary of this chat.')}</small></span></button> : null}
             {open.app ? <button type="button" className="m-sheet-item" onClick={() => { const app = open.app!; setOpen(null); app.click(); }}><span className="av sm icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="2" /><path d="M8 21h8M12 18v3" /></svg></span><span>{t('Continue in Claude app')}</span></button> : null}
             {open.add ? <button type="button" className="m-sheet-item" onClick={() => { setOpen(null); onAdd(); }}><span className="av sm icon"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M19 8v6M22 11h-6" /></svg></span><span className="m-sheet-text"><span>{t('Add agents')}</span><small>{t('Start a meeting with this agent and others.')}</small></span></button> : null}
+            {narrow && side && !sideOn ? <button type="button" className="m-sheet-item" data-action="chat-info" onClick={() => { setOpen(null); toggleSide('side'); }}><span className="av sm icon"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 11v5M12 8h.01" /></svg></span><span>{t('Info')}</span></button> : null}
             <button type="button" className="m-sheet-item" onClick={() => { setOpen(null); openVoiceSettings(); }}><span className="av sm icon"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4" /></svg></span><span>{t('Voice engine and language')}</span></button>
             <button type="button" className="btn m-sheet-close" onClick={() => setOpen(null)}>{t('Close')}</button>
           </div>
@@ -248,21 +244,6 @@ function ContextRing({ run, working }: { run: Run; working: boolean }) {
   const [open, setOpen] = useState(false), panel = useRef<HTMLDivElement>(null);
   useEffect(() => { if (!open) return; const away = (event: PointerEvent) => { if (!panel.current?.contains(event.target as Node) && !(event.target as Element).closest?.('.ring.ctx')) setOpen(false); }; document.addEventListener('pointerdown', away); return () => document.removeEventListener('pointerdown', away); }, [open]);
   return <><button type="button" onClick={() => setOpen(!open)} aria-expanded={open} className={`ring ctx ${share > 0.85 ? 'full' : share > 0.6 ? 'mid' : ''} ${working ? 'busy' : ''}`} title={title} aria-label={title}><svg viewBox="0 0 18 18" width="18" height="18"><circle cx="9" cy="9" r="7" className="ring-bg" /><circle cx="9" cy="9" r="7" className="ring-fill" strokeDasharray={`${(share * round).toFixed(2)} ${round.toFixed(2)}`} transform="rotate(-90 9 9)" /></svg>{used ? <span className="ring-pct">{kilo(used)}</span> : null}</button>{open ? <div className="ctx-panel" id="ctx-panel" ref={panel}><ContextDetail run={run} /></div> : null}</>;
-}
-
-function ConfirmDialog({ confirm, close }: { confirm: NonNullable<Confirm>; close: () => void }) {
-  const say = useUi(state => state.say);
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => { dialog.current?.showModal(); }, []);
-  return (
-    <dialog ref={dialog} className="confirm" onClose={close}>
-      <p>{confirm.text}</p>
-      <div className="actions">
-        <button type="button" className="btn" onClick={close}>{t('Cancel')}</button>
-        <button type="button" className="btn primary" autoFocus onClick={() => { close(); void confirm.run().catch(error => say((error as Error).message, true)); }}>{confirm.ok}</button>
-      </div>
-    </dialog>
-  );
 }
 
 // No main chat yet: say what Rex Agent does and let the first message start it.

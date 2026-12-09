@@ -32,10 +32,11 @@ const partialListeners = new Set<(data: LivePart) => void>();
 export function onPartial(listener: (data: LivePart) => void) { partialListeners.add(listener); return () => { partialListeners.delete(listener); }; }
 
 // The server pings "change" on every edit; the cache refreshes at most a few times a second, and at once after a reconnect.
+// A refused stream (401 or 503 while the desk is still opening, a relay with no desktop) is closed for good by the browser, so it is opened again here.
+// After sleep or a network change the old connection can look open and carry nothing, so it is replaced; the reopen refetches what was missed.
 export function listenForChanges(client: QueryClient) {
   if (typeof EventSource === 'undefined') return () => {};
-  const stream = new EventSource('/api/events');
-  let timer = 0, last = 0;
+  let stream: EventSource, timer = 0, retry = 0, last = 0, wait = 1000, stopped = false;
   const refresh = () => { last = performance.now(); void client.invalidateQueries({ queryKey: ['state'] }); void client.invalidateQueries({ queryKey: ['messages'] }); };
   const onChange = () => {
     const since = performance.now() - last;
@@ -43,11 +44,24 @@ export function listenForChanges(client: QueryClient) {
     clearTimeout(timer);
     timer = window.setTimeout(refresh, Math.max(120, 900 - since));
   };
-  stream.addEventListener('change', onChange);
-  stream.addEventListener('open', refresh);
-  stream.addEventListener('partial', event => {
+  const onPartialEvent = (event: Event) => {
     let data: LivePart; try { data = JSON.parse((event as MessageEvent).data); } catch { return; }
     for (const listener of partialListeners) listener(data);
-  });
-  return () => { clearTimeout(timer); stream.close(); };
+  };
+  const open = () => {
+    stream = new EventSource('/api/events');
+    stream.addEventListener('change', onChange);
+    stream.addEventListener('open', () => { wait = 1000; refresh(); });
+    stream.addEventListener('partial', onPartialEvent);
+    stream.addEventListener('error', () => {
+      if (stopped || stream.readyState !== EventSource.CLOSED) return;
+      clearTimeout(retry); retry = window.setTimeout(open, wait); wait = Math.min(wait * 2, 15_000);
+    });
+  };
+  const reopen = () => { if (stopped) return; clearTimeout(retry); stream.close(); wait = 1000; open(); };
+  let hiddenAt = 0;
+  const onVisible = () => { if (document.hidden) { hiddenAt = Date.now(); return; } if (stream.readyState !== EventSource.OPEN || Date.now() - hiddenAt > 30_000) reopen(); };
+  open();
+  addEventListener('online', reopen); document.addEventListener('visibilitychange', onVisible);
+  return () => { stopped = true; clearTimeout(timer); clearTimeout(retry); stream.close(); removeEventListener('online', reopen); document.removeEventListener('visibilitychange', onVisible); };
 }
