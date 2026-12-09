@@ -38,7 +38,8 @@ export function Profile() {
   }, [open]);
 
   const account = snap.database?.account, who = account?.name || account?.email || snap.account?.email || '';
-  const signedIn = Boolean(who), space = snap.database?.space, paid = space?.paid, free = Boolean(space) && !paid;
+  const database = snap.database, ownDatabase = Boolean(database?.configured && database.url && database.url !== account?.url);
+  const signedIn = Boolean(who), space = ownDatabase ? null : database?.space, paid = space?.paid, free = Boolean(space) && !paid;
   const plan = space ? (paid ? t('Rex Desk Plus') : t('Free')) : '';
   const image = account?.image || '', name = signedIn ? who : t('Sign in to Rex Desk');
   const updateNew = snap.update?.ready || snap.update?.available;

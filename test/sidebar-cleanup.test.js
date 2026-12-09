@@ -78,3 +78,9 @@ test('a search or state filter shows matching agents inside folded teams, and cl
   assert.match(rail, /const folded = \(key: string\) => !\(key\.startsWith\('team-'\) \|\| key\.startsWith\('group-'\) \|\| key === 'agents-away'\) \|\| !filtering \? collapsed\.has\(key\) : false;/, 'a filter opens folded teams without changing the saved folds');
   assert.match(rail, /const shut = collapsed\.has\(key\) && !\(key === 'agents' && filtering\);/);
 });
+
+test('a desk synced to its own database shows no plan and no Upgrade plan in the profile menu', () => {
+  const profile = readFileSync(new URL('../ui/src/classic/profile.tsx', import.meta.url), 'utf8');
+  assert.match(profile, /ownDatabase = Boolean\(database\?\.configured && database\.url && database\.url !== account\?\.url\)/, 'own database: connected to a database that is not the account one');
+  assert.match(profile, /space = ownDatabase \? null : database\?\.space/, 'no plan space, so neither the plan name nor Upgrade plan shows');
+});
