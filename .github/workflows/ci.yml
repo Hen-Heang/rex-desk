@@ -4,7 +4,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [master, dev, release, hotfix]
+    branches: [master, dev, develop, release, hotfix]
 
 permissions:
   contents: read
