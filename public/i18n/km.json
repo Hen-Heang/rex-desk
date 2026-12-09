@@ -3193,5 +3193,13 @@
  "Every chat is already open.": "ការជជែកទាំងអស់បានបើករួចហើយ។",
  "QR code for the ntfy topic": "កូដ QR សម្រាប់ប្រធានបទ ntfy",
  "Clear conversation?": "សម្អាតការសន្ទនា?",
- "The agent starts fresh and keeps a summary. Messages stay on screen.": "ភ្នាក់ងារចាប់ផ្តើមថ្មី ហើយរក្សាសេចក្តីសង្ខេប។ សារនៅលើអេក្រង់ដដែល។"
+ "The agent starts fresh and keeps a summary. Messages stay on screen.": "ភ្នាក់ងារចាប់ផ្តើមថ្មី ហើយរក្សាសេចក្តីសង្ខេប។ សារនៅលើអេក្រង់ដដែល។",
+ "Acceptance criteria": "លក្ខខណ្ឌទទួលយក",
+ "{0} of {1} PASS": "{0} នៃ {1} PASS",
+ "PASS": "PASS",
+ "FAIL": "FAIL",
+ "BLOCKED": "BLOCKED",
+ "NOT TESTED": "NOT TESTED",
+ "Add a criterion: how to tell it works…": "បន្ថែមលក្ខខណ្ឌ៖ របៀបដឹងថាវាដំណើរការ…",
+ "Add an acceptance criterion": "បន្ថែមលក្ខខណ្ឌទទួលយក"
 }

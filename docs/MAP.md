@@ -14,6 +14,7 @@ Find the job in the first table, open that file, and search for the name given. 
 | Playbook steps or their default text | `src/memory.js` `PLAYBOOK_TRACKS`; moves in `src/coordinator.js` `applyStepSignal` |
 | How a change is verified | `src/coordinator.js` `verify`: a command in Settings, else each check in a project's .ax/project.yaml (`src/verify-profile.js`), else the detected one; with none it is NOT TESTED, never passed |
 | Task fields, numbers, or lane order | `src/local-tasks.js`; checks in `src/task-order.js` `orderPlan` |
+| Acceptance criteria (NOT TESTED, PASS, FAIL, BLOCKED) | `src/criteria.js`: `desk_criteria` sets and marks them, PASS needs evidence; `criteriaGate` holds back `finish`, an agent's done and a `criteria` playbook step |
 | Clone limits, folders, or merge back | `src/shadow-clone.js` `ShadowClones` |
 | The message box | `ui/src/components/chat/composer.tsx` |
 | How a message looks | `ui/src/lib/markdown.ts` for text, `ui/src/components/chat/activity.tsx` for steps, `public/chat.css` for style |
@@ -113,6 +114,7 @@ Find the job in the first table, open that file, and search for the name given. 
 
 ### Tasks, projects, and files
 
+- `src/criteria.js`: a task's acceptance criteria and the evidence each PASS needs
 - `src/local-tasks.js`: Rex Desk's own tasks, steps, and lanes
 - `src/task-order.js`: check every task change passes
 - `src/providers.js`: sync from Flow, Morningmate, and other trackers
