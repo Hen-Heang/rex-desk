@@ -84,3 +84,9 @@ test('a desk synced to its own database shows no plan and no Upgrade plan in the
   assert.match(profile, /ownDatabase = Boolean\(database\?\.configured && database\.url && database\.url !== account\?\.url\)/, 'own database: connected to a database that is not the account one');
   assert.match(profile, /space = ownDatabase \? null : database\?\.space/, 'no plan space, so neither the plan name nor Upgrade plan shows');
 });
+
+test('a page opened from Settings, like Devices, stays open: closing Settings does not go back over it', () => {
+  const settings = readFileSync(new URL('../ui/src/classic/settings.tsx', import.meta.url), 'utf8');
+  assert.match(settings, /const close = \(\) => \{ leaving\.current = window\.setTimeout\(/, 'closing waits a moment before going back');
+  assert.match(settings, /const open = \(type: string, id\?: string\) => \{ clearTimeout\(leaving\.current\);/, 'opening a page cancels that step back');
+});
