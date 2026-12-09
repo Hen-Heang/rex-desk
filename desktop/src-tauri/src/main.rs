@@ -448,6 +448,7 @@ fn start_server(runtime: &Runtime) -> std::io::Result<Child> {
     }
     if runtime.bundled {
         command.env("REX_DESK_VERSION", env!("CARGO_PKG_VERSION"));
+        command.env("REX_DESK_OWN_BUILD", "1");
         if let Ok(executable) = std::env::current_exe() {
             command.env("REX_DESK_EXE", executable);
         }

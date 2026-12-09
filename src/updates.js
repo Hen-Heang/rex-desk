@@ -72,12 +72,13 @@ nohup "$APP" >/dev/null 2>&1 &
 }
 
 export class Updates {
-  constructor(dataDirectory, { fetcher = fetch, version = process.env.REX_DESK_VERSION, executable = process.env.REX_DESK_EXE, key = releaseKeys, platform = `${process.platform}-${process.arch}`, appImage = appImageOf(), msi = fromMsi } = {}) {
+  constructor(dataDirectory, { ownBuild = process.env.REX_DESK_OWN_BUILD === '1' && !process.env.REX_UPDATE_MANIFEST, fetcher = fetch, version = process.env.REX_DESK_VERSION, executable = process.env.REX_DESK_EXE, key = releaseKeys, platform = `${process.platform}-${process.arch}`, appImage = appImageOf(), msi = fromMsi } = {}) {
     // On Linux only an AppImage updates itself, and the file to swap is the AppImage, not the program inside its mount.
     if (platform.startsWith('linux')) { executable = appImage || ''; if (!appImage) platform = `${platform}-deb`; }
     if (platform.startsWith('win32') && executable && msi(executable)) platform = `${platform}-msi`;
     Object.assign(this, { fetcher, version, executable, key, platform, directory: path.join(dataDirectory, 'updates') });
-    this.state = { supported: Boolean(version && executable && updaters[platform]), current: version || '', stage: 'Beta', checkedAt: '', available: null, ready: false, error: '', installFailed: null };
+    // The fork's own build never takes the upstream release: it is signed with a key this app trusts and would replace the fork.
+    this.state = { supported: Boolean(!ownBuild && version && executable && updaters[platform]), current: version || '', stage: 'Beta', checkedAt: '', available: null, ready: false, error: '', installFailed: null };
     this.state.installFailed = this.lastInstall();
   }
   lastInstall() {

@@ -90,3 +90,9 @@ test('a page opened from Settings, like Devices, stays open: closing Settings do
   assert.match(settings, /const close = \(\) => \{ leaving\.current = window\.setTimeout\(/, 'closing waits a moment before going back');
   assert.match(settings, /const open = \(type: string, id\?: string\) => \{ clearTimeout\(leaving\.current\);/, 'opening a page cancels that step back');
 });
+
+test('the fork\'s desktop build marks itself, and the server then allows its own database without a start flag', () => {
+  const launcher = readFileSync(new URL('../desktop/src-tauri/src/main.rs', import.meta.url), 'utf8'), server = readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
+  assert.match(launcher, /command\.env\("REX_DESK_OWN_BUILD", "1"\);/);
+  assert.match(server, /ownDatabase = process\.env\.REX_DESK_OWN_DATABASE === '1' \|\| process\.env\.REX_DESK_OWN_BUILD === '1'/);
+});

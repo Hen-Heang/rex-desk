@@ -344,3 +344,13 @@ test('mac: an app opened from its disk image or a translocated copy is told to m
   await assert.rejects(() => updates.install(), /Move Rex Desk into your Applications folder, open it from there, then update\./);
   assert.equal(calls.length, 0); assert.equal(existsSync(path.join(data, 'updates', 'install-update.json')), false, 'no record, so no false "did not install" later');
 });
+
+test('the fork\'s own build never asks the upstream release server, so an upstream update cannot replace it', async () => {
+  let asked = 0;
+  const own = new Updates(temporary('own-build'), { ownBuild: true, version: '0.1.0', executable: 'C:/Rex Desk/rex-desk.exe', platform: 'win32-x64', fetcher: async () => { asked++; throw new Error('must not be called'); } });
+  assert.equal(own.status().supported, false);
+  await own.check();
+  assert.equal(asked, 0);
+  const upstream = new Updates(temporary('upstream-build'), { ownBuild: false, version: '0.1.0', executable: 'C:/Rex Desk/rex-desk.exe', platform: 'win32-x64' });
+  assert.equal(upstream.status().supported, true);
+});
