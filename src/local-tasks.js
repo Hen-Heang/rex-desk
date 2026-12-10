@@ -268,9 +268,10 @@ export class LocalTasks {
     const task = this.get(id), fields = this.fields(input, task);
     if (!fields.title) throw new Error('A task needs a title.');
     this.checkLinks(task, fields);
-    if (fields.status === 'done' && task.status !== 'done' && !force) {
-      const open = [...fields.blockedBy.map(blocker => this.store.get('task', blocker)), ...this.all().filter(item => item.parentTaskId === task.id)].filter(item => item && item.status !== 'done');
+    if (fields.status === 'done' && task.status !== 'done') {
+      const open = force ? [] : [...fields.blockedBy.map(blocker => this.store.get('task', blocker)), ...this.all().filter(item => item.parentTaskId === task.id)].filter(item => item && item.status !== 'done');
       if (open.length) throw new Error(`Still open: ${open.map(item => `#${item.taskNumber} ${item.title}`).join(', ')}. Finish those first, or pass force.`);
+      // force overrides blockers only; unmet acceptance criteria give way to the person alone.
       if (by !== 'you' && criteriaGate({ criteria: fields.criteria })) throw new Error(`${criteriaGate({ criteria: fields.criteria })} Mark them with desk_criteria, or ask the person.`);
     }
     const moving = fields.assignee !== (task.assignee || '');

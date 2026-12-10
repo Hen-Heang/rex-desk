@@ -79,6 +79,7 @@ test('with criteria not all PASS, passing tests are not enough: finish is not re
     assert.equal(done.readyForReview, false); assert.equal(store.get('run', 'run-v').state, 'needs_evidence');
     assert.equal(store.get('run', 'run-v').checks.criteria.notTested, 1);
     assert.throws(() => desk.localTasks.update(task.id, { status: 'done' }, { by: 'Dev' }), /Acceptance criteria not met: c1 NOT TESTED/);
+    assert.throws(() => desk.localTasks.update(task.id, { status: 'done' }, { by: 'Dev', force: true }), /Acceptance criteria not met: c1 NOT TESTED/, 'force passes blockers, not the criteria');
     assert.throws(() => desk.stepByOwner('run-v'), /Acceptance criteria not met/);
     assert.equal(desk.localTasks.update(task.id, { status: 'in_review' }, { by: 'you' }).status, 'in_review', 'other changes still work');
   } finally { await close(); }
