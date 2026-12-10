@@ -211,7 +211,7 @@ This task came from ${manager}. Your last reply of this turn goes back to ${mana
   untouched(task) {
     if (!task.deskTaskId) return false;
     const desk = this.store.get('task', task.deskTaskId); if (!desk) return false;
-    return desk.status === task.deskStatus && ['backlog', 'todo'].includes(desk.status) && String(desk.updatedAt || '') < String(task.startedAt || task.createdAt);
+    return desk.status === task.deskStatus && ['backlog', 'todo'].includes(desk.status) && String(desk.updatedAt || '') <= String(task.startedAt || task.createdAt);
   }
 
   async check(at = Date.now()) {
