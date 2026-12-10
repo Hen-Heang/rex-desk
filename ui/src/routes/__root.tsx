@@ -11,10 +11,12 @@ import { bootMarkup } from '../lib/boot';
 import { useUi } from '../lib/ui-store';
 import { Rail } from '../classic/rail';
 import { usePaneKeys } from '../classic/panes';
+import { useKeyboard } from '../lib/keyboard';
 import { TourGate } from '../classic/tour';
 import { StarCard } from '../components/star';
 import { OverlayHost } from '../components/overlay';
 import { Palette } from '../components/palette';
+import { KeysHelp } from '../components/keys-help';
 import { SyncNote, UpdateCard } from '../components/update';
 import { NoticesHost, toggleNotices } from '../components/notices';
 import { SolidSlider } from '../components/solid-slider';
@@ -66,6 +68,7 @@ const startsOnList = () => matchMedia('(max-width:760px)').matches && !/^#\/(cha
 function SignedIn({ children, path }: { path: string; children?: React.ReactNode }) {
   const toast = useUi(state => state.toast);
   usePaneKeys();
+  useKeyboard(path);
   const [listFirst] = useState(startsOnList);
   const first = useRef(true);
   useEffect(() => { if (first.current) { first.current = false; return; } document.querySelector('.chat-shell')?.classList.remove('show-rail'); }, [path]);
@@ -81,6 +84,7 @@ function SignedIn({ children, path }: { path: string; children?: React.ReactNode
       {document.documentElement.classList.contains('embed') ? null : <StarCard />}
       <OverlayHost />
       <Palette />
+      <KeysHelp />
       <UpdateCard />
       <SyncNote />
       <NoticesHost />

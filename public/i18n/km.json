@@ -3202,5 +3202,17 @@
  "NOT TESTED": "NOT TESTED",
  "Add a criterion: how to tell it works…": "បន្ថែមលក្ខខណ្ឌ៖ របៀបដឹងថាវាដំណើរការ…",
  "Add an acceptance criterion": "បន្ថែមលក្ខខណ្ឌទទួលយក",
- "Rex Desk did not restart to update. Press Update now again, or close Rex Desk and open it again.": "Rex Desk មិនបានចាប់ផ្ដើមឡើងវិញដើម្បីធ្វើបច្ចុប្បន្នភាពទេ។ ចុច ធ្វើបច្ចុប្បន្នភាពឥឡូវ ម្ដងទៀត ឬបិទ Rex Desk ហើយបើកវាម្ដងទៀត។"
+ "Rex Desk did not restart to update. Press Update now again, or close Rex Desk and open it again.": "Rex Desk មិនបានចាប់ផ្ដើមឡើងវិញដើម្បីធ្វើបច្ចុប្បន្នភាពទេ។ ចុច ធ្វើបច្ចុប្បន្នភាពឥឡូវ ម្ដងទៀត ឬបិទ Rex Desk ហើយបើកវាម្ដងទៀត។",
+ "chats": "ការជជែក",
+ "Keyboard shortcuts": "ផ្លូវកាត់ក្ដារចុច",
+ "Put the cursor in the message box": "ដាក់ទស្សន៍ទ្រនិចក្នុងប្រអប់សារ",
+ "Previous or next chat": "ការជជែកមុន ឬបន្ទាប់",
+ "Chat 1 to 9 in the list": "ការជជែកទី 1 ដល់ 9 ក្នុងបញ្ជី",
+ "Back to the last chat": "ត្រឡប់ទៅការជជែកមុន",
+ "Jump to a chat, task or setting": "ទៅការជជែក កិច្ចការ ឬការកំណត់",
+ "Move in a list or menu": "ផ្លាស់ទីក្នុងបញ្ជី ឬម៉ឺនុយ",
+ "Open the picked item": "បើកធាតុដែលបានជ្រើស",
+ "Close, and go back where you were": "បិទ ហើយត្រឡប់ទៅកន្លែងដែលអ្នកនៅ",
+ "This list": "បញ្ជីនេះ",
+ "all shortcuts": "ផ្លូវកាត់ទាំងអស់"
 }
