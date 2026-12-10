@@ -16,7 +16,10 @@ Find the job in the first table, open that file, and search for the name given. 
 | Task fields, numbers, or lane order | `src/local-tasks.js`; checks in `src/task-order.js` `orderPlan` |
 | Acceptance criteria (NOT TESTED, PASS, FAIL, BLOCKED) | `src/criteria.js`: `desk_criteria` sets and marks them, PASS needs evidence; `criteriaGate` holds back `finish`, an agent's done and a `criteria` playbook step |
 | Clone limits, folders, or merge back | `src/shadow-clone.js` `ShadowClones` |
-| The message box | `ui/src/components/chat/composer.tsx` |
+| The message box | `ui/src/components/chat/composer.tsx` (drafts are kept per chat in the tab's session storage) |
+| Live updates in open pages | `src/server.js` `notify` sends `change` on `/api/events` (with the chat's `runId` for a new message); `ui/src/lib/query.ts` `listenForChanges` refetches |
+| Which chat opens on start or reload, and its scroll place | `ui/src/lib/last-chat.ts`; read in `ui/src/routes/index.tsx` and `ui/src/lib/follow-end.ts` |
+| AI accounts showing at once, then checked | `ui/src/classic/tour-ai.tsx` `seedTourAi`, `loadTourAi`; the accounts window in `ui/src/components/accounts.tsx` |
 | How a message looks | `ui/src/lib/markdown.ts` for text, `ui/src/components/chat/activity.tsx` for steps, `public/chat.css` for style |
 | A Settings page | `ui/src/features/settings/dialog.tsx` (frame, autosave) and one `tab-*.tsx` file per tab |
 | Needs you | `ui/src/components/tasks/inbox.tsx`; questions start in `src/coordinator.js` `ask`, `answer` |
@@ -216,6 +219,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 ### Page and chat
 
 - `ui/src/lib/boot.ts` and `FirstDesk` in `ui/src/routes/__root.tsx`: the start screen stays until the desk answers once, never an empty desk or an error
+- `ui/src/lib/last-chat.ts`: the last open chat and its scroll place, kept for the next start
 - `ui/src/lib/markdown.ts`: message text
 - `ui/src/components/chat/activity.tsx`: agent steps, file changes and the terminal
 - `ui/src/components/chat/copy.tsx`: copy button under a reply
@@ -230,7 +234,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `ui/src/components/playbook.tsx`: playbook step row and editor; `ui/src/features/pages/project.tsx`: project page
 - `ui/src/components/notices.tsx`: notifications
 - `ui/src/components/palette.tsx`: Ctrl+K search
-- `ui/src/components/files/window.tsx`: file window in the app
+- `ui/src/components/files/window.tsx`: file window in the app (drawn on the page body, outside the text-size zoom)
 - `ui/src/components/files/window.tsx` (FilesAlone): file window on its own page (/files)
 
 ### Agents

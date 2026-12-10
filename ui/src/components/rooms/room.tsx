@@ -100,7 +100,7 @@ function Room({ snap, room }: { snap: Snapshot; room: AnyRoom }) {
 
   // The feed follows the newest message while you are at the end.
   const scroller = useRef<HTMLDivElement>(null);
-  const { onScroll } = useFollowEnd(scroller, messages.length > 0);
+  const { onScroll } = useFollowEnd(scroller, messages.length > 0, undefined, true);
 
   let previous: AnyMessage = null;
   const quote = (message: AnyMessage) => {
@@ -159,9 +159,9 @@ function Room({ snap, room }: { snap: Snapshot; room: AnyRoom }) {
   }, [agentsPop]);
 
   const actions = <>
-    {room.endedAt ? null : <><button type="button" className="btn small" onClick={() => void end()} title={t('End the meeting. The room and its history stay.')}>{t('End meeting')}</button>{' '}</>}
-    {room.away?.on ? <button type="button" className="btn small away-on" onClick={() => void stopAway()}>{t('Away mode on · Stop')}</button> : <button type="button" className="btn small" onClick={() => awayDialog(room)} title={t('Let the agents keep working while you are away')}>{t('Away mode')}</button>}{' '}
-    {sideOn ? null : <button type="button" className="btn small" onClick={() => togglePane('side')}>{t('Info')}</button>}
+    {room.endedAt ? null : <><button type="button" className="btn small" data-action="room-end" onClick={() => void end()} title={t('End the meeting. The room and its history stay.')}>{t('End meeting')}</button>{' '}</>}
+    {room.away?.on ? <button type="button" className="btn small away-on" data-action="away-stop" onClick={() => void stopAway()}>{t('Away mode on · Stop')}</button> : <button type="button" className="btn small" data-action="away-start" onClick={() => awayDialog(room)} title={t('Let the agents keep working while you are away')}>{t('Away mode')}</button>}{' '}
+    {sideOn ? null : <button type="button" className="btn small" data-action="info-toggle" onClick={() => togglePane('side')} aria-label={t('Info')} title={t('Info')}>{t('Info')}</button>}
   </>;
   const members = sideOn ? null : (
     <div className="members">
