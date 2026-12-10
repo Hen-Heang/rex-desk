@@ -246,7 +246,7 @@ export class Sources {
   async syncConnector(source, module) {
     const fetched = await module.fetchTasks(this.connectorContext, source);
     saveTasks(this.store, source.id, fetched, (task, previous) => ({ ...task, category: previous?.category || '', runId: previous?.runId, deskStatus: previous?.deskStatus || '', deskNote: previous?.deskNote || '',
-      ...(previous?.titleEn && previous.title === task.title ? { titleEn: previous.titleEn } : {}) }));
+      ...(previous?.criteria ? { criteria: previous.criteria } : {}), ...(previous?.titleEn && previous.title === task.title ? { titleEn: previous.titleEn } : {}) }));
     const result = { sourceId: source.id, name: source.name, count: fetched.length, account: 'project key', accounts: [], accountSource: 'the project key', verified: fetched.length, at: now() };
     this.store.put('sync', source.id, result); return result;
   }
@@ -302,7 +302,7 @@ export class Sources {
       const detail = reusable ? Object.fromEntries(['description', 'contentImages', 'contentFiles', 'images', 'files', 'comments', 'url', 'detailLoadedAt'].map(key => [key, previous[key]])) : {};
       return { ...task, ...detail, ...(reusable ? { detailLoaded: true, raw: { ...task.raw, post: previous.raw?.post } } : {}), category: previous?.category || '', runId: previous?.runId,
         deskStatus: previous?.deskStatus || '', deskNote: previous?.deskNote || '', deskStatusAt: previous?.deskStatusAt || '', deskStatusBy: previous?.deskStatusBy || '',
-        ...(previous?.titleEn && previous.title === task.title ? { titleEn: previous.titleEn } : {}) };
+        ...(previous?.criteria ? { criteria: previous.criteria } : {}), ...(previous?.titleEn && previous.title === task.title ? { titleEn: previous.titleEn } : {}) };
     });
     for (const set of statusSets) this.store.put('statuses', `${source.id}:${set.projectId}`, set);
     const people = this.store.get('directory', source.id)?.employees || [];

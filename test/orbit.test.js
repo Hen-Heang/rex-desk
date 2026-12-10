@@ -31,6 +31,10 @@ test('an Orbit goal syncs its open tasks, and a run moves the Orbit status', asy
   assert.equal(orbit.calls[0].url, 'https://orbit.vongpichdaraboth.com/api/mcp'); assert.equal(orbit.calls[0].input.status, 'todo,in_progress,in_review,blocked');
   assert.deepEqual(await desk.sources.updateStatus(task, 'working'), { status: 'in_progress' });
   assert.equal(orbit.tasks[0].status, 'in_progress');
+  const criteria = [{ id: 'c1', text: 'The post is live', status: 'NOT TESTED', evidence: [], note: '' }];
+  store.put('task', task.id, { ...store.get('task', task.id), criteria });
+  await desk.sources.syncSource(source);
+  assert.deepEqual(store.get('task', task.id).criteria, criteria, 'a sync keeps the acceptance criteria');
   await assert.rejects(desk.sources.testOrbit({ ...source }, 'dgm_wrong_key_123'), /refused the key/);
 });
 
