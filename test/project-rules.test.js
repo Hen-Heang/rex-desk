@@ -67,11 +67,15 @@ test('a project kept out of the cloud also keeps its tasks, rooms, room messages
     store.put('task', 't-shop', { id: 't-shop', title: 'Company bug', projectSlug: 'shop' });
     store.put('task', 't-lane', { id: 't-lane', title: 'In the shop agent lane', assignee: 'a1' });
     store.put('task', 't-web', { id: 't-web', title: 'Personal', projectSlug: 'web' });
-    store.put('room', 'room-shop', { id: 'room-shop', name: 'Shop room', members: ['you', 'a1'] });
+    store.put('room', 'room-shop', { id: 'room-shop', name: 'Shop room', members: ['you', 'a1', 'other'] });
     store.put('room', 'room-web', { id: 'room-web', name: 'Web room', members: ['you', 'other'] });
     store.put('roommsg', 'm-shop', { id: 'm-shop', roomId: 'room-shop', text: 'internal requirement' });
     store.put('roommsg', 'm-web', { id: 'm-web', roomId: 'room-web', text: 'hello' });
+    store.put('run', 'r-shop-room', { id: 'r-shop-room', role: 'specialist', specialistId: 'other', roomAgent: 'other', roomOf: 'room-shop', state: 'finished' });
+    store.put('run', 'r-web-room', { id: 'r-web-room', role: 'specialist', specialistId: 'other', roomAgent: 'other', roomOf: 'room-web', state: 'finished' });
+    store.event('r-shop-room', 'agent-text', { text: 'internal requirement, read back' }, true);
     assert.equal(wrote(writes, 'task'), 3, 'before the rule, every task goes up');
+    assert.equal(wrote(writes, 'run'), 2, 'before the rule, both room turns go up');
 
     const memory = desk.memory.directory, files = store.cloud.files;
     files.memoryDirectory = memory;
@@ -85,6 +89,8 @@ test('a project kept out of the cloud also keeps its tasks, rooms, room messages
     desk.projectRules.set('shop', { noCloud: true });
     const deleted = writes.filter(item => /^DELETE FROM rex_records/.test(item.sql)).map(item => `${item.args[1]}/${item.args[2]}`).sort();
     assert.deepEqual(deleted.filter(item => /^(task|room|roommsg)\//.test(item)), ['room/room-shop', 'roommsg/m-shop', 'task/t-lane', 'task/t-shop'], 'what was uploaded before is deleted, and nothing else');
+    assert.deepEqual(deleted.filter(item => /^run\//.test(item)), ['run/r-shop-room'], 'another agent\'s turn in the kept room is deleted too, its other rooms are not');
+    assert.ok(writes.some(item => /^DELETE FROM rex_events/.test(item.sql) && item.args[1] === 'r-shop-room'));
     assert.ok(writes.some(item => /^DELETE FROM rex_files/.test(item.sql) && item.args[1] === 'memory/projects/shop.md%'));
     assert.deepEqual(uploads(), ['memory/playbooks/web.json', 'memory/projects/web.md'], 'its page and playbooks stay here, and so do the lists that name every project');
 
@@ -94,6 +100,10 @@ test('a project kept out of the cloud also keeps its tasks, rooms, room messages
     store.put('task', 't-web', { ...store.get('task', 't-web'), title: 'Personal, renamed' });
     assert.equal(wrote(writes, 'task'), 1, 'only the other project\'s task is written');
     assert.equal(wrote(writes, 'roommsg'), 0);
+    store.put('run', 'r-shop-room', { ...store.get('run', 'r-shop-room'), state: 'running' });
+    store.event('r-shop-room', 'agent-text', { text: 'more internal detail, read back' }, true);
+    assert.equal(wrote(writes, 'run'), 0, 'an ordinary agent\'s turn in the kept room stays here');
+    assert.ok(!writes.some(item => /^INSERT INTO rex_events/.test(item.sql) && item.args.includes('r-shop-room')), 'and so do its replies');
 
     writes.length = 0;
     desk.projectRules.sweep();
@@ -102,6 +112,7 @@ test('a project kept out of the cloud also keeps its tasks, rooms, room messages
     writes.length = 0;
     desk.projectRules.set('shop', { noCloud: false });
     assert.ok(wrote(writes, 'task') >= 2 && wrote(writes, 'room') >= 1 && wrote(writes, 'roommsg') >= 2, 'turned off: its tasks, rooms and messages go back up');
+    assert.ok(writes.some(item => /^INSERT INTO rex_records/.test(item.sql) && item.args[1] === 'run' && item.args[2] === 'r-shop-room'), 'and the room turns too');
     assert.equal(uploads().length, 7, 'and its pages are backed up again');
   } finally { await close(); }
 });

@@ -231,14 +231,15 @@ export class Store extends EventEmitter {
   privateRun(runId) {
     if (!runId) return false;
     const run = this.get('run', runId);
-    return Boolean(run) && (this.privateAgent(run.specialistId) || this.privateAgent(run.roomAgent));
+    return Boolean(run) && (this.privateAgent(run.specialistId) || this.privateAgent(run.roomAgent) || this.privateRoom(run.roomOf));
   }
   backupOff(part) { return this.get('backup', 'parts')?.[part] === false; }
   isPrivate(kind, value) {
     if (!value) return false;
     if (kind === 'mcpauth') return true;
     if (BACKUP_PART[kind] && this.backupOff(BACKUP_PART[kind])) return true;
-    if (kind === 'run') return this.privateAgent(value.specialistId) || this.privateAgent(value.roomAgent);
+    // A room turn holds the whole room's talk, so one cloud-kept member keeps every member's turn there local.
+    if (kind === 'run') return this.privateAgent(value.specialistId) || this.privateAgent(value.roomAgent) || this.privateRoom(value.roomOf);
     if (kind === 'chatcopy' || kind === 'peercmd' || kind === 'chatfile') return this.privateAgent(value.agentId);
     if (kind === 'pin') return Boolean(value.agentId) && this.privateAgent(value.agentId);
     if (kind === 'agentnote' || kind === 'agentnotehist') return value.agentId === 'main' || this.privateAgent(value.agentId);

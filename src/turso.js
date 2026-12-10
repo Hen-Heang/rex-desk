@@ -142,7 +142,7 @@ export class TursoSync {
     if (!this.enabled) return { removed: 0 };
     let removed = 0;
     const drop = (kind, id) => { removed += 1; this.enqueue('DELETE FROM rex_records WHERE workspace=? AND kind=? AND id=?', [this.workspace, kind, id]); if (SHARED.has(kind)) this.enqueue('DELETE FROM rex_shared WHERE (workspace=? OR workspace IS NULL) AND kind=? AND id=?', [this.workspace, kind, id]); };
-    const runs = this.store.list('run').filter(run => run.specialistId === agentId || run.roomAgent === agentId), runIds = new Set(runs.map(run => run.id));
+    const runs = this.agentRuns(agentId), runIds = new Set(runs.map(run => run.id));
     this.store.transaction(() => {
       for (const kind of ['chatcopy', 'peercmd', 'chatfile']) for (const item of this.store.list(kind)) if (item.agentId === agentId) drop(kind, item.id);
       for (const kind of ['interaction', 'artifact']) for (const item of this.store.list(kind)) if (runIds.has(item.runId)) drop(kind, item.id);
@@ -206,10 +206,14 @@ export class TursoSync {
     this.store.transaction(() => { for (const kind of TursoSync.PROJECT_KINDS) for (const item of this.store.list(kind)) if (!this.store.isPrivate(kind, item)) { this.record(kind, item.id, item); sent += 1; } });
     this.schedule(); void this.files.run?.(); return { sent };
   }
+  agentRuns(agentId) {
+    const rooms = new Set(this.store.list('room').filter(room => (room.members || []).includes(agentId)).map(room => room.id));
+    return this.store.list('run').filter(run => run.specialistId === agentId || run.roomAgent === agentId || rooms.has(run.roomOf));
+  }
   restoreAgent(agentId) {
     if (!this.enabled) return { sent: 0 };
     let sent = 0;
-    const runs = this.store.list('run').filter(run => run.specialistId === agentId || run.roomAgent === agentId), runIds = new Set(runs.map(run => run.id));
+    const runs = this.agentRuns(agentId), runIds = new Set(runs.map(run => run.id));
     this.store.transaction(() => {
       for (const run of runs) { this.record('run', run.id, run); sent += 1; for (const row of this.store.db.prepare('SELECT * FROM events WHERE run_id=? ORDER BY sequence').all(run.id)) this.event(row); }
       for (const kind of ['chatcopy', 'peercmd', 'chatfile']) for (const item of this.store.list(kind)) if (item.agentId === agentId) { this.record(kind, item.id, item); sent += 1; }
