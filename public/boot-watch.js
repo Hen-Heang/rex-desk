@@ -4,7 +4,7 @@
   // Runs before the page loads its words, and while the server is away, so the texts are inline in both languages.
   let km = false; try { km = (localStorage.getItem('rex-lang') || (navigator.language || '').slice(0, 2)) === 'km'; } catch { km = /^km/i.test(navigator.language || ''); }
   const L = (english, khmer) => (km ? khmer : english);
-  const MARK = '<svg class="boot-mark" viewBox="0 0 64 64" width="44" height="44" aria-hidden="true"><rect x="4" y="4" width="56" height="56" rx="13" fill="#fff" stroke="#191919" stroke-width="4"/><g fill="#191919"><rect x="16" y="16" width="14" height="14" rx="3"/><rect x="34" y="16" width="14" height="14" rx="3"/><rect x="16" y="34" width="14" height="14" rx="3"/><rect x="34" y="34" width="14" height="14" rx="3" opacity=".3"/></g></svg>';
+  const MARK = '<svg class="boot-mark" viewBox="0 0 64 64" width="44" height="44" aria-hidden="true"><defs><linearGradient id="rex-mark-g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a3a3a"/><stop offset="1" stop-color="#141414"/></linearGradient></defs><rect x="2" y="2" width="60" height="60" rx="14" fill="url(#rex-mark-g)"/><g fill="#fff"><rect x="16" y="16" width="14" height="14" rx="3"/><rect x="34" y="16" width="14" height="14" rx="3"/><rect x="16" y="34" width="14" height="14" rx="3"/><rect x="34" y="34" width="14" height="14" rx="3" opacity=".47"/></g></svg>';
   let reason = '';
   // Failed page scripts retry twice (1 s, 3 s) under a new address so a slow first answer is not cached as a failure.
   const RETRY_AFTER = [1000, 3000];
