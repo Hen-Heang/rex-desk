@@ -4,7 +4,8 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [master, dev, develop, release, hotfix]
+    # This fork merges develop into master unchanged, so one run on develop covers both.
+    branches: [dev, develop, release, hotfix]
 
 permissions:
   contents: read

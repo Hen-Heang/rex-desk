@@ -303,7 +303,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `scripts/i18n-keys.mjs`: texts with no Khmer yet
 - `scripts/release-desktop.mjs`: publishes the installers
 - `scripts/release-github.mjs`: signs this fork's build for its own app
-- `scripts/try-installers.ps1`, `scripts/try-installers.sh`: try them in CI
+- `scripts/try-installers.ps1`, `scripts/try-installers.sh`: try them on a clean machine (this fork's CI skips it and builds only Windows and Mac)
 - `scripts/computer-windows.ps1`: Windows worker of `src/computer.js`
 - `scripts/electron-isolation.cjs`: keeps a tested Electron app apart
 - `scripts/tidy-worktrees.mjs`: removes old loose worktrees
