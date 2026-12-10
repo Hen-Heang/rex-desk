@@ -14,7 +14,7 @@ const mb = (bytes: number) => (bytes / 1048576).toFixed(1);
 
 function Boot() {
   return (
-    <div className="boot"><svg className="boot-mark" viewBox="0 0 64 64" width="44" height="44" aria-hidden="true"><defs><linearGradient id="rex-mark-g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="#5a97ff" /><stop offset="1" stopColor="#3a72e8" /></linearGradient></defs><rect x="2" y="2" width="60" height="60" rx="14" fill="url(#rex-mark-g)" /><g fill="#fff"><rect x="16" y="16" width="14" height="14" rx="3" /><rect x="34" y="16" width="14" height="14" rx="3" /><rect x="16" y="34" width="14" height="14" rx="3" /><rect x="34" y="34" width="14" height="14" rx="3" opacity=".47" /></g></svg>
+    <div className="boot"><svg className="boot-mark" viewBox="0 0 64 64" width="44" height="44" aria-hidden="true"><rect x="4" y="4" width="56" height="56" rx="13" fill="#fff" stroke="#191919" strokeWidth="4" /><g fill="#191919"><rect x="16" y="16" width="14" height="14" rx="3" /><rect x="34" y="16" width="14" height="14" rx="3" /><rect x="16" y="34" width="14" height="14" rx="3" /><rect x="34" y="34" width="14" height="14" rx="3" opacity=".3" /></g></svg>
       <span>{t`Updating Rex Desk. It reopens by itself in about a minute.`}</span><i className="boot-bar" /></div>
   );
 }
