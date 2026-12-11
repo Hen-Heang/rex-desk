@@ -1,17 +1,21 @@
 // @ts-nocheck
 /* eslint-disable */
 // The classic Needs you island (public/chat-island.js), copied as it was: the React app draws it outside its own tree and calls syncIsland on every state change.
+import { Composer } from '../components/chat/composer';
+import { answerWithFeedback } from '../lib/answer';
 import { t } from '../lib/i18n';
+import { nowText } from './rail';
 import { readAloudOn, toggleReadAloud, speakingNow, stopSpeaking } from '../lib/speak';
 import { openImage } from '../components/chat/viewer';
 import { useTaskUi } from '../lib/task-store';
 import { trackView } from '../lib/playbook';
-import { Fragment } from 'react';
+import { Fragment, useRef, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { queryClient } from '../lib/query';
 import { Av } from './av';
+import { openProfile } from '../features/agents/store';
 import { Track } from '../components/playbook';
 const track = entry => <Track view={trackView(entry.playbook, { stepId: entry.stepId, round: entry.round })} />;
 
@@ -49,19 +53,29 @@ function progWho(ctx, entry) {
 const progMinutes = entry => entry.activity?.at ? Math.max(0, Math.round((Date.now() - Date.parse(entry.activity.at)) / 60000)) : 0;
 function progActivityText(entry) {
   if (!entry.activity?.verb) return '';
-  const verb = t(entry.activity.verb), mins = progMinutes(entry);
+  const verb = [t(entry.activity.verb), entry.activity.tool].filter(Boolean).join(' · '), mins = progMinutes(entry);
   return mins >= 1 ? `${verb} · ${t`${mins}m`}` : verb;
 }
 
+// The chat's own message box in the island (L660): words, pasted or dropped pictures and files answer the agent.
+function IslandReply({ item }) {
+  const sent = () => { state.change = ''; state.open = false; state.hover = false; state.done = Date.now(); state.sig = ''; syncIsland(); setTimeout(() => { state.done = 0; state.sig = ''; syncIsland(); }, 1200); };
+  const onSend = async (text, files) => { if (!text.trim() && !files.length) return false; const ok = await answerWithFeedback(item, text, files); if (ok) setTimeout(sent); return ok; };
+  const say = kindOf(item) === 'approval' ? t('Not this way? Tell the agent what you want…') : kindOf(item) === 'review' ? t`What to change` : t('Write your answer…');
+  // The box grows as pictures arrive and lines are typed: the island grows with it.
+  const box = useRef(null);
+  useEffect(() => { const watch = new ResizeObserver(() => fit()); if (box.current) watch.observe(box.current); return () => watch.disconnect(); }, []);
+  return <div ref={box} className="isl-act col isl-reply"><Composer embedded chatKey={`ask:${item.id}`} commands={[]} placeholder={say} onSend={onSend} /><div className="isl-row"><button type="button" className="isl-btn" data-island-cancel>{t`Cancel`}</button></div></div>;
+}
 function actions(ctx, item) {
   const kind = kindOf(item), openButton = <button type="button" className="isl-btn" data-island-open={item.id}>{t`Open`}</button>;
-  if (kind === 'approval') return <form className="isl-act" data-interaction={item.id} data-island-form noValidate><button className="isl-btn" name="decision" value="decline" formNoValidate>{t`Deny`}</button>{openButton}<button className="isl-btn primary" name="decision" value="accept">{t`Approve`}</button></form>;
-  if (kind === 'review') {
-    if (state.change === item.id) return <form className="isl-act col" data-interaction={item.id} data-island-form data-island-change noValidate><textarea className="isl-text" name="change" data-type="string" rows={2} placeholder={t`What to change`} aria-label={t`What to change`} defaultValue={state.drafts[item.id] || ''} /><div className="isl-row"><button type="button" className="isl-btn" data-island-cancel>{t`Cancel`}</button><button className="isl-btn primary" name="decision" value="accept">{t`Send`}</button></div></form>;
-    return <form className="isl-act" data-interaction={item.id} data-island-form noValidate><button type="button" className="isl-btn" data-island-change-open>{t`Change`}</button>{openButton}<button className="isl-btn primary" name="decision" value="accept">{t`Approve`}</button></form>;
-  }
-  return <div className="isl-act">{openButton}</div>;
+  if (state.change === item.id) return <IslandReply item={item} />;
+  const reply = label => <button type="button" className="isl-btn" data-island-change-open>{label}</button>;
+  if (kind === 'approval') return <form className="isl-act" data-interaction={item.id} data-island-form noValidate><button className="isl-btn" name="decision" value="decline" formNoValidate>{t`Deny`}</button>{reply(t('Reply'))}{openButton}<button className="isl-btn primary" name="decision" value="accept">{t`Approve`}</button></form>;
+  if (kind === 'review') return <form className="isl-act" data-interaction={item.id} data-island-form noValidate>{reply(t`Change`)}{openButton}<button className="isl-btn primary" name="decision" value="accept">{t`Approve`}</button></form>;
+  return <div className="isl-act">{reply(t('Reply'))}{openButton}</div>;
 }
+
 
 const SHOWN = 3;
 const askPictures = ctx => (asks(ctx)[state.index]?.request?.pictures || []).filter(picture => picture?.url && String(picture.type || '').startsWith('image/')).map(picture => ({ src: picture.url, alt: picture.title || '' }));
@@ -101,7 +115,7 @@ function progCard(ctx, prog) {
         <div key={`${entry.taskId}:${entry.agentId}`} className="isl-prog-row"><div className="isl-prog-top">{face(progWho(ctx, entry))}<span className="isl-prog-title" title={entry.title || ''}>{entry.title ? (entry.number ? `#${entry.number} ${entry.title}` : entry.title) : t('Untitled')}</span><button type="button" className="isl-btn" data-prog-open={entry.agentId || ''} data-prog-run={entry.runId || ''}>{t`Open chat`}</button></div>
           <div className="isl-prog-full">{track(entry)}</div>{act ? <span className="isl-prog-act">{act}</span> : null}</div>
       ); })}
-      {voice ? <div className="isl-prog-voice">{voice}</div> : null}<button type="button" className="isl-btn isl-prog-all" data-island-work>{t`All work`}</button>
+      {voice ? <div className="isl-prog-voice">{voice}</div> : null}
     </div>
   );
 }
@@ -117,7 +131,7 @@ function html(ctx, list, prog) {
   state.shownId = item.id;
   if (!state.open) return <div className="isl-pill">{face(asker)}<span className="isl-label"><b>{asker.name}</b> {t`needs you`}</span>{many ? <span className="isl-count">{list.length}</span> : <span className="isl-count isl-one" aria-hidden="true">1</span>}{speaker(ctx)}</div>;
   const step = many ? <span className="isl-step"><button type="button" className="isl-nav" data-island-step="-1" aria-label={t`Previous`} disabled={!state.index}>{CHEV(-1)}</button><span>{t`${state.index + 1} of ${list.length}`}</span><button type="button" className="isl-nav" data-island-step="1" aria-label={t`Next`} disabled={state.index >= list.length - 1}>{CHEV(1)}</button></span> : null;
-  return <div className="isl-body"><div className="isl-head">{face(asker)}<b className="isl-name">{asker.name}</b>{step}{speaker(ctx)}</div><p className="isl-q">{plain(item.title)}</p>{shots(ctx, item)}{actions(ctx, item)}</div>;
+  return <div className="isl-body"><div className="isl-head">{face(asker)}{asker.agent ? <button type="button" className="isl-name head-name" onClick={() => openProfile(asker.agent.id)} title={t`Open ${asker.name}'s profile`}>{asker.name}</button> : <b className="isl-name">{asker.name}</b>}{step}{speaker(ctx)}</div><p className="isl-q">{plain(item.title)}</p>{shots(ctx, item)}{actions(ctx, item)}</div>;
 }
 
 const CUTOUT = { width: '126px', height: '37px' };
@@ -208,11 +222,11 @@ function openInNeedsYou(ctx, id) {
 function workingList(ctx) {
   const snap = ctx.ui.snap, rows = [];
   const main = (snap.runs || []).find(run => run.role === 'coordinator' && run.main && ['starting', 'running', 'queued', 'verifying'].includes(run.state));
-  if (main) rows.push({ key: 'main', name: t('Rex Agent'), agent: (snap.specialists || []).find(agent => agent.id === 'main') || null, line: plain(main.title) || t('Working'), open: ['main', ''] });
+  if (main) { const agent = (snap.specialists || []).find(agent => agent.id === 'main') || null; rows.push({ key: 'main', name: t('Rex Agent'), agent, line: nowText(agent?.status?.now) || plain(main.title) || t('Working'), open: ['main', ''] }); }
   for (const agent of snap.specialists || []) {
     if (agent.id === 'main' || !['busy', 'replying'].includes(agent.status?.state)) continue;
     const label = agent.status.label === 'Replying in a room…' ? t('Replying in a room') : agent.status.label === 'Replying…' ? t('Replying in its chat') : agent.status.label;
-    rows.push({ key: agent.id, name: agent.name, agent, line: label, open: agent.status.state === 'busy' && agent.status.runId ? ['run', agent.status.runId] : ['specialist', agent.id] });
+    rows.push({ key: agent.id, name: agent.name, agent, line: [nowText(agent.status.now), label].filter(Boolean).join(' · '), open: agent.status.state === 'busy' && agent.status.runId ? ['run', agent.status.runId] : ['specialist', agent.id] });
   }
   if (!rows.length) return <p className="wk-empty">{t`No agent is working right now.`}</p>;
   return rows.map(row => <button key={row.key} type="button" className="wk-row" role="menuitem" data-open={row.open[0]} data-id={row.open[1]}>{face(row)}<span className="wk-text"><b>{row.name}</b><span>{row.line}</span></span></button>);
@@ -253,7 +267,7 @@ export function wireIsland(ctx) {
   new MutationObserver(() => requestAnimationFrame(() => clampTitle())).observe(island, { attributes: true, attributeFilter: ['hidden'] });
   island.setAttribute('role', 'region'); island.setAttribute('aria-label', t('Needs you')); island.setAttribute('aria-live', 'polite');
   const dock = document.createElement('div'); dock.className = 'island-dock'; dock.append(island);
-  document.body.append(dock);
+  (document.querySelector('.win-slot') || document.body).append(dock);
   // A phone keyboard can pan the page: move only the dock back to the top, on touch screens only (desktop pinch zoom must not).
   const view = window.visualViewport, phone = matchMedia('(pointer: coarse)'), pin = () => { const down = phone.matches ? Math.max(0, Math.round(view.offsetTop)) : 0; dock.style.translate = down ? `0 ${down}px` : ''; };
   view?.addEventListener('scroll', pin); view?.addEventListener('resize', pin);
@@ -280,9 +294,8 @@ export function wireIsland(ctx) {
     if (file) { state.hover = false; window.open(file.dataset.openUrl, '_blank', 'noopener'); return; }
     const stepBy = event.target.closest('[data-island-step]');
     if (stepBy) { state.index = Math.max(0, state.index + Number(stepBy.dataset.islandStep)); state.change = ''; state.hover = false; state.sig = ''; syncIsland(); return; }
-    if (event.target.closest('[data-island-change-open]')) { state.change = asks(ctx)[state.index]?.id || ''; state.hover = false; state.sig = ''; syncIsland(); island.querySelector('textarea')?.focus(); return; }
+    if (event.target.closest('[data-island-change-open]')) { state.change = asks(ctx)[state.index]?.id || ''; state.hover = false; state.sig = ''; syncIsland(); setTimeout(() => island.querySelector('textarea')?.focus()); return; }
     if (event.target.closest('[data-island-cancel]')) { delete state.drafts[state.change]; state.change = ''; state.sig = ''; syncIsland(); return; }
-    if (event.target.closest('[data-island-work]')) { fold(); ctx.open('tasks'); return; }
     const go = event.target.closest('[data-island-open]');
     if (go) { openInNeedsYou(ctx, go.dataset.islandOpen); return; }
     const progOpen = event.target.closest('[data-prog-open]');

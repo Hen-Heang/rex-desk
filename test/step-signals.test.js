@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { Store } from '../src/store.js';
-import { Desk } from '../src/coordinator.js';
+import { Desk, stepNotYours } from '../src/coordinator.js';
 import { temporary } from './helpers.js';
 
 const now = () => new Date().toISOString();
@@ -131,7 +131,7 @@ test('desk_step moves the step for its owner, sends it back with round 2, and re
   const back = desk.stepByOwner(run, { back: true });
   assert.equal(back.to, 'Plan');
   desk.localTasks.moveStep(task.id, steps[3].id, { steps });
-  assert.throws(() => desk.stepByOwner(run, {}), /owned by reviewer/);
+  assert.throws(() => desk.stepByOwner(run, {}), /belongs to reviewer, not to you/);
 });
 
 test('a reviewer verdict: approved moves Review on, changes sends it back to Build as round 2 with a note and commit', async () => {
@@ -218,4 +218,21 @@ test('a task marked done, by the person or by a run reaching its done phase, lan
   desk.localTasks.moveStep(working.id, steps[2].id, { steps });
   desk.localTasks.update(working.id, { status: 'in_review' });
   assert.equal(store.get('task', working.id).step, steps[2].id);
+});
+
+test('a step the person owns says so and, on the last step, how to close the task (Orbit b4b8c4ad)', () => {
+  const merge = stepNotYours({ name: 'Merge', owner: 'you' }, true);
+  assert.doesNotMatch(merge, /owned by you, not you/);
+  assert.match(merge, /the person's/);
+  assert.match(merge, /desk_update_task \(status done\)/);
+  assert.doesNotMatch(stepNotYours({ name: 'Your OK', owner: 'you' }, false), /desk_update_task/);
+});
+
+test('a shadow clone owns the steps its agent owns, by name, slug or id (Orbit b4b8c4ad)', () => {
+  const { desk, store } = setup();
+  const dev = desk.specialists.create({ name: 'Dev', projectSlug: 'shop' });
+  store.put('specialist', 'clone1', { id: 'clone1', name: 'Dev', slug: `${dev.slug}-clone-abc`, shadowOf: dev.id });
+  for (const owner of [dev.slug, dev.id, 'Dev', 'agent']) assert.equal(desk.stepOwnerIs({ owner }, 'clone1'), true, owner);
+  assert.equal(desk.stepOwnerIs({ owner: 'reviewer' }, 'clone1'), false);
+  assert.equal(desk.stepOwnerIs({ owner: 'you' }, 'clone1'), false);
 });

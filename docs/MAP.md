@@ -16,11 +16,12 @@ Find the job in the first table, open that file, and search for the name given. 
 | Task fields, numbers, or lane order | `src/local-tasks.js`; checks in `src/task-order.js` `orderPlan` |
 | Acceptance criteria (NOT TESTED, PASS, FAIL, BLOCKED) | `src/criteria.js`: `desk_criteria` sets and marks them, PASS needs evidence; `criteriaGate` holds back `finish`, an agent's done (even with `force`) and a `criteria` playbook step; a tracker refresh in `src/providers.js` keeps them |
 | Clone limits, folders, or merge back | `src/shadow-clone.js` `ShadowClones` |
-| The message box | `ui/src/components/chat/composer.tsx` (drafts are kept per chat in the tab's session storage) |
+| The message box | `ui/src/components/chat/composer.tsx` (drafts are kept per chat in the tab's session storage); its settings chip (AI, model, effort, permission) is `ui/src/components/chat/settings-chip.tsx`, its context ring `ui/src/components/chat/context-ring.tsx` |
 | Live updates in open pages | `src/server.js` `notify` sends `change` on `/api/events` (with the chat's `runId` for a new message); `ui/src/lib/query.ts` `listenForChanges` refetches |
 | Which chat opens on start or reload, and its scroll place | `ui/src/lib/last-chat.ts`; read in `ui/src/routes/index.tsx` and `ui/src/lib/follow-end.ts` |
 | AI accounts showing at once, then checked | `ui/src/classic/tour-ai.tsx` `seedTourAi`, `loadTourAi`; the accounts window in `ui/src/components/accounts.tsx` |
-| How a message looks | `ui/src/lib/markdown.ts` for text, `ui/src/components/chat/activity.tsx` for steps, `public/chat.css` for style |
+| What an agent is doing now (chat, sidebar, island, `desk_team`) | `src/coordinator.js` `liveStatus` (from `setActivity`, kept in memory and laid over the runs in `snapshot` and the chat copy, never saved on the run, and open waits; Claude's `agent-step` in `src/runners.js` reports a step as it starts); drawn with `nowText` in `ui/src/classic/rail.tsx` |
+| How a message looks | `ui/src/lib/markdown.ts` for text, `ui/src/components/chat/activity.tsx` for steps (step lines in `ui/src/lib/tool-line.ts`), `public/chat.css` for style |
 | A Settings page | `ui/src/features/settings/dialog.tsx` (frame, autosave) and one `tab-*.tsx` file per tab |
 | Needs you | `ui/src/components/tasks/inbox.tsx`; questions start in `src/coordinator.js` `ask`, `answer`; each question's notice (`src/notify.js`) opens that question, and an answered one shows its outcome (`settledEntry` in `ui/src/lib/inbox.ts`) |
 | The owner's name in rooms | `Desk.personName` in `src/coordinator.js` (account name, else the name in Settings); used by `src/rooms.js` prompts and the room member list |
@@ -87,6 +88,7 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/local-ai.js`: local models through Ollama and the API bridge
 - `src/openrouter.js`: OpenRouter keys and models
 - `src/hosts.js`: runs an agent in its own process
+- `src/runtime-copy.js`: makes the agents' private copy of a new version in a separate low-priority process, a minute after start
 - `src/agent-host.js`: that separate process
 - `src/line-rpc.js`: JSON-RPC client over a program's stdin and stdout
 - `src/models.js`: models the signed-in Claude Code offers
@@ -143,11 +145,13 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/work-folder.js`: where worktrees and temp files go
 - `src/link-guard.js`: removes links before a folder is deleted or installed
 - `src/live-checkout.js`: pulls the checkout the desk runs from
+- `src/feedback.js`: words and files the person sends with a Needs you answer, put into what each agent reads
 - `src/files.js`: file window: open, save, preview
 - `src/file-edit.js`: safe edits of text and `.env` files
 - `src/images.js`: picture types and cached task images
 - `src/pins.js`: pinned files and links
 - `src/folders.js`: data, memory, and media folders, and moving them
+- `src/folder-cache.js`: keeps a folder's skill list read once until the folder changes
 - `src/disk.js`: free disk space
 - `src/storage.js`: Settings, Storage
 - `src/storage-scan.js`: folder sizes for Storage
@@ -161,6 +165,7 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/mcp-bridge.js`: calls signed-in MCP servers without showing the token
 - `src/mcp-guard.js`: keeps MCP secrets from leaking
 - `src/connector-catalog.js`: connector catalog, check, and save
+- `src/deploy.js`: Vercel and Cloudflare Workers deploys through their REST APIs (list, deploy, status); the token stays in Rex Desk
 - `src/sealed.js`: locks a secret typed on another device
 - `src/keychain.js`: macOS Keychain
 - `src/native.js`: the app's own Windows program: sealing and staying awake
@@ -225,12 +230,19 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `ui/src/lib/markdown.ts`: message text
 - `ui/src/components/chat/activity.tsx`: agent steps, file changes and the terminal
 - `ui/src/components/chat/copy.tsx`: copy button under a reply
+- `ui/src/components/chat/float-pop.tsx`: popups over the message box (settings, context), drawn on the page body; a bottom sheet on a phone
+- `ui/src/styles/composer-float.css`: the glass message box, its chip, ring and popups
+- `ui/src/styles/glass.css`: the one glass look of every floating piece (head pills, message box, popups, menu, plan trail, island), tied to the glass slider, plus the short wait before hover-only buttons fade out
+- `ui/src/lib/hover-grace.ts`: `useHoverGrace`, hover popups that open fast and stay a moment after the pointer leaves (plan trail, More menu)
 - `ui/src/components/files/shared.tsx`: media, files, and links of a chat
 - `ui/src/components/chat/pins.tsx`: pins
 - `ui/src/components/chat/sidebits.tsx`: side tabs, Team tab, sub-agent cards, finished report line, grey loading rows
 - `ui/src/features/pages/worktrees.tsx`: worktree cards and tab
-- `ui/src/components/chat/clones.tsx`: clones
-- `ui/src/features/pages/split.tsx`: chats side by side
+- `ui/src/components/chat/clones.tsx`: clones above an agent's chat; `cloneInfo` gives a clone's own chat its head badge, task chip and Hand back / Kill menu items
+- `ui/src/lib/chat-copy.ts`: the last messages of each opened chat kept in this browser, so a chat opens at once from that copy
+- `ui/src/components/chat/live-wait.tsx`: `LiveWait`, a chat with no copy yet shows the agent's plan step, its action and the files it touched over glass placeholder bubbles
+- `ui/src/components/chat/head.tsx` and `ui/src/lib/chat-head.ts`: the floating chat head (agent chats and group chats): avatar with the activity badge, plan bar with the last steps on hover, Stop, side panel button and the More menu; `Stage` with `float` lets the messages scroll under it
+- `ui/src/lib/detach.ts`: a chat in its own window (detach, bring back, see-through keys); the window itself is `detach` in `desktop/src-tauri/src/main.rs`
 - `ui/src/components/groups.tsx`: sidebar folders
 - `ui/src/components/tasks/lanes.tsx`: Tasks: Lanes and Tree (classic look)
 - `ui/src/components/playbook.tsx`: playbook step row and editor; `ui/src/features/pages/project.tsx`: project page
@@ -247,7 +259,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `public/rex-core.js`: Rex Agent's picture
 - `ui/src/components/pick-agents.tsx`: choose agents
 - `ui/src/classic/side.tsx`: which computer an agent works on
-- `ui/src/classic/panes.ts`: the list and side panel shown or hidden; on a phone the side panel is a sheet that starts closed (More, Info opens it)
+- `ui/src/classic/panes.ts`: the list and side panel shown or hidden; on a phone the side panel is a sheet that starts closed (the side panel button in the chat head opens it)
 - `public/agent-loop.js`: loop with no task source
 - `public/ai-names.js`: AI names
 - `public/ai-logos.js`: AI logos
@@ -305,7 +317,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `scripts/i18n-keys.mjs`: texts with no Khmer yet
 - `scripts/release-desktop.mjs`: publishes the installers
 - `scripts/release-github.mjs`: signs this fork's build for its own app
-- `scripts/try-installers.ps1`, `scripts/try-installers.sh`: try them on a clean machine (this fork's CI skips it and builds only Windows and Mac)
+- `scripts/try-installers.ps1`, `scripts/try-installers.sh`: try them in CI (every wait capped; `test/try-installers.test.js`; this fork's CI skips it and builds only Windows and Mac)
 - `scripts/computer-windows.ps1`: Windows worker of `src/computer.js`
 - `scripts/electron-isolation.cjs`: keeps a tested Electron app apart
 - `scripts/tidy-worktrees.mjs`: removes old loose worktrees

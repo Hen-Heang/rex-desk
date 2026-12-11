@@ -1,6 +1,7 @@
+import { feedbackText, declineNote } from './feedback.js';
 import { aiProvider, AI_PROVIDERS, CodexRunner, codexModels, codexEffort, providerTitle } from './codex.js';
 import { safeRemoveWorktree, prepareForInstall } from './link-guard.js';
-import { ShadowClones } from './shadow-clone.js';
+import { ShadowClones, brainOf } from './shadow-clone.js';
 import { openrouterModels } from './openrouter.js';
 import { AntigravityRunner, antigravityModels } from './antigravity.js';
 import { LocalAi, isLocalModel, parseLocalModel } from './local-ai.js';
@@ -72,6 +73,7 @@ import { assessRisk, automaticPrAllowed } from './risk.js';
 import { pullLiveCheckout } from './live-checkout.js';
 import { createWorktree, git, slug, freePort, shellCommand, fingerprint } from './processes.js';
 import { hideTelegramTag, TURN_FAILED } from './telegram.js';
+const RUNTIME_DELAY_MS = 60000;
 
 const exec = promisify(execFile);
 const EVIDENCE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.webm': 'video/webm', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.pdf': 'application/pdf', '.txt': 'text/plain', '.log': 'text/plain', '.json': 'application/json', '.html': 'text/html', '.zip': 'application/zip' };
@@ -122,13 +124,18 @@ export function activityVerb(tool, input = {}) {
   return 'Running a command';
 }
 
+export const toolName = tool => String(tool || '').replace(/^mcp__[a-z0-9_-]+?__/i, '').slice(0, 40);
+
 export function answerText(answer = {}) {
-  if (answer.action === 'decline') return 'No (declined).';
+  if (answer.action === 'decline') return declineNote(answer, 'No (declined).');
   if (answer.action !== 'accept') return 'They dismissed it without an answer.';
-  const entries = Object.entries(answer.content || {}).filter(([, value]) => value !== undefined && value !== '');
-  if (!entries.length) return 'Yes (approved).';
-  if (entries.length === 1) return String(entries[0][1]);
-  return entries.map(([key, value]) => `${key}: ${value}`).join('; ');
+  const feedback = feedbackText(answer), note = feedback ? `
+They also wrote:
+${feedback}` : '';
+  const entries = Object.entries(answer.content || {}).filter(([key, value]) => value !== undefined && value !== '' && key !== 'feedback' && key !== 'files');
+  if (!entries.length) return feedback ? feedback : 'Yes (approved).';
+  if (entries.length === 1) return `${entries[0][1]}${note}`;
+  return `${entries.map(([key, value]) => `${key}: ${value}`).join('; ')}${note}`;
 }
 export function validateAnswer(interaction, answer) {
   if (!['accept', 'decline', 'cancel'].includes(answer.action)) throw new Error('Choose accept, decline, or cancel.');
@@ -229,6 +236,13 @@ export function publishIntent(text) {
   if (publishNo.some(pattern => pattern.test(said))) return 'no';
   return publishDirect.test(said) ? 'direct' : 'pr';
 }
+// A step another owner holds. "you" in a playbook is the person, never the agent asking, so say it that way and say what to do (Orbit b4b8c4ad).
+export function stepNotYours(step, last) {
+  const owner = String(step?.owner || '').trim();
+  if (!owner || owner.toLowerCase() === 'you') return `The "${step.name}" step is the person's, so it moves when they answer in Needs you${last ? '. It is the last step: once the work is merged or pushed, close the task with desk_update_task (status done) and the card finishes by itself' : ''}.`;
+  return `The "${step.name}" step belongs to ${owner}, not to you. Only ${owner} marks it done or sends it back.`;
+}
+
 export class Desk {
   constructor(store, { root, runnerFactory, fetcher, agentCommand, typesafeFetcher, namingFetcher, namingCommand, queryModel, imageFetcher = fetch, memoryDirectory, peerTransport, tailscale, netFetcher, netJudge, toolbox, ownRuntime = false, diskWatch = false, threadHere, waitCheck } = {}) {
     this.threadHere = threadHere; this.store = store; this.root = root; this.runnerFactory = runnerFactory; this.namingFetcher = namingFetcher; this.namingCommand = namingCommand; this.imageFetcher = imageFetcher;
@@ -238,10 +252,11 @@ export class Desk {
       const look = () => { if (!this.closed) void this.localAi.status().catch(() => {}); };
       this.localTimers = [setTimeout(look, 5000), setInterval(look, 120000)]; if (!process.env.NODE_TEST_CONTEXT) { const tidy = () => { if (!this.closed) { this.dropOldRuntime(); void this.tidyWorktrees().catch(() => {}); } }; this.localTimers.push(setInterval(() => void this.compactSweep().catch(() => {}), 60000), setTimeout(tidy, 60000), setInterval(tidy, 30 * 60000), setInterval(() => void this.team.check().catch(() => {}), 5 * 60000)); }; for (const timer of this.localTimers) timer.unref?.();
     }
-    if (!runnerFactory && ownRuntime) void prepareRuntime(this.runtimeDirectory(), { onLowSpace: body => this.notifier.notify({ kind: 'failed', title: "Not enough space for the agents' copy of Rex Desk", body, target: { type: 'notices', id: '' } }) }).then(runtime => { this.runtime = runtime; this.dropOldRuntime(); }, () => {});
+    // Until the copy is ready agents run from the app folder; it waits so the window opens on a quiet disk.
+    if (!runnerFactory && ownRuntime) setTimeout(() => { if (!this.closed) void prepareRuntime(this.runtimeDirectory(), { onLowSpace: body => this.notifier.notify({ kind: 'failed', title: "Not enough space for the agents' copy of Rex Desk", body, target: { type: 'notices', id: '' } }) }).then(runtime => { if (this.closed) return; this.runtime = runtime; this.dropOldRuntime(); }, () => {}); }, RUNTIME_DELAY_MS).unref();
     this.typesafeFetcher = typesafeFetcher || fetch;
     this.localTasks = new LocalTasks(store, { stepsOf: task => this.memory?.playbook(task.projectSlug || '', task.playbook).steps || [] });
-    this.sources = new Sources(store, { fetcher, onSynced: () => { void this.fillEnglishNames(); } }); this.live = new Map(); this.waiters = new Map(); this.tokens = new Map();
+    this.sources = new Sources(store, { fetcher, onSynced: () => { void this.fillEnglishNames(); } }); this.live = new Map(); this.activity = new Map(); this.waiters = new Map(); this.tokens = new Map();
     this.query = new TrackerQuery(store, this.sources, { apiKey: () => this.openRouterKey(), env: () => this.agents.environment(this.store.config().provider), cwd: path.join(store.directory, 'coordinator'), ...(queryModel ? { model: queryModel } : {}) });
     this.presence = { focused: false, at: 0 }; this.notifier = new Notifier(store, { focused: () => this.presence.focused && Date.now() - this.presence.at < 45000, viewing: () => this.presence.view || '', enabled: () => !process.env.NODE_TEST_CONTEXT && this.store.config().notify !== false, copyWins: copy => Boolean(this.peers?.copyWins(copy)) }); this.rooms = new Rooms(this); this.memory = new Memory(memoryDirectory); if (store.cloud?.files) store.cloud.files.memoryDirectory = this.memory.directory; this.specialists = new Specialists(this); this.draining = false; this.mcpUrl = ''; this.closed = false; this.mcpSessions = new Map();
     if (!runnerFactory && diskWatch) this.stopDiskWatch = watchDisk([store.directory, this.runtimeDirectory()], { notify: (title, body) => this.notifier.notify({ kind: 'failed', title, body, target: { type: 'notices', id: '' } }) });
@@ -304,7 +319,7 @@ export class Desk {
     for (const run of this.store.list('run')) {
       if (!['running', 'starting', 'verifying'].includes(run.state) || this.hiddenTurn(run)) continue;
       const agentId = this.runAgentId(run.id), act = this.activityOf(run.id);
-      const activity = act ? { verb: act.verb, at: act.at } : null;
+      const activity = act ? { verb: act.verb, tool: act.tool, at: act.at } : null;
       const team = this.activeTeamTask(run.id, agentId);
       const taskId = team ? (team.deskTaskId || team.boardTaskId || '') : this.sessionTask(run.id);
       const task = taskId ? this.store.get('task', taskId) : null;
@@ -312,7 +327,7 @@ export class Desk {
       if (team && !live) {
         if (seen.has(`team:${team.id}`)) continue; seen.add(`team:${team.id}`);
         out.push({ runId: run.id, taskId: '', agentId, title: String(team.title || ''), number: '', projectSlug: '',
-          playbook: { steps: [] }, stepId: '', round: 0, activity, changedAt: run.activity?.at || team.startedAt || run.updatedAt || now() });
+          playbook: { steps: [] }, stepId: '', round: 0, activity, changedAt: act?.at || team.startedAt || run.updatedAt || now() });
         continue;
       }
       if (!live || seen.has(taskId)) continue;
@@ -321,7 +336,7 @@ export class Desk {
       let stepId = cur.found ? cur.id : '';
       if (!stepId && steps.length) { const owned = steps.find(step => this.stepOwnerIs(step, agentId)); stepId = (owned || steps[0]).id; }
       out.push({ runId: run.id, taskId, agentId, title: String(task.title || ''), number: task.taskNumber || '', projectSlug: task.projectSlug || '',
-        playbook: { steps }, stepId, round: cur.round, activity, changedAt: run.activity?.at || task.updatedAt || run.updatedAt || now() });
+        playbook: { steps }, stepId, round: cur.round, activity, changedAt: act?.at || task.updatedAt || run.updatedAt || now() });
     }
     return out.sort((a, b) => String(b.changedAt).localeCompare(String(a.changedAt)));
   }
@@ -349,13 +364,13 @@ export class Desk {
   snapshot() {
     return { computer: thisComputer(), person: this.personName(), sidebar: this.store.get('sidebar', 'main') || {}, config: this.store.publicConfig(), detection: this.detection(), tasks: this.store.list('task').filter(task => task.active), lanes: this.laneOrders(), taskSteps: this.taskStepDots(), taskCounts: this.taskCounts(), progress: this.progress(),
       notices: this.notifier.summary(), usage: this.store.list('usage'), schedules: this.schedules.list(), shownFile: this.shownFile, fileWindow: this.fileWindow || null, worktrees: this.worktrees.all(),
-      runs: [...this.store.list('run').filter(run => !this.peers.copyWins(this.store.get('chatcopy', run.id))), ...this.peers.remoteRuns(), ...this.peers.cloudRuns()].sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt))),
+      runs: [...this.withWaits(this.store.list('run').filter(run => !this.peers.copyWins(this.store.get('chatcopy', run.id))).map(run => this.withActivity(run))), ...this.peers.remoteRuns(), ...this.peers.cloudRuns()].sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt))),
       interactions: [...this.store.list('interaction'), ...this.peers.remoteInteractions(), ...this.peers.cloudInteractions()].sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt))),
       devices: this.peers.status(this.port), phones: this.phoneRelay?.view() || null, telegramInbox: this.telegram?.inboxView() || [], mcpExpired: this.mcpSignIn.expired().map(item => ({ ...item, label: catalogItem(item.name)?.name || item.name })), chatSplits: this.chatSplits.open().map(split => ({ ...split, sides: split.sides.map(side => ({ ...side, name: this.peers.deviceName(side.node), here: side.node === this.peers.self.id })) })),
       work: this.reports.list(),
       teamTasks: this.store.list('team-task').sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 200).map(task => ({ id: task.id, managerId: task.managerId, managerName: task.managerName || '', workerId: task.workerId, workerName: task.workerName, deskTaskId: task.deskTaskId || '', title: task.title, state: task.state, startedAt: task.startedAt || '', limitAt: task.limitAt || '', limitResumeAt: task.limitResumeAt || '', question: task.question || '', answer: String(task.answer || '').slice(0, 1500), remote: Boolean(task.remote), createdAt: task.createdAt, endedAt: task.endedAt || '' })),
       artifacts: this.store.list('artifact'), pins: this.pins.list(), sync: this.store.list('sync').filter(item => this.store.config().sources.some(source => source.id === item.sourceId)), statuses: this.store.list('statuses'),
-      directories: this.store.list('directory'), catalog: this.store.list('repository').map(item => ({ id: item.id, name: item.name, path: item.path, configuredId: item.configuredId, branches: item.branches.length, scannedAt: item.scannedAt })), database: this.store.cloud.status(), syncing: this.sources.syncing, schedule: this.store.get('schedule', 'last') || null, projectRules: this.projectRules.list(), agentBrowser: this.agentBrowser.status(), agentReach: this.agentReach.status(), choices: { models: modelList(this.store, this.store.config().provider), efforts: effortsFor(this.store.config().provider), modes: modesFor(this.store.config().provider), providers: Object.fromEntries(AI_PROVIDERS.map(provider => [provider, { models: pickerModels(this.store, provider), efforts: effortsFor(provider), modes: modesFor(provider) }])) }, mainAgent: (m => m && { id: m.id, name: m.name, provider: m.provider, model: m.model || '' })(this.store.get('specialist', 'main')), specialists: this.specialists.list().map(agent => ({ ...agent, status: this.specialists.status(agent), device: this.peers.deviceName(agent.node), remote: this.peers.isRemote(agent) })), shadow: { available: this.shadow.available(), ...this.shadow.limits() }, memory: { directory: this.memory.directory, projects: this.memory.list().length, scannedAt: this.memory.state().scannedAt || null, secondBrain: Boolean(this.memory.secondBrain()), brainCandidates: this.memory.secondBrain() ? [] : this.memory.secondBrainCandidates() }, ...this.rooms.snapshot() };
+      directories: this.store.list('directory'), catalog: this.store.list('repository').map(item => ({ id: item.id, name: item.name, path: item.path, configuredId: item.configuredId, branches: item.branches.length, scannedAt: item.scannedAt })), database: this.store.cloud.status(), syncing: this.sources.syncing, schedule: this.store.get('schedule', 'last') || null, projectRules: this.projectRules.list(), agentBrowser: this.agentBrowser.status(), agentReach: this.agentReach.status(), choices: { models: modelList(this.store, this.store.config().provider), efforts: effortsFor(this.store.config().provider), modes: modesFor(this.store.config().provider), providers: Object.fromEntries(AI_PROVIDERS.map(provider => [provider, { models: pickerModels(this.store, provider), efforts: effortsFor(provider), modes: modesFor(provider) }])) }, mainAgent: (m => m && { ...m, status: this.specialists.status(m) })(this.store.get('specialist', 'main')), specialists: this.specialists.list().map(agent => ({ ...agent, status: this.specialists.status(agent), device: this.peers.deviceName(agent.node), remote: this.peers.isRemote(agent) })), shadow: { available: this.shadow.available(), ...this.shadow.limits() }, memory: { directory: this.memory.directory, projects: this.memory.list().length, scannedAt: this.memory.state().scannedAt || null, secondBrain: Boolean(this.memory.secondBrain()), brainCandidates: this.memory.secondBrain() ? [] : this.memory.secondBrainCandidates() }, ...this.rooms.snapshot() };
   }
   scopeToken(runId) {
     const token = randomBytes(32).toString('base64url');
@@ -991,9 +1006,10 @@ export class Desk {
           const hushed = Boolean(this.store.get('run', runId)?.memoryNudge);
           if (hushed && ['agent-text-partial', 'agent-text', 'agent-tool', 'agent-tool-result', 'subagent-text', 'subagent-done', 'app-message'].includes(kind)) { this.store.event(runId, kind, data, false); return; }
           if (kind === 'agent-text-partial') { if (!reading) { this.store.emit('partial', { runId, text: String(data.text || '') }); this.setActivity(runId, 'Thinking'); } return; }
+          if (kind === 'agent-step') { this.setActivity(runId, data.tool ? activityVerb(data.tool) : 'Thinking', toolName(data.tool)); return; }
           if (kind === 'agent-result' && reading) { const voice = this.store.get('run', runId)?.voice; if (voice) this.patchRun(runId, { voice: { ...voice, reading: false } }); }
           if (kind === 'agent-tool' && !data.parent) this.store.emit('partial', { runId, tool: String(data.tool || ''), input: { description: String(data.input?.description || '').slice(0, 120) } });
-          if (kind === 'agent-tool' && !data.parent) this.setActivity(runId, activityVerb(data.tool, data.input));
+          if (kind === 'agent-tool' && !data.parent) this.setActivity(runId, activityVerb(data.tool, data.input), toolName(data.tool));
           if (kind === 'session') this.patchRun(runId, { sessionId: data.sessionId, ...(codexHome !== undefined ? { sessionAccount: codexHome } : {}) });
           if (kind === 'compacted') { this.store.delete('blocksent', runId); this.patchRun(runId, { compactCheck: true, contextUsed: 0, compactedAt: now(), compactedFrom: Number(data.before) || undefined }); this.store.event(runId, 'compacted', { text: this.store.get('run', runId)?.compactTurn === 'idle' ? COMPACTED_LINE : COMPACTED_NOW_LINE, before: Number(data.before) || 0 }, true); return; }
           if (kind === 'steps-stuck') { this.patchRun(runId, { stepsStuck: true, ...(data.helpers?.length ? { helpers: data.helpers } : {}) }); this.store.event(runId, kind, data); return; }
@@ -1040,11 +1056,12 @@ export class Desk {
       entry.runner = runner;
       if (attach) {
         this.store.event(runId, 'phase', { text: 'Rex Desk restarted; the agent kept working and is followed again' }, true);
-        this.patchRun(runId, { state: 'running', reattach: undefined, activity: undefined });
+        this.activity.delete(runId); this.patchRun(runId, { state: 'running', reattach: undefined, activity: undefined });
         for (const item of this.store.list('delivery').filter(entry => entry.runId === runId && entry.state === 'turn')) { bound.add(item.id); if (item.handedOver === 'sent') unconfirmed.add(item.id); else if (item.handedOver === 'delivered') delivered.add(item.id); }
         await runner.attach(attach);
         markLaunched(null, { final: true });
       } else {
+      this.activity.delete(runId);
       this.patchRun(runId, { state: 'running', startedAt: run.startedAt || now(), turnStartedAt: now(), endedAt: null, error: '', stuckStopped: undefined, activity: undefined, turnAccount: this.usesLocalModel(run) ? undefined : turnAccount });
       this.store.event(runId, 'turn-start', { provider: run.provider, resumed: Boolean(run.startedAt) });
       const reopened = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(run.sessionId || '')) && run.followUp;
@@ -1355,6 +1372,9 @@ Rex Desk keeps notes about the projects on this computer (what each is for, how 
     if (answer.action === 'accept' && !change && interaction.kind !== 'question' && !interaction.cloneOk) this.applyStepSignal(interaction.runId, 'answered', { who: 'the person' });
     if (!waiter) { this.deliverAnswer(interaction, answer); return { answered: true, delivered: true }; }
     this.waiters.delete(interactionId); waiter.resolve(answer);
+    // Runners whose answer has no room for words (Codex and Antigravity approvals) get the person's feedback as their next message.
+    if (feedbackText(answer) && ['codex-permission', 'antigravity-permission'].includes(interaction.method)) { const run = this.store.get('run', interaction.runId); if (run) this.store.put('run', run.id, { ...run, queued: [...(run.queued || []), `About "${String(interaction.title || '').slice(0, 200)}": ${answer.action === 'accept' ? `They approved it and wrote:
+${feedbackText(answer)}` : declineNote(answer)}`] }); }
     if (!this.store.list('interaction').some(item => item.runId === interaction.runId && item.state === 'pending' && !item.parked)) this.patchRun(interaction.runId, { state: interaction.resumeState === 'waiting' ? 'running' : interaction.resumeState });
     return { answered: true };
   }
@@ -1873,22 +1893,40 @@ Rex Desk keeps notes about the projects on this computer (what each is for, how 
     return { started: true, runId: run.id };
   }
   hiddenTurn(run) { return Boolean(run?.memoryNudge) || Boolean(run?.voice?.reading); }
-  setActivity(runId, verb) {
+  setActivity(runId, verb, tool = '') {
     if (!ACTIVITY_VERBS.includes(verb)) return;
     const run = this.store.get('run', runId); if (!run || this.hiddenTurn(run)) return;
-    if (run.activity?.verb === verb) return;
-    this.patchRun(runId, { activity: { verb, at: now() } });
-    this.store.emit('activity', { runId, verb, at: now() });
+    const was = this.activity.get(runId);
+    if (was?.verb === verb && (was.tool || '') === tool) return;
+    // A live signal kept in memory: writing the run on every step saved, uploaded and relayed the whole run many times a turn.
+    this.activity.set(runId, { verb, ...(tool ? { tool } : {}), at: now() });
+    this.store.emit('activity', { runId, verb, tool, at: now() });
+    this.store.emit('change', { kind: 'activity', id: runId });
   }
+  withWaits(runs) {
+    const open = new Map(this.waits.open().map(item => [item.runId, item]));
+    return open.size ? runs.map(run => open.has(run.id) ? { ...run, waitingOn: this.waits.label(open.get(run.id)) } : run) : runs;
+  }
+  // What the agent of this chat is doing now: { verb, tool } while it works, { wait } while a desk_wait holds it, else null.
+  liveStatus(runId) {
+    const run = this.store.get('run', runId); if (!run) return null;
+    if (run.state === 'queued') return { verb: 'Queued' };
+    if (run.state === 'starting' || this.starting?.has(runId)) return { verb: 'Preparing' };
+    if (this.live.has(runId)) { const act = this.activityOf(runId); return act ? { verb: act.verb, ...(act.tool ? { tool: act.tool } : {}) } : { verb: 'Thinking' }; }
+    const wait = this.waits.open(runId)[0];
+    return wait ? { wait: this.waits.label(wait) } : null;
+  }
+  doing(runId) { const live = this.liveStatus(runId); return !live ? '' : live.wait ? `Waiting on ${live.wait}` : [live.verb, live.tool].filter(Boolean).join(': '); }
   clearActivity(runId) {
-    const run = this.store.get('run', runId); if (!run || run.activity === undefined) return;
-    this.patchRun(runId, { activity: undefined });
+    if (!this.activity.delete(runId)) return;
     this.store.emit('activity', { runId, verb: '', at: now() });
+    this.store.emit('change', { kind: 'activity', id: runId });
   }
+  withActivity(run) { const { activity, ...rest } = run, act = this.activityOf(run.id); return act ? { ...rest, activity: { verb: act.verb, ...(act.tool ? { tool: act.tool } : {}), at: act.at } } : rest; }
   activityOf(runId) {
-    const run = this.store.get('run', runId); if (!run?.activity?.verb) return null;
+    const run = this.store.get('run', runId), act = this.activity.get(runId); if (!run || !act?.verb) return null;
     if (['finished', 'failed', 'stopped', 'interrupted', 'published'].includes(run.state)) return null;
-    return { verb: run.activity.verb, at: run.activity.at, seconds: Math.max(0, Math.round((Date.now() - Date.parse(run.activity.at || now())) / 1000)) };
+    return { verb: act.verb, tool: act.tool || '', at: act.at, seconds: Math.max(0, Math.round((Date.now() - Date.parse(act.at || now())) / 1000)) };
   }
   sessionTask(runId) {
     const run = runId && this.store.get('run', runId); if (!run) return '';
@@ -1913,8 +1951,9 @@ Rex Desk keeps notes about the projects on this computer (what each is for, how 
     const role = String(step?.owner || '').trim().toLowerCase();
     if (!role || role === 'you') return false;
     if (role === 'agent') return Boolean(agentId);
-    const agent = agentId && this.store.get('specialist', agentId);
-    return Boolean(agent) && [agent.name, agent.slug, agent.id].some(field => String(field || '').toLowerCase() === role);
+    // A shadow clone is the same agent: a step its agent owns is its step too.
+    const agents = [...new Set([agentId, brainOf(this.store, agentId)])].map(id => id && this.store.get('specialist', id)).filter(Boolean);
+    return agents.some(agent => [agent.name, agent.slug, agent.id].some(field => String(field || '').toLowerCase() === role));
   }
   enterTrack(taskId, by = 'started') {
     const task = taskId && this.store.get('task', taskId);
@@ -1999,7 +2038,7 @@ Rex Desk keeps notes about the projects on this computer (what each is for, how 
     const current = this.localTasks.taskStep(task, steps);
     if (!current.found) throw new Error('This task is not on a playbook step yet, so there is nothing to move.');
     const step = steps[current.index];
-    if (!this.stepOwnerIs(step, agentId)) throw new Error(`The "${step.name}" step is owned by ${step.owner || 'someone else'}, not you. Only its owner marks it done or sends it back.`);
+    if (!this.stepOwnerIs(step, agentId)) throw new Error(stepNotYours(step, current.index === steps.length - 1));
     const target = back ? steps[current.index - 1] : steps[current.index + 1];
     if (!target) throw new Error(back ? 'This is the first step; there is nothing before it.' : `"${step.name}" is the last step; there is nothing after it.`);
     if (!back && step.signal === 'criteria' && criteriaGate(task)) throw new Error(`${criteriaGate(task)} This step moves on by itself when every criterion is PASS with evidence (desk_criteria).`);

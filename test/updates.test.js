@@ -364,3 +364,12 @@ test('the fork\'s own build asks only the fork\'s GitHub release and refuses an 
   assert.equal(status.ready, false);
   assert.match(status.error, /not signed/);
 });
+
+test('Windows installer: keeping the install folder uncompressed never walks the old copy file by file', async () => {
+  const { hooks } = await closeCommand();
+  const compact = hooks.match(/compact\.exe [^`]*/g) || [];
+  assert.ok(compact.length, 'the install folder is still cleared');
+  for (const line of compact) assert.doesNotMatch(line, /\/s/i, `no recursive pass over payload.old (took 20 s on an update): ${line}`);
+  const made = hooks.search(/CreateDirectory "\$INSTDIR.payload"/), cleared = hooks.search(/nsExec::Exec `compact\.exe/);
+  assert.ok(made > 0 && made < cleared, 'the new payload folder exists before it is cleared, so its new files are written uncompressed');
+});

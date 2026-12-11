@@ -811,7 +811,8 @@ body.ptt::after{content:"Listening… let go of Space to stop";position:fixed;le
 .m-tabs{display:none}
 @media (max-width:760px){
   /* iPhone zooms into any field under 16px; at 16px it stays put */
-  input,textarea,select,.composer textarea{font-size:16px!important}
+  /* (a chat in its own window on a computer keeps desktop sizes) */
+  html:not(.detached) :is(input,textarea,select),html:not(.detached) .composer textarea{font-size:16px!important}
   html,body{overscroll-behavior:none;-webkit-tap-highlight-color:transparent}
   button,.item,.m-tabs{-webkit-user-select:none;user-select:none;touch-action:manipulation}
 
@@ -1123,7 +1124,7 @@ html.has-win-bar .page-view.pv .pv-bar{padding-top:10px}
 .fw-editor .CodeMirror{flex:1;height:100%;font-family:var(--mono);font-size:13px;line-height:1.55;background:var(--panel);color:var(--ink)}
 .fw-view{flex:1;min-height:0;overflow:auto}
 .fw-md{max-width:860px;margin:0 auto;padding:20px 28px 40px;font-size:14.5px;line-height:1.65}
-.fw-frame{width:100%;height:100%;border:0;background:#fff;display:block}
+.fw-frame{width:100%;height:100%;border:0;background:#fff;display:block;color-scheme:light}
 .fw-media{display:grid;place-items:center;height:100%;padding:16px;background:repeating-conic-gradient(var(--raised) 0 25%,transparent 0 50%) 0 0/20px 20px}.fw-media img,.fw-media video{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px}
 .fw-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;height:100%;padding:24px;text-align:center;color:var(--muted)}.fw-empty b{color:var(--ink)}
 .fw-note{margin:8px 12px;font-size:12px;color:var(--muted)}
@@ -1843,11 +1844,9 @@ html[data-theme=dark] #update-card{box-shadow:0 20px 60px rgb(0 0 0 / .55)}
 @media (prefers-reduced-motion:reduce){.voice-cue .vc-dot{animation:none!important}}
 
 /* Language choice: Settings, the welcome tour and the sign-in page. */
-.lang-pick{display:inline-flex;gap:2px;padding:3px;border:1px solid var(--line);border-radius:999px;background:var(--panel)}
-.lang-pick button{border:0;background:transparent;color:var(--muted);padding:5px 16px;border-radius:999px;font:inherit;font-size:13px;line-height:1.4;cursor:pointer}
-.lang-pick button:hover{color:var(--ink)}
-.lang-pick button.on{background:var(--accent);color:var(--accent-ink,#fff)}
-.lang-pick button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.lang-pick{appearance:none;-webkit-appearance:none;min-width:128px;padding:6px 32px 6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--panel) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16'%3E%3Cpath d='M4 6l4 4 4-4' fill='none' stroke='%239aa3b1' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 11px center/12px 12px;color:var(--ink);font:inherit;font-size:13px;line-height:1.4;cursor:pointer}
+.lang-pick:hover{border-color:color-mix(in srgb,var(--ink) 28%,var(--line))}
+.lang-pick:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .si-lang{display:flex;justify-content:center;margin:2px 0 10px}
 .tour-lang{margin:0 0 12px}
 
@@ -2591,9 +2590,6 @@ html[data-theme=dark] .pf-menu{background:linear-gradient(var(--panel),var(--pan
 .settings-pop .st-field.st-voice{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:16px;row-gap:2px;align-items:center}
 .settings-pop .st-voice>span{grid-column:1;grid-row:1}.settings-pop .st-voice>small{grid-column:1;grid-row:2}
 .settings-pop .st-voice-ctl{grid-column:2;grid-row:1/span 2;justify-self:end;text-align:right;max-width:260px}
-.settings-pop .lang-pick{border-radius:8px;padding:2px;background:var(--raised);gap:0}
-.settings-pop .lang-pick button{border-radius:6px;padding:5px 16px}
-.settings-pop .lang-pick button.on{background:var(--panel);color:var(--ink);box-shadow:0 0 0 1px var(--line)}
 .settings-pop .btn.primary,.settings-pop .btn.primary:hover{background:var(--accent);background-image:none;box-shadow:none;color:var(--accent-ink,#fff);border-color:transparent}
 .settings-pop .btn.primary:hover{filter:brightness(1.08)}
 
@@ -2630,8 +2626,6 @@ html[data-theme=dark] .pf-menu{background:linear-gradient(var(--panel),var(--pan
 .settings-pop .st-box select{padding-right:28px}
 .settings-pop .st-box .btn{min-height:28px;padding:3px 12px;border-radius:7px;font-size:12.5px;width:auto}
 .settings-pop .st-row{display:contents}
-.settings-pop .st-box .st-field:has(>.lang-pick){display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:20px}
-.settings-pop .st-box .st-field:has(>.lang-pick)>.lang-pick{grid-column:2;grid-row:1/span 2;width:auto}
 /* checkboxes are switches */
 .settings-pop .st-check{display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:16px;padding:10px 14px}
 .settings-pop .st-check:has(input:checked){border-color:transparent}
@@ -3327,7 +3321,6 @@ html[data-theme=dark] .wk-pop{background:#1b1e24;color:#e6e8eb}
 @media (max-width:760px){
   .wr-note{flex-wrap:wrap}.wr-note .wr-text{flex-basis:calc(100% - 20px)}.wr-note time{margin-left:18px;margin-right:auto}
 }
-.isl-prog-all{align-self:flex-start;margin-top:6px}
 
 /* Shadow Clone (L199): the agent's own row as always, and under it, joined to its picture by a tree line, one row of small
    pictures, one per clone, each turning while it works; the switch on a playbook; the guide sheet; the strip on a clone's chat. */
@@ -3371,3 +3364,31 @@ html[data-theme=dark] .wk-pop{background:#1b1e24;color:#e6e8eb}
 @media (max-width:760px){.mk-seg{padding-right:28px;-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 28px),transparent)}}
 /* Touch screens: Listen, Copy and the chip x get a finger-sized hit area; the icons stay the same. */
 @media (pointer:coarse){.speak,.copy-reply{min-width:40px;height:40px}.msg-acts .speak{margin-left:-12px}.st-chip .ag-x{width:30px;height:30px;margin:-5px -2px -5px 0}}
+/* Agent profile popup (L658): over the current screen, a full-height sheet on a phone. */
+.head-name{all:unset;cursor:pointer;border-radius:6px}.head-name:hover{text-decoration:underline;text-underline-offset:3px}.head-name:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.rperson-main [title]>.av,.ravcol[title]{cursor:pointer}
+.agp-pop{position:fixed;inset:0;z-index:19;display:grid;place-items:center;padding:24px;background:rgba(0,0,0,.45);animation:m-fade .15s ease}
+.agp-pop-sheet{width:min(1040px,100%);height:min(880px,100%);display:grid;grid-template-rows:auto minmax(0,1fr);background:var(--solid,var(--panel));color:var(--ink);border:1px solid var(--line);border-radius:16px;box-shadow:0 24px 64px rgba(0,0,0,.35);overflow:hidden;outline:none}
+.agp-pop-bar{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:10px 12px 4px}
+.agp-pop-grip{display:none}
+.agp-pop-scroll{overflow-y:auto;padding:4px 24px 24px}
+@media (max-width:760px){
+  .agp-pop{place-items:end stretch;padding:0}
+  .agp-pop-sheet{width:100%;height:calc(100dvh - 10px);border:0;border-radius:18px 18px 0 0}
+  .agp-pop-bar{position:relative;padding:14px 12px 4px}
+  .agp-pop-grip{display:block;position:absolute;left:50%;top:6px;width:38px;height:4px;margin-left:-19px;border-radius:2px;background:color-mix(in srgb,var(--ink) 25%,transparent)}
+  .agp-pop-scroll{padding:4px 14px calc(18px + env(safe-area-inset-bottom))}
+}
+/* The chat's message box inside a Needs you card or the island (L660). */
+.qreply{margin-top:10px}
+.composer.composer-embedded{position:static;padding:0;margin:0;width:auto;max-width:none;background:none;border:0;box-shadow:none}
+.composer.composer-embedded .composer-inner{margin:0;max-width:none}
+.composer.composer-embedded .box2 textarea{min-height:22px}
+.isl-reply{gap:8px}.isl-reply .composer.composer-embedded{width:100%}
+/* The message box on the island's dark card (L660): light text on a soft fill, the island grows with it. */
+.island .composer-embedded .box2{background:rgba(255,255,255,.1);border-color:rgba(255,255,255,.18);box-shadow:none}
+.island .composer-embedded textarea{color:#fff}.island .composer-embedded textarea::placeholder{color:rgba(255,255,255,.6)}
+.island .composer-embedded .icon-btn,.island .composer-embedded .mic-btn{color:rgba(255,255,255,.8)}
+.island .composer-embedded .attach{background:rgba(255,255,255,.12);color:#fff;border-color:rgba(255,255,255,.2)}
+.island .isl-reply{width:100%;min-width:0}
+.isl-name.head-name{flex:0 1 auto;margin-right:auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;text-align:left}

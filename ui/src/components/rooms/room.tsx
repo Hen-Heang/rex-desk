@@ -1,3 +1,4 @@
+import { openProfile } from '../../features/agents/store';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueries } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
@@ -9,11 +10,16 @@ import { messagesQuery, useSnapshot } from '../../lib/query';
 import type { Snapshot } from '../../lib/types';
 import { useUi } from '../../lib/ui-store';
 import { Av, initials } from '../../classic/av';
-import { Stage } from '../../classic/stage';
+import { Stage, useDetachKey } from '../../classic/stage';
+import { ChatHead, ICONS, type MenuGroup } from '../chat/head';
+import { badgeOf } from '../../lib/chat-head';
+import { detach } from '../../lib/detach';
+import { nowText } from '../../classic/rail';
 import { usePanes } from '../../classic/panes';
 import { Picker } from '../picker';
 import { ErrorView } from '../views';
 import { Composer, type Tag } from '../chat/composer';
+import { FloatPop } from '../chat/float-pop';
 import { DecisionCard } from '../chat/decision';
 import { SpeakButton } from '../chat/voice';
 import { CopyButton } from '../chat/copy';
@@ -48,9 +54,9 @@ function Room({ snap, room }: { snap: Snapshot; room: AnyRoom }) {
   const go = useNavigate();
   const sideOn = usePanes(state => state.side), togglePane = usePanes(state => state.toggle);
   const [reply, setReply] = useState<Reply>(null);
-  const [agentsPop, setAgentsPop] = useState(false);
+  const [agentsPop, setAgentsPop] = useState(false), agentsChip = useRef<HTMLButtonElement>(null);
   const [, setTick] = useState(0);
-  const chat = `room:${room.id}`;
+  const chat = `room:${room.id}`, detachKey = useDetachKey();
 
   const runIds = useMemo(() => runIdsOf(snap, room), [snap, room]);
   const logs = useQueries({ queries: runIds.map(id => ({ ...messagesQuery(id, 400), refetchInterval: 15000 })) });
@@ -125,7 +131,7 @@ function Room({ snap, room }: { snap: Snapshot; room: AnyRoom }) {
     const face = same ? null : message.from.label === 'Rex Agent' || !agent ? <Av name={message.from.label} size="sm" /> : <Av name={message.from.label} agent={agentOf(message.from.id)} size="sm" />;
     return (
       <div key={message.id} className={`msg rmsg ${same ? 'cont' : ''}`} data-msg={message.id}>
-        <div className="ravcol" title={agent ? t`${message.from.label}'s card` : undefined}>{face}</div>
+        <div className="ravcol" title={agent && agentOf(message.from.id) ? t`Open ${message.from.label}'s profile` : undefined} onClick={agent && agentOf(message.from.id) ? () => openProfile(message.from.id) : undefined}>{face}</div>
         <div className="bubble">
           <div className="who rwho"><strong className={`nc${nameHash(message.from.label)}`}>{message.from.label}</strong>{telegram ? <span className="rtg-tag">{t('Telegram')}</span> : null}<span>{hhmm(message.at)}</span>
             {agent ? <><SpeakButton text={message.text} /><CopyButton className="rreply" /></> : null}
@@ -154,19 +160,25 @@ function Room({ snap, room }: { snap: Snapshot; room: AnyRoom }) {
 
   useEffect(() => {
     if (!agentsPop) return;
-    const away = (event: PointerEvent) => { if (!(event.target as Element).closest?.('.agents-pop-host, .pop')) setAgentsPop(false); };
+    const away = (event: PointerEvent) => { if (!(event.target as Element).closest?.('.agents-pop-host, .float-pop, .pop')) setAgentsPop(false); };
     document.addEventListener('pointerdown', away); return () => document.removeEventListener('pointerdown', away);
   }, [agentsPop]);
 
-  const actions = <>
-    {room.endedAt ? null : <><button type="button" className="btn small" data-action="room-end" onClick={() => void end()} title={t('End the meeting. The room and its history stay.')}>{t('End meeting')}</button>{' '}</>}
-    {room.away?.on ? <button type="button" className="btn small away-on" data-action="away-stop" onClick={() => void stopAway()}>{t('Away mode on · Stop')}</button> : <button type="button" className="btn small" data-action="away-start" onClick={() => awayDialog(room)} title={t('Let the agents keep working while you are away')}>{t('Away mode')}</button>}{' '}
-    {sideOn ? null : <button type="button" className="btn small" data-action="info-toggle" onClick={() => togglePane('side')} aria-label={t('Info')} title={t('Info')}>{t('Info')}</button>}
-  </>;
+  const lead = working.map((member: any) => (snap.runs || []).find((run: { id: string }) => run.id === member.runId) as { activity?: { verb?: string; tool?: string } } | undefined).find((item?: { activity?: { verb?: string } }) => item?.activity?.verb)?.activity || (working.length ? { verb: 'Thinking' } : null);
+  const addSomeone = () => { const pick = document.querySelector<HTMLElement>('#members .members .pick2-btn'); if (pick) pick.click(); else if (!sideOn) togglePane('side'); };
+  const menu: MenuGroup[] = [{ title: t('Chat'), items: [
+    ...(free.length ? [{ id: 'add', label: t('Add someone'), icon: ICONS.add, run: addSomeone }] : []),
+    ...(detachKey ? [{ id: 'window', label: t('Open in its own window'), icon: ICONS.window, run: () => { detach(detachKey); } }] : []),
+    ...(room.endedAt ? [] : [{ id: 'room-end', label: t('End meeting'), icon: ICONS.end, run: () => void end() }]),
+    { id: 'away', label: t('Away mode'), icon: ICONS.away, on: Boolean(room.away?.on), run: () => { if (room.away?.on) void stopAway(); else awayDialog(room); } },
+  ] }];
+  const head = <ChatHead title={room.name} avatar={<Av name={room.name} size="sm" members={room.members.map((member: any) => member.id)} agents={snap.specialists || []} image={room.image} roomId={room.id} at={room.imageAt} />}
+    badge={lead ? badgeOf(lead) : ''} badgeText={lead ? nowText(lead) : ''} sub={replying.length ? (replying.length === 1 ? t`${replying[0]} is replying…` : t`${replying.length} agents are replying…`) : meta}
+    working={working.length > 0} onStop={() => { for (const member of working) void stopRun(member.runId); }} stopTitle={t('Stop every agent working in this meeting')} menu={menu} />;
   const members = sideOn ? null : (
     <div className="members">
       {room.members.map((member: any) => <span key={member.id} className={`chip member ${member.state}`}><button type="button" className="member-open" onClick={() => openMember(member)} title={t`Open ${member.name}`}><span className={`dot ${DOT[member.state] || ''}`} /><strong>{member.name}</strong><span className="mlabel">{member.label}</span></button><button type="button" className="btn small x" onClick={() => void removeMember(member.id)} title={t('Remove from the room')}>×</button></span>)}
-      {free.length ? <Picker id="room-add-pick" label={t('Add an agent to this meeting')} value="" placeholder="+ Add agent" searchable={free.length > 6} items={free.map(agent => ({ value: agent.id, label: agent.name, hint: `${agent.projectSlug} · ${agent.status?.label || t('Idle')}` }))} onChange={value => void addMember(value)} /> : null}
+      {free.length ? <Picker id="room-add-pick" label={t('Add an agent to this meeting')} value="" placeholder={`+ ${t('Add agents')}`} searchable={free.length > 6} items={free.map(agent => ({ value: agent.id, label: agent.name, hint: `${agent.projectSlug} · ${agent.status?.label || t('Idle')}` }))} onChange={value => void addMember(value)} /> : null}
     </div>
   );
   const banner = <>
@@ -174,13 +186,13 @@ function Room({ snap, room }: { snap: Snapshot; room: AnyRoom }) {
     {away ? <div className="away-banner"><span className="dot working" /><span><b>{t('Away mode')}</b> · {t`${away}. Write here to end it.`}</span></div> : null}
   </>;
   const top = reply ? <div className="replybar"><span>{t('Replying to')} <b>{reply.name}</b> <span className="muted">{reply.text}</span></span><button type="button" className="ag-x" onClick={() => { setReply(null); document.getElementById('draft')?.focus(); }} aria-label={t('Cancel the reply')} title={t('Cancel the reply')}><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" /></svg></button></div> : null;
-  const foot = <span className="agents-pop-host"><button type="button" className="btn small agents-btn" onClick={() => setAgentsPop(!agentsPop)} aria-haspopup="true" title={t("Each agent's AI and model")}>{t('AI · Model')} <span aria-hidden="true">▴</span></button><div className="agents-pop" id="agents-pop" role="dialog" aria-label={t('Agents')} hidden={!agentsPop}>{agentsPop ? <RoomAgents snap={snap} room={room} /> : null}</div></span>;
+  const foot = <span className="agents-pop-host"><button ref={agentsChip} type="button" className="set-chip agents-btn" data-action="agents" onClick={() => setAgentsPop(!agentsPop)} aria-haspopup="dialog" aria-expanded={agentsPop} title={t("Each agent's AI and model")}><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.2" /><path d="M3 19c.6-3.2 3-5 6-5s5.4 1.8 6 5" /><path d="M16 4.8a3.2 3.2 0 0 1 0 6.4M18 14.3c1.7.7 2.7 2.3 3 4.7" /></svg><span className="chip-model">{t`${room.members.length} agents`}</span></button>{agentsPop ? <FloatPop anchor={agentsChip} className="set-pop room-agents-pop" id="agents-pop" role="dialog" label={t('Agents')}><RoomAgents snap={snap} room={room} /></FloatPop> : null}</span>;
 
   return (
     <>
-      <Stage title={room.name} meta={meta} actions={actions} members={members} banner={banner} feedClass="room" feedRef={scroller} onScroll={onScroll} sideClass="info"
+      <Stage title={room.name} float head={head} members={members} banner={banner} feedClass="room" feedRef={scroller} onScroll={onScroll} sideClass="info"
         side={sideOn ? <RoomSide snap={snap} room={room} events={events} close={() => togglePane('side')} onOpen={(kind, id) => { if (kind === 'task') location.hash = `#/task?id=${encodeURIComponent(id)}`; else if (kind === 'worktrees') location.hash = '#/worktrees'; else openMember({ id, runId: kind === 'run' ? id : '' }); }} onRemove={id => void removeMember(id)} onAdd={id => void addMember(id)} /> : null}
-        composer={<Composer chatKey={chat} placeholder={t('Message the meeting (Rex Agent answers unless you @mention someone)…')} commands={[]} onSend={send} mentions={mentions} tasks={taskTags} top={top} foot={foot} onKey={onKey} />}>
+        composer={<Composer chatKey={chat} placeholder={t('Message, @ to ask one agent, hold Space to talk')} commands={[]} onSend={send} mentions={mentions} tasks={taskTags} top={top} foot={foot} onKey={onKey} />}>
         <div className="feed-flow" onClick={event => { const file = (event.target as Element).closest<HTMLElement>('[data-file-open]'); if (file) { event.preventDefault(); void openFile(file.dataset.fileOpen!); } }}>
           {messages.length ? messages.map(render)
             : <div className="empty"><h2>{room.name}</h2><p>{t('Mention an agent with @ to talk to it, and a task with #. Agents answer only when they are mentioned, and each one reads this room before it answers.')}</p></div>}

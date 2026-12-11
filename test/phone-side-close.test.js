@@ -11,7 +11,7 @@ const IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebK
 const PHONE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, userAgent: IPHONE };
 const SHOTS = process.env.PHONE_SIDE_SHOTS;
 
-test('on a phone the chat side panel starts closed, opens from More, and its X closes it', async () => {
+test('on a phone the chat side panel starts closed, opens from its button in the head, and its X closes it', async () => {
   const dir = mkdtempSync(path.join(process.env.TEMP || process.cwd(), 'rex-phone-side-'));
   const memory = process.env.REX_DESK_MEMORY; process.env.REX_DESK_MEMORY = path.join(dir, 'memory');
   const app = await createApp({ dataDirectory: path.join(dir, 'data'), port: 0, requireAccount: false, runnerFactory });
@@ -35,8 +35,7 @@ test('on a phone the chat side panel starts closed, opens from More, and its X c
     await page.waitForTimeout(300);
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, '1-open-chat.png') });
     assert.equal(await side.isVisible(), false, 'the side panel covers the chat when it opens');
-    await page.getByRole('button', { name: 'More' }).click();
-    await page.locator('.m-sheet [data-action="chat-info"]').click();
+    await page.locator('.chat-head [data-pane="side"]').click();
     await side.locator('.side-x').waitFor({ state: 'visible' });
     if (SHOTS) await page.screenshot({ path: path.join(SHOTS, '2-side-open.png') });
     await side.locator('.side-x').tap();
@@ -45,8 +44,9 @@ test('on a phone the chat side panel starts closed, opens from More, and its X c
     assert.equal(await side.isVisible(), false, 'the X did not close the side panel');
     await page.reload();
     await page.waitForFunction(() => document.querySelector('#feed-inner')?.textContent.includes('Answer 19'), null, { timeout: 20000 });
-    await page.getByRole('button', { name: 'More' }).click();
-    await page.locator('.m-sheet [data-action="chat-info"]').click();
+    // A busy test machine can still be laying the page out after a reload; wait until the head button sits on the screen.
+    await page.waitForFunction(() => { const box = document.querySelector('.chat-head [data-pane="side"]')?.getBoundingClientRect(); return box && box.width > 0 && box.left >= 0 && box.right <= innerWidth && box.top >= 0; }, null, { timeout: 20000 }).catch(async error => { throw new Error(`${error.message} ${JSON.stringify(await page.evaluate(() => { const box = document.querySelector('.chat-head [data-pane="side"]')?.getBoundingClientRect(); const stage = document.querySelector('.stage')?.getBoundingClientRect(); return { box: box && [box.left, box.top, box.right], vw: innerWidth, dw: document.documentElement.scrollWidth, sx: scrollX, sy: scrollY, stage: stage && [stage.left, stage.width], side: document.querySelector('.stage > .side')?.getBoundingClientRect().width, cls: document.querySelector('.stage')?.className, scrolled: [...document.querySelectorAll('*')].filter(node => node.scrollTop > 0).map(node => `${node.tagName.toLowerCase()}.${String(node.className).replace(/ +/g, '.')}=${node.scrollTop}/${node.scrollHeight}/${node.clientHeight}/${getComputedStyle(node).overflowY}`), focus: `${document.activeElement?.tagName}.${document.activeElement?.className}`, store: Object.keys(localStorage).filter(key => /side|pane/.test(key)).map(key => `${key}=${localStorage.getItem(key)}`) }; }))}`); });
+    await page.locator('.chat-head [data-pane="side"]').click();
     await side.locator('.side-x').waitFor({ state: 'visible' });
     await page.keyboard.press('Escape');
     await page.waitForTimeout(300);
