@@ -3222,5 +3222,13 @@
  "Message, @ to ask one agent, hold Space to talk": "메시지 입력, @로 한 에이전트에게 묻기, Space를 누르고 말하기",
  "Files it touched": "수정한 파일",
  "Kill this clone? {0} takes the task over from here.": "이 분신을 종료할까요? 여기서부터 {0}이(가) 작업을 이어받아요.",
- "Kill this clone?": "이 분신을 종료할까요?"
+ "Kill this clone?": "이 분신을 종료할까요?",
+ "Acceptance criteria": "인수 기준",
+ "{0} of {1} PASS": "{1}개 중 {0}개 PASS",
+ "PASS": "PASS",
+ "FAIL": "FAIL",
+ "BLOCKED": "BLOCKED",
+ "NOT TESTED": "NOT TESTED",
+ "Add a criterion: how to tell it works…": "기준 추가: 제대로 동작하는지 확인하는 방법…",
+ "Add an acceptance criterion": "인수 기준 추가"
 }
