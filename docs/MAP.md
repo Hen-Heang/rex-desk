@@ -62,6 +62,8 @@ Find the job in the first table, open that file, and search for the name given. 
 
 **Billing.** The desk opens Stripe through `billingCheckout` and `billingPortal` in `src/rexdesk-account.js`. `ui/src/features/settings/tab-backup.tsx` draws the plan. Everything else is in `rex-desk-api`.
 
+**Feature flags.** `FeatureFlags` in `src/feature-flags.js` keeps what the account server allows (`/v1/flags`, or `/flags` signed out) in `feature-flags.json` in the data folder, refreshes it in the background and never makes anything wait. `/api/state` hands it to the page as `flags`; `useFlag` in `ui/src/lib/flags.ts` hides a feature that is off. Admins switch flags per plan on the account server's Features page.
+
 **Release.** `.github/workflows/desktop.yml` stamps the version (`desktop/version.mjs`), packs Node and the server (`desktop/stage.mjs`), builds the Tauri app in `desktop/src-tauri/`, tries the installers, and publishes with `scripts/release-desktop.mjs`. Installed apps update through `src/updates.js` and `ui/src/components/update.tsx`. This fork's desktop launcher sets `REX_DESK_OWN_BUILD=1`: its build skips upstream updates, takes only the fork's own (the `github` channel: `scripts/release-github.mjs` signs them with the `REX_OWN_RELEASE_KEY_PEM` secret into the `desktop-updates` release), and allows the person's own database without `REX_DESK_OWN_DATABASE`. An install that security software refused or ended before its first log line is `why: 'blocked'`, which the card shows as its own view; `desktop/src-tauri/windows/hooks.nsh` gives the update's installer window plain text.
 
 ## Server: `src/`
@@ -71,12 +73,16 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/server.js`: HTTP server, every route, startup, updates when idle, restart
 - `src/coordinator.js`: `Desk`: turns, queue, prompts, usage limits, steps, publishing
 - `src/store.js`: SQLite records, settings, encryption, versions
+- `src/db-tidy.js`: database compact, regroup and read-ahead before a desk opens, in a worker, with boot progress
 - `src/mcp.js`: the `desk_*` tools agents call
 - `src/stdio.js`: MCP over stdin and stdout, passed on to the running desk
 - `src/toolbox.js`: `desk_find` and `desk_run`: the person's other MCP tools and skills
 - `src/processes.js`: running programs, git helpers, making worktrees, free ports
 - `src/headless.js`: starts programs with no console window on Windows
 - `src/stall-watch.js`: logs what the server was doing when it froze
+- `src/keep-alive.js`: keeps idle local connections open so agent tool calls are not reset
+- `src/cut-log.js`: logs every connection the server cuts or that ends before its answer
+- `src/exit-log.js`: logs why the server exits, or that the last one was stopped from outside
 - `src/app-guard.js`: stops agents from harming Rex Desk itself
 
 ### AIs and runners
@@ -160,6 +166,7 @@ Find the job in the first table, open that file, and search for the name given. 
 ### Sign-in, cloud, and phone
 
 - `src/rexdesk-account.js`: Rex Desk account: sign-in, cloud key, billing
+- `src/feature-flags.js`: features the account server allows, kept for offline
 - `src/accounts.js`: local passphrase accounts
 - `src/mcp-signin.js`: OAuth sign-in to MCP servers
 - `src/mcp-bridge.js`: calls signed-in MCP servers without showing the token
@@ -241,8 +248,8 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `ui/src/components/chat/clones.tsx`: clones above an agent's chat; `cloneInfo` gives a clone's own chat its head badge, task chip and Hand back / Kill menu items
 - `ui/src/lib/chat-copy.ts`: the last messages of each opened chat kept in this browser, so a chat opens at once from that copy
 - `ui/src/components/chat/live-wait.tsx`: `LiveWait`, a chat with no copy yet shows the agent's plan step, its action and the files it touched over glass placeholder bubbles
-- `ui/src/components/chat/head.tsx` and `ui/src/lib/chat-head.ts`: the floating chat head (agent chats and group chats): avatar with the activity badge, plan bar with the last steps on hover, Stop, side panel button and the More menu; `Stage` with `float` lets the messages scroll under it
-- `ui/src/lib/detach.ts`: a chat in its own window (detach, bring back, see-through keys); the window itself is `detach` in `desktop/src-tauri/src/main.rs`
+- `ui/src/components/chat/head.tsx` and `ui/src/lib/chat-head.ts`: the floating chat head (agent chats and group chats): one name pill (avatar with the activity badge, plan bar with the last steps on hover, the phone's back arrow, a dot while the chat is also open in the Claude app), Stop, and one More menu that holds everything else (side panel, own window, see-through, Claude app, voice); in an own window it also drags the window and keeps the window buttons in the top-right corner; `Stage` with `float` lets the messages scroll under it
+- `ui/src/lib/detach.ts`: a chat in its own window (detach, bring back, see-through keys, `sideRoom`: the window grows to the right for the side panel, or the panel slides over as a sheet); the window itself is `detach` and its `grow` action in `desktop/src-tauri/src/main.rs`
 - `ui/src/components/groups.tsx`: sidebar folders
 - `ui/src/components/tasks/lanes.tsx`: Tasks: Lanes and Tree (classic look)
 - `ui/src/components/playbook.tsx`: playbook step row and editor; `ui/src/features/pages/project.tsx`: project page
@@ -259,7 +266,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `public/rex-core.js`: Rex Agent's picture
 - `ui/src/components/pick-agents.tsx`: choose agents
 - `ui/src/classic/side.tsx`: which computer an agent works on
-- `ui/src/classic/panes.ts`: the list and side panel shown or hidden; on a phone the side panel is a sheet that starts closed (the side panel button in the chat head opens it)
+- `ui/src/classic/panes.ts`: the list and side panel shown or hidden; on a phone the side panel is a sheet that starts closed (Side panel in the chat head's More menu opens it); a hidden list comes back from a thin edge on the left (`RailEdge` in `ui/src/routes/__root.tsx`) or a swipe in from the left on a phone
 - `public/agent-loop.js`: loop with no task source
 - `public/ai-names.js`: AI names
 - `public/ai-logos.js`: AI logos

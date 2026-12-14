@@ -1,4 +1,8 @@
-import { watchStalls, doing } from './stall-watch.js';
+import { tidyDatabase, warmDatabase } from './db-tidy.js';
+import { watchStalls, watchAnswers, openRequests, doing } from './stall-watch.js';
+import { holdIdleConnections } from './keep-alive.js';
+import { cutLog } from './cut-log.js';
+import { exitLog } from './exit-log.js';
 import { openDefault } from './open-default.js';
 import { aiProvider } from './codex.js';
 import { agyCommand } from './antigravity.js';
@@ -95,7 +99,8 @@ import { followDataMove, followMemoryMove, planDataMove, moveMedia, folderStatus
 import { readdirSync } from 'node:fs';
 import { knowledgeGraph } from './knowledge.js';
 import { BackoffPoll } from './poll-backoff.js';
-import { accountSignIn, accountDatabase, accountMe, accountReachable, accountRevokeAll, billingCheckout, billingPortal, billingPack, billingDetails, ACCOUNT_API } from './rexdesk-account.js';
+import { FeatureFlags } from './feature-flags.js';
+import { accountSignIn, accountDatabase, accountFlags, publicFlags, accountMe, accountReachable, accountRevokeAll, billingCheckout, billingPortal, billingPack, billingDetails, ACCOUNT_API } from './rexdesk-account.js';
 import { createSurvey } from './survey.js';
 import { bridge } from './local-ai.js';
 import { marketList, setToolOff, setItemTeam, setHookTeam, addTeamHook, removeTeamHook, placeInstalled, HOOK_EVENTS_OK } from './market.js';
@@ -205,7 +210,7 @@ const settled = (promise, ms = SIGN_IN_POLL_MS) => Promise.race([promise, new Pr
 
 const signInsFor = (desk, response) => desk.mcpSignIns().map(item => response.rexRemote ? { ...item, link: '', elsewhere: true } : item);
 
-export async function createApp({ dataDirectory, port = defaultPort(), runnerFactory, tailscale, fetcher, agentCommand, imageFetcher = fetch, typesafeFetcher, namingFetcher, cloudClientFactory, accountFetcher, accountApi, requireAccount = !process.env.NODE_TEST_CONTEXT && !devSkipSetup(), ownDatabase = process.env.REX_DESK_OWN_DATABASE === '1' || process.env.REX_DESK_OWN_BUILD === '1', updateOptions, catchUp = false, computerFactory, voiceFactory, awakeFactory, peerFetcher, dpapi } = {}) {
+export async function createApp({ dataDirectory, port = defaultPort(), runnerFactory, tailscale, fetcher, agentCommand, imageFetcher = fetch, typesafeFetcher, namingFetcher, cloudClientFactory, accountFetcher, accountApi, requireAccount = !process.env.NODE_TEST_CONTEXT && !devSkipSetup(), ownDatabase = process.env.REX_DESK_OWN_DATABASE === '1' || process.env.REX_DESK_OWN_BUILD === '1', updateOptions, catchUp = false, computerFactory, voiceFactory, awakeFactory, peerFetcher, dpapi, flagsEveryMs = Number(process.env.REX_DESK_FLAGS_MS) || undefined } = {}) {
   // A hand-typed database or a Turso account of their own is off unless started with REX_DESK_OWN_DATABASE=1 or from the fork's own build.
   const ACCOUNT_ONLY = 'Cloud backup comes with your Rex Desk account. Turn it on in Settings, Backup and updates.';
   const ownDatabaseOnly = () => { if (!ownDatabase) throw Object.assign(new Error(ACCOUNT_ONLY), { status: 403 }); };
@@ -262,19 +267,42 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
   let bootStage = 'Starting Rex Desk';
   let restartWanted = false, session = null, address = '', tursoPending = null, tursoFound = null, accountPending = null, accountFound = null;
   const accountOptions = { ...(accountFetcher ? { fetcher: accountFetcher } : {}), ...(accountApi ? { base: accountApi } : {}) };
+  const flagToken = () => session?.account?.token || session?.store?.cloud?.account?.saved?.token || '';
+  const featureFlags = new FeatureFlags({ file: path.join(dataRoot, 'feature-flags.json'), tokenOf: flagToken, ...(flagsEveryMs ? { everyMs: flagsEveryMs, checkMs: Math.min(15000, flagsEveryMs) } : {}),
+    fetchFlags: token => token ? accountFlags(token, accountOptions) : publicFlags(accountOptions) });
+  featureFlags.onChange(() => notify());
   const cloud = cloudClientFactory || accountFetcher || accountApi ? { ...(cloudClientFactory ? { clientFactory: cloudClientFactory, retryMs: 50 } : {}), ...(accountFetcher ? { accountFetcher } : {}), ...(accountApi ? { accountApi } : {}) } : undefined;
   // Watched from the start, not only once a session is open: after an update the server stopped answering for 75 s while it
   // opened the session, and nothing was logged because the watch began after that.
   if (catchUp) watchStalls({ logFile: path.join(dataRoot, 'server-error.log') });
   async function openSession(entry, vaultKey, { staySignedIn = false, remembered = false } = {}) {
+    // Each step is timed and written to the log, so a slow start says where its time went (L701).
+    const timing = [], began = Date.now(); let lap = began;
+    const mark = name => { const at = Date.now(); timing.push(`${name} ${((at - lap) / 1000).toFixed(1)} s`); lap = at; };
+    const folder = accounts ? accounts.directory(entry) : dataRoot;
+    doing('open session: database tidy');
+    await tidyDatabase(path.join(folder, 'desk.sqlite'), { stage: text => { if (bootStage) bootStage = text; }, log: line => console.error(`${new Date().toISOString()} ${line}`) });
+    mark('tidy');
     if (bootStage) bootStage = 'Opening your chats and agents';
+    doing('open session: read ahead');
+    await warmDatabase(path.join(folder, 'desk.sqlite'));
+    mark('read ahead');
+    // Between the steps the page's question "what are you doing?" gets its answer.
+    const breathe = () => new Promise(resolve => { setImmediate(resolve); });
     doing('open session: database');
-    const store = accounts ? new Store(accounts.directory(entry), { key: vaultKey, auth: { name: entry.email, kdf: entry.kdf, sealedKey: entry.sealedKey }, cloud }) : new Store(dataRoot, { cloud });
+    const store = accounts ? new Store(folder, { key: vaultKey, auth: { name: entry.email, kdf: entry.kdf, sealedKey: entry.sealedKey }, cloud }) : new Store(dataRoot, { cloud });
+    mark('database');
+    await breathe();
     doing('open session: agents and runs');
     const desk = new Desk(store, { root, runnerFactory, tailscale, fetcher, agentCommand, typesafeFetcher, namingFetcher, imageFetcher, ownRuntime: installedServer(root, dataDirectory), diskWatch: installedServer(root, dataDirectory) });
+    mark('agents');
+    await breathe();
     doing('open session: start');
     if (address) startDesk(desk, store);
+    mark('start');
     doing('');
+    const took = (Date.now() - began) / 1000, line = `${new Date().toISOString()} Opened the desk in ${took.toFixed(1)} s (${timing.join(', ')})`;
+    if (took >= 5) console.error(line); else if (catchUp) console.log(line);
     desk.computer = computer;
     if (catchUp) {
       watchStalls({ logFile: path.join(dataRoot, 'server-error.log') });
@@ -419,7 +447,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       if (!me?.space?.paid || billingWatch !== watch) return false;
       watch.stop(); billingWatch = null; billingSeen = null;
       const store = session?.store; if (!store) return false;
-      store.event('', 'billing-paid', { plan: me.plan }); joinAccount();
+      store.event('', 'billing-paid', { plan: me.plan }); joinAccount(); void featureFlags.refresh();
       if (store.cloud.checkSpace) { store.cloud.spaceAt = 0; void store.cloud.checkSpace(); }
       notify(); return false;
     }, { minMs: 5000, maxMs: 30000 });
@@ -434,7 +462,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     const token = opened.account?.token || store.cloud.account?.saved?.token; if (!token) return false;
     const me = known || await accountMe(token, accountOptions).catch(() => null);
     if (!me?.space?.paid || session !== opened || store.cloud.enabled) return false;
-    store.event('', 'billing-paid', { plan: me.plan, granted: true }); joinAccount(); notify(); return true;
+    store.event('', 'billing-paid', { plan: me.plan, granted: true }); joinAccount(); void featureFlags.refresh(); notify(); return true;
   })().finally(() => { planChecking = null; });
   async function handleAuth(request, response, url, peerSignedIn = false) {
     if (url.pathname === '/api/auth' && request.method === 'GET') {
@@ -535,7 +563,12 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     // This server closes its database and ends, so the installer can replace node.exe (its pre-install step would end it anyway).
     setTimeout(() => void handle.close().finally(() => process.exit(0)), 300);
   }
+  // Every request open now, so a server that stops answering can say what it was holding (stall-watch.js).
+  const inFlight = new Map();
+  let cuts = null;
   const handler = async (request, response) => {
+    inFlight.set(request, { response, at: Date.now(), what: `${request.method} ${String(request.url || '').split('?')[0].slice(0, 120)}` });
+    response.once('close', () => { const item = inFlight.get(request); inFlight.delete(request); if (cuts && item) cuts.closed(request, response, item.what, item.at); });
     doing(`${request.method} ${String(request.url || '').split('?')[0].slice(0, 120)}`);
     const early = (() => { try { const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.localAddress), page = new URL(request.url, 'http://local').pathname; return local && request.method === 'GET' && (page === '/api/boot' || (!page.startsWith('/api/') && page !== '/mcp' && !page.startsWith(BRIDGE_PATH) && !page.startsWith('/artifacts/'))); } catch { return false; } })();
     if (early && new URL(request.url, 'http://local').pathname === '/api/boot') return json(response, 200, { stage: bootStage, ready: !bootStage });
@@ -696,7 +729,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
         throw new Error('Unknown action.');
       }
       if (url.pathname === '/api/about' && request.method === 'GET') return json(response, 200, await aboutRexDesk({ store, rooms: desk.rooms.list(), update: updates.status(), install: process.env.REX_DESK_EXE ? path.dirname(process.env.REX_DESK_EXE) : root, fresh: url.searchParams.has('fresh') }));
-      if (url.pathname === '/api/state') { const snapshot = desk.snapshot(); return jsonCached(response, request, 200, { ...snapshot, ...(response.rexRemote ? { mcpExpired: (snapshot.mcpExpired || []).map(item => ({ ...item, elsewhere: true })) } : {}), update: { ...updates.status(), whenIdle: updateWhenIdle, busy: busyAgents(store) }, cloudSync: session.cloud || null, account: { email: session.email, role: role() }, code: codeVersion(), surveyStamp, ...(devSkipSetup() && !response.rexRemote ? { devSkipSetup: true } : {}) }); }
+      if (url.pathname === '/api/state') { const snapshot = desk.snapshot(); return jsonCached(response, request, 200, { ...snapshot, ...(response.rexRemote ? { mcpExpired: (snapshot.mcpExpired || []).map(item => ({ ...item, elsewhere: true })) } : {}), update: { ...updates.status(), whenIdle: updateWhenIdle, busy: busyAgents(store) }, cloudSync: session.cloud || null, flags: featureFlags.values(), account: { email: session.email, role: role() }, code: codeVersion(), surveyStamp, ...(devSkipSetup() && !response.rexRemote ? { devSkipSetup: true } : {}) }); }
       if (['/api/database/turso-start', '/api/database/turso-finish', '/api/database/connect'].includes(url.pathname)) ownDatabaseOnly();
       if (url.pathname === '/api/database/turso-start' && request.method === 'POST') { tursoPending?.cancel(); tursoPending = await tursoSignIn(); return json(response, 200, { url: tursoPending.url }); }
       if (url.pathname === '/api/database/turso-finish' && request.method === 'POST') {
@@ -1567,7 +1600,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
   };
   // The window key file exists before the server answers, so the desktop app can read it as soon as it sees the server up.
   windowKey();
-  const server = http.createServer(handler);
+  const server = holdIdleConnections(http.createServer(handler));
   // The old server can hold the port a few seconds after it let go of the data folder (EADDRINUSE ended the new one), so a busy port is retried every 0.5 s for a minute.
   const listen = () => new Promise((resolve, reject) => { const fail = error => { server.off('listening', done); reject(error); }, done = () => { server.off('error', fail); resolve(); }; server.once('error', fail); server.once('listening', done); server.listen(port, '127.0.0.1'); });
   try {
@@ -1583,13 +1616,31 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
   } catch (error) { await closeSession(); unlinkSync(lockPath); throw error; }
   address = `http://127.0.0.1:${server.address().port}`;
   listenPort = server.address().port;
+  if (catchUp) {
+    watchAnswers(listenPort);
+    cuts = cutLog();
+    server.on('clientError', (error, socket) => cuts.clientError(error, socket));
+    server.on('close', () => console.error(`${new Date().toISOString()} Rex Desk server stopped listening on port ${listenPort}`));
+    // An error on the listening port after start (an accept that failed) was not heard before, so a port that stops taking connections said nothing.
+    server.on('error', error => console.error(`${new Date().toISOString()} Rex Desk server port ${listenPort} error: ${error.code || ''} ${error.message}`));
+    const held = setInterval(() => server.getConnections((error, connections) => {
+      // A live page's event stream stays open by design: only requests waiting for an answer count.
+      const waiting = [...inFlight.values()].filter(item => !/event-stream/.test(String(item.response.getHeader('content-type') || '')));
+      let first = null; for (const item of waiting) if (!first || item.at < first.at) first = item;
+      openRequests(waiting.length, error ? -1 : connections, first?.at || 0, first?.what || '');
+    }), 1000);
+    held.unref();
+  }
+  // After the desk opens: asked sooner, a signed-in desk looks signed out and would get the default plan's features for a moment.
+  // Tests without a pretend account service never reach the real one.
+  if (!process.env.NODE_TEST_CONTEXT || accountFetcher || accountApi) void opening.finally(() => { if (server.listening) featureFlags.start(); });
   // Written once this server owns the port, not by the app before it knows the start worked, so a newer app can tell a leftover server.
   if (process.env.REX_DESK_VERSION && !dataDirectory) { try { writeFileSync(path.join(dataRoot, 'server.version'), process.env.REX_DESK_VERSION); } catch {} }
   remoteOpen = () => {
     const desk = session?.desk, wanted = desk?.peers.settings().remote ? tailscaleAddresses() : [], key = wanted.join(',');
     if (key === remoteAt) return; remoteAt = key;
     for (const item of remoteServers.splice(0)) item.close();
-    for (const host of wanted) { const item = http.createServer(handler); item.on('error', error => session?.store.event('', 'remote-listen-error', { message: error.message })); item.listen(listenPort, host); remoteServers.push(item); }
+    for (const host of wanted) { const item = holdIdleConnections(http.createServer(handler)); item.on('error', error => session?.store.event('', 'remote-listen-error', { message: error.message })); item.listen(listenPort, host); remoteServers.push(item); }
   };
   void opening.then(() => { if (session) startDesk(session.desk, session.store); });
   let lastSync = Date.now(), ticks = 0;
@@ -1624,7 +1675,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
   const firstCheck = updates.state.supported ? setTimeout(() => void checkForUpdate(), 30000) : null;
   updateTimer?.unref(); firstCheck?.unref();
   const handle = { server, address, accounts, updates, sendSurvey, checkPlan, get restartWanted() { return restartWanted; }, get store() { return session?.store; }, get desk() { return session?.desk; }, async close() {
-    awake.set(false); computer.stop(); voice.stopAll(); clearInterval(timer); for (const item of remoteServers) item.close(); clearInterval(updateTimer); clearTimeout(firstCheck); await closeSession(); for (const client of clients) client.end();
+    awake.set(false); computer.stop(); voice.stopAll(); featureFlags.stop(); clearInterval(timer); for (const item of remoteServers) item.close(); clearInterval(updateTimer); clearTimeout(firstCheck); await closeSession(); for (const client of clients) client.end();
     server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); unlinkSync(lockPath);
   } };
   return handle;
@@ -1651,6 +1702,7 @@ async function startReplacement(port) {
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   // A failing background job is logged, not fatal: Node would otherwise end the whole server and every agent's chat.
   process.on('unhandledRejection', error => console.error(`Unhandled: ${error?.stack || error}`));
+  const life = exitLog({ file: path.join(process.env.REX_DATA_DIR || path.join(root, '.local'), 'server-alive.json'), version: process.env.REX_DESK_VERSION || '' });
   const app = await createApp({ catchUp: true });
   console.log(`Rex Desk: ${app.address}\nMCP: ${app.address}/mcp\n${app.store ? `Keys and history stay in ${app.store.directory}` : 'Locked: sign in from the dashboard.'}`);
   if (new URL(app.address).port === '4317') {
@@ -1658,7 +1710,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     void repairAutostart(root).catch(() => {});
   }
   let closing = false;
-  const shutdown = async () => { if (closing) return; closing = true; await app.close(); process.exit(0); };
+  const shutdown = async () => { if (closing) return; closing = true; life.because('asked to stop'); await app.close(); process.exit(0); };
   process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
   // Auto update: when HEAD moves and no agent works, a fresh server takes over; fast-forward only on a clean branch tracking a remote with no local commits.
   const run = (command, args) => { try { return execFileSync(command, args, { cwd: root, encoding: 'utf8', windowsHide: true, timeout: 120000, stdio: ['ignore', 'pipe', 'ignore'], shell: command === 'npm' }).trim(); } catch { return null; } };
@@ -1676,7 +1728,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   if (startedCode) { const pullTimer = setInterval(pullNewCode, 600000); pullTimer.unref(); setTimeout(pullNewCode, 60000).unref(); }
   setInterval(() => {
     if (closing || !app.restartWanted) return;
-    closing = true;
+    closing = true; life.because('restarting for new code');
     void startReplacement(Number(new URL(app.address).port)).then(() => Promise.race([app.close().catch(() => {}), new Promise(resolve => setTimeout(resolve, 10000))]).finally(() => process.exit(0)), () => { closing = false; });
   }, 1000).unref();
   if (startedCode) setInterval(() => {

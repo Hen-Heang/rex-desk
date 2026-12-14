@@ -5,7 +5,7 @@
   let lang = 'en'; try { lang = (localStorage.getItem('rex-lang') || (navigator.language || '').slice(0, 2)).toLowerCase(); } catch { lang = (navigator.language || '').slice(0, 2).toLowerCase(); }
   const L = (english, khmer, korean) => (lang === 'km' ? khmer : lang === 'ko' ? korean : english);
   const MARK = '<svg class="boot-mark" viewBox="0 0 64 64" width="44" height="44" aria-hidden="true"><defs><linearGradient id="rex-mark-g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a3a3a"/><stop offset="1" stop-color="#141414"/></linearGradient></defs><rect x="2" y="2" width="60" height="60" rx="14" fill="url(#rex-mark-g)"/><g fill="#fff"><rect x="16" y="16" width="14" height="14" rx="3"/><rect x="34" y="16" width="14" height="14" rx="3"/><rect x="16" y="34" width="14" height="14" rx="3"/><rect x="34" y="34" width="14" height="14" rx="3" opacity=".47"/></g></svg>';
-  let reason = '';
+  let reason = '', opening = false, readyAt = 0;
   // Failed page scripts retry twice (1 s, 3 s) under a new address so a slow first answer is not cached as a failure.
   const RETRY_AFTER = [1000, 3000];
   let retrying = 0;
@@ -22,10 +22,17 @@
     return true;
   }
   addEventListener('error', event => { if (event.target?.tagName === 'SCRIPT' && event.target.src && retryScript(event.target)) return; reason ||= event.message ? `${event.message}${event.filename ? ` in ${event.filename.replace(location.origin, '')}${event.lineno ? `:${event.lineno}` : ''}` : ''}` : (event.target?.src ? `Could not load ${event.target.src.replace(location.origin, '')}` : ''); }, true);
-  const showFailed = () => {
+  const showFailed = async () => {
     // The page script started (chat.js marks the screen) and is only waiting for a slow first answer: that is not a broken page.
     const boot = document.querySelector('#root > .boot'); if (!boot || boot.querySelector('h2') || boot.dataset.started) return;
     if (retrying) { setTimeout(showFailed, 500); return; }
+    // The server is still opening the desk (a one-time database compact can take minutes): the page waits for it, it is not broken.
+    // Once it is ready, the page gets the usual 8 s to start.
+    if (opening || (readyAt && Date.now() - readyAt < 8000)) { setTimeout(showFailed, 1000); return; }
+    // No answer seen yet (on a slow disk the page files can hold every connection past 8 s): ask once before calling it broken.
+    const now = await fetch('/api/boot', { cache: 'no-store' }).then(reply => reply.json()).catch(() => null);
+    if (now?.ready === false) { opening = true; setTimeout(showFailed, 1000); return; }
+    if (document.querySelector('#root > .boot') !== boot || boot.dataset.started) return;
     boot.classList.add('boot-msg'); boot.innerHTML = MARK + '<h2>' + L('Rex Desk could not open', 'Rex Desk មិនអាចបើកបានទេ', 'Rex Desk를 열지 못했어요') + '</h2><p class="boot-why"></p><p>' + L('A page file may be mid-edit, or the server may be updating.', 'ឯកសារទំព័រប្រហែលជាកំពុងត្រូវបានកែ ឬម៉ាស៊ីនមេកំពុងធ្វើបច្ចុប្បន្នភាព។', '페이지 파일을 수정하는 중이거나 서버가 업데이트하는 중일 수 있어요.') + '</p><div class="boot-actions"><button type="button" class="btn primary">' + L('Reload now', 'ផ្ទុកឡើងវិញឥឡូវនេះ', '지금 새로고침') + '</button><span class="boot-count"></span></div>';
     boot.querySelector('.boot-why').textContent = reason || L('The page script did not start.', 'ស្គ្រីបទំព័រមិនបានចាប់ផ្ដើមទេ។', '페이지 스크립트가 시작되지 않았어요.');
     boot.querySelector('button').onclick = () => location.reload();
@@ -50,9 +57,16 @@
     tick();
   };
   setTimeout(showFailed, 8000);
+  // Shows what the server is doing ("Making your database smaller and faster…: 40%") until it is ready. The page swaps its
+  // start screen for its own copy while it loads, so a moment without the label must not end the watch.
   const stageTimer = setInterval(async () => {
-    const label = document.querySelector('#root > .boot:not(.boot-failed) span'); if (!label) { clearInterval(stageTimer); return; }
-    try { const boot = await (await fetch('/api/boot', { cache: 'no-store' })).json(); if (boot.stage) label.textContent = `${boot.stage}…`; } catch { /* the server is still starting */ }
+    try {
+      const boot = await (await fetch('/api/boot', { cache: 'no-store' })).json();
+      if (boot.ready) { if (opening) readyAt = Date.now(); opening = false; clearInterval(stageTimer); return; }
+      opening = true;
+      const label = document.querySelector('#root > .boot:not(.boot-failed) span');
+      if (label && boot.stage) label.textContent = `${boot.stage}…`;
+    } catch { /* the server is still starting */ }
   }, 800);
   // Do not follow the relay's sign-in redirect: it fails like a stopped server and kept signed-out phones on "server stopped".
   async function deskState() {

@@ -37,7 +37,7 @@ test('a page script that fails to load is asked for again twice, then reported',
   assert.ok(retries().length >= 2);
 });
 
-test('the could not open screen waits while a script retry is still pending', () => {
+test('the could not open screen waits while a script retry is still pending', async () => {
   const part = () => ({ textContent: '', onclick: null });
   const boot = { innerHTML: '', dataset: {}, shown: 0, classes: new Set(), get classList() { return { add: name => boot.classes.add(name) }; }, querySelector: selector => (selector === 'h2' ? (boot.shown ? {} : null) : part()) };
   Object.defineProperty(boot, 'innerHTML', { set(html) { if (html.includes('could not open')) boot.shown++; }, get() { return ''; } });
@@ -51,7 +51,7 @@ test('the could not open screen waits while a script retry is still pending', ()
   timers.at(-2).fn();
   assert.equal(boot.shown, 0, 'not shown while the retried script is loading');
   added[0].onload();
-  timers.at(-1).fn();
+  await timers.at(-1).fn();
   assert.equal(boot.shown, 1, 'shown once the retry has finished and the page still did not start');
   assert.ok(boot.classes.has('boot-msg'));
 });
@@ -140,4 +140,83 @@ test('a device that lost its network says so at once, not "server stopped", and 
   navigator.onLine = true; reply = { ok: true, status: 200, type: 'basic' };
   await page.tick();
   assert.equal(page.location.reloads, 1);
+});
+
+test('the start screen shows what the server is doing, keeps watching while the page swaps its start screen, and stops once ready (L701)', async () => {
+  const intervals = [], cleared = [], label = { textContent: 'Opening Rex Desk…' };
+  let shown = true, reply = { stage: 'Making your database smaller and faster: 40%', ready: false };
+  const noop = () => {};
+  const sandbox = {
+    localStorage: { getItem: () => null }, navigator: { language: 'en' }, location: { origin: 'http://rex.test', href: 'http://rex.test/', reload: noop },
+    sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    fetch: async url => ({ ok: true, json: async () => (String(url).includes('/api/boot') ? reply : {}) }),
+    document: { querySelector: selector => (selector === '#root > .boot:not(.boot-failed) span' && shown ? label : null), createElement: () => ({}), head: { append: noop }, body: { append: noop } },
+    addEventListener: noop, setTimeout: () => 0, setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; }, clearInterval: id => cleared.push(id), URL,
+  };
+  vm.runInNewContext(readFileSync(new URL('../public/boot-watch.js', import.meta.url), 'utf8'), sandbox);
+  const index = intervals.findIndex(item => item.ms === 800), stage = intervals[index];
+  shown = false; await stage.fn();
+  assert.equal(cleared.includes(index + 1), false, 'a moment without the start screen does not end the watch');
+  shown = true; await stage.fn();
+  assert.equal(label.textContent, 'Making your database smaller and faster: 40%…');
+  reply = { stage: '', ready: true }; await stage.fn();
+  assert.ok(cleared.includes(index + 1), 'the watch ends once the desk is ready');
+});
+
+test('a desk that is still opening (a long one-time compact) never shows "could not open"; the page gets its usual time once ready (L701)', async () => {
+  const intervals = [], timers = [], noop = () => {};
+  const boot = { dataset: {}, classes: new Set(), get classList() { return { add: name => boot.classes.add(name) }; }, querySelector: () => null };
+  let reply = { stage: 'Making your database smaller and faster: 10%', ready: false };
+  const sandbox = {
+    localStorage: { getItem: () => null }, navigator: { language: 'en' }, location: { origin: 'http://rex.test', href: 'http://rex.test/', reload: noop },
+    sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    fetch: async () => ({ ok: true, json: async () => reply }),
+    document: { querySelector: selector => (selector === '#root > .boot' ? boot : null), createElement: () => ({}), head: { append: noop }, body: { append: noop } },
+    addEventListener: noop, setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; }, clearInterval: noop, URL,
+  };
+  vm.runInNewContext(readFileSync(new URL('../public/boot-watch.js', import.meta.url), 'utf8'), sandbox);
+  const stage = intervals.find(item => item.ms === 800);
+  await stage.fn();
+  timers.find(item => item.ms === 8000).fn();
+  assert.equal(boot.classes.has('boot-msg'), false, 'not called broken while the server says it is opening');
+  assert.ok(timers.some(item => item.ms === 1000), 'it looks again in a second');
+  reply = { stage: '', ready: true }; await stage.fn();
+  timers.filter(item => item.ms === 1000).at(-1).fn();
+  assert.equal(boot.classes.has('boot-msg'), false, 'just after ready the page still has time to start');
+});
+
+test('when no answer was seen by the 8 s check (page files still loading on a slow disk), it asks the server before calling the page broken (L701)', async () => {
+  const timers = [], noop = () => {};
+  const boot = { dataset: {}, classes: new Set(), get classList() { return { add: name => boot.classes.add(name) }; }, querySelector: () => null };
+  const sandbox = {
+    localStorage: { getItem: () => null }, navigator: { language: 'en' }, location: { origin: 'http://rex.test', href: 'http://rex.test/', reload: noop },
+    sessionStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    fetch: async () => ({ ok: true, json: async () => ({ stage: 'Opening your desk', ready: false }) }),
+    document: { querySelector: selector => (selector === '#root > .boot' ? boot : null), createElement: () => ({}), head: { append: noop }, body: { append: noop } },
+    addEventListener: noop, setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, setInterval: () => 0, clearInterval: noop, URL,
+  };
+  vm.runInNewContext(readFileSync(new URL('../public/boot-watch.js', import.meta.url), 'utf8'), sandbox);
+  await timers.find(item => item.ms === 8000).fn();
+  assert.equal(boot.classes.has('boot-msg'), false);
+  assert.equal(timers.at(-1).ms, 1000, 'it looks again in a second');
+});
+
+test('presence keeps one report in flight, so reports waiting for an opening desk cannot fill the browser connections (L701)', async () => {
+  const calls = [], handlers = {}, intervals = [];
+  let finish = [];
+  const sandbox = {
+    document: { visibilityState: 'visible', hasFocus: () => true },
+    window: { addEventListener: (name, fn) => { handlers[name] = fn; } },
+    fetch: (url, options) => { calls.push(JSON.parse(options.body)); return new Promise(done => finish.push(done)); },
+    setInterval: (fn, ms) => { intervals.push({ fn, ms }); return 1; },
+  };
+  sandbox.window.rexView = '';
+  vm.runInNewContext(readFileSync(new URL('../public/presence.js', import.meta.url), 'utf8'), sandbox);
+  assert.equal(calls.length, 1);
+  intervals[0].fn(); intervals[0].fn(); intervals[0].fn();
+  assert.equal(calls.length, 1, 'no new report while one waits');
+  finish.shift()(); await new Promise(done => setTimeout(done, 0));
+  assert.equal(calls.length, 2, 'the waiting report goes once the first is answered, once');
+  handlers.pagehide({ type: 'pagehide' });
+  assert.equal(calls.length, 3, 'leaving the page reports at once, even with one waiting');
 });
