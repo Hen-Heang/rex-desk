@@ -337,6 +337,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `scripts/i18n-keys.mjs`: texts with no Khmer yet
 - `scripts/release-desktop.mjs`: publishes the installers
 - `scripts/release-github.mjs`: signs this fork's build for its own app
+- `scripts/sync-upstream.mjs`: this fork only; merges the owner's repo (upstream/master) into develop, reuses remembered conflict fixes, runs the merge's and the fork's own tests, and pushes only with --push (--continue after fixing conflicts by hand)
 - `scripts/try-installers.ps1`, `scripts/try-installers.sh`: try them in CI (every wait capped; `test/try-installers.test.js`; this fork's CI skips it and builds only Windows and Mac)
 - `scripts/computer-windows.ps1`: Windows worker of `src/computer.js`
 - `scripts/electron-isolation.cjs`: keeps a tested Electron app apart
