@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../lib/api';
 import { t, locale } from '../../lib/i18n';
@@ -123,6 +123,7 @@ function useDraft(value: string) {
 const historyOpen: Record<string, boolean> = {};
 function LocalTask({ snap, task, book }: { snap: Snapshot; task: Task; book?: Playbook | null }) {
   const { open, refresh, say } = useDesk();
+  const criteriaHeading = useId();
   const move = useLaneMove();
   const projects = useProjects();
   const agents = snap.specialists || [], tasks = (snap.tasks || []).filter(item => item.local);
@@ -173,7 +174,7 @@ function LocalTask({ snap, task, book }: { snap: Snapshot; task: Task; book?: Pl
           <Pieces snap={snap} task={task} local={tasks} />
           <section className="lt-sec"><h3>{t('Description')}</h3><textarea id="lt-desc" className="lt-desc" placeholder={t('What needs doing, and how to tell it is done.')} value={desc.draft} onFocus={() => desc.setEditing(true)} onChange={event => desc.setDraft(event.target.value)} onBlur={() => { desc.setEditing(false); if (desc.draft !== (task.description || '')) void save({ description: desc.draft }); }} /></section>
           <section className="lt-sec">
-            <h3>{t('Acceptance criteria')}{criteria.length ? <> <span>{t`${criteria.filter(item => item.status === 'PASS').length} of ${criteria.length} PASS`}</span></> : null}</h3>
+            <h3 id={criteriaHeading}>{t('Acceptance criteria')}{criteria.length ? <> <span>{t`${criteria.filter(item => item.status === 'PASS').length} of ${criteria.length} PASS`}</span></> : null}</h3>
             <ul className="lt-crit">{criteria.map(item => (
               <li key={item.id}>
                 <span className={`crit-st ${item.status.replace(' ', '-').toLowerCase()}`}>{criterionWord(item.status)}</span>
@@ -183,7 +184,7 @@ function LocalTask({ snap, task, book }: { snap: Snapshot; task: Task; book?: Pl
                 {x(t('Remove'), () => void save({ criteria: criteria.filter(entry => entry.id !== item.id).map(entry => entry.text) }))}
               </li>
             ))}</ul>
-            <form className="lt-inline" onSubmit={event => void addCriterion(event)}><input name="text" type="text" maxLength={300} placeholder={t('Add a criterion: how to tell it works…')} autoComplete="off" aria-label={t('Add an acceptance criterion')} value={criterion} onChange={event => setCriterion(event.target.value)} /></form>
+            <form className="lt-inline" onSubmit={event => void addCriterion(event)}><input name="text" type="text" maxLength={300} placeholder={t('Add a criterion: how to tell it works…')} autoComplete="off" aria-labelledby={criteriaHeading} value={criterion} onChange={event => setCriterion(event.target.value)} /></form>
           </section>
           <section className="lt-sec">
             <h3>{t('Checklist')}{task.checklist?.length ? <> <span>{t`${task.checklist.filter(item => item.done).length} of ${task.checklist.length}`}</span></> : null}</h3>
