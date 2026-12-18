@@ -66,6 +66,31 @@ test('the keyboard alone switches chats, types into the message box, walks lists
     assert.equal(await page.locator('#composer textarea').inputValue(), 'hi');
     await page.locator('#composer textarea').fill('');
 
+    // A click on the messages leaves no box focused, so the cursor goes back to the message box: typing goes straight in,
+    // and a Korean input method is already on for the first key (with nothing editable focused the browser turns it off).
+    await page.evaluate(() => document.activeElement.blur());
+    const feed = await page.locator('#feed').boundingBox();
+    await page.mouse.click(feed.x + feed.width / 2, feed.y + feed.height - 40);
+    await waitBox('a click on the messages');
+    // Selecting text to copy keeps the selection: the cursor stays out of the box.
+    await page.evaluate(() => {
+      const note = document.createElement('p'); note.id = 'pick-me'; note.textContent = 'some words to copy'; document.querySelector('#feed').prepend(note);
+      document.activeElement.blur();
+    });
+    const words = await page.locator('#pick-me').boundingBox();
+    await page.mouse.move(words.x + 2, words.y + words.height / 2); await page.mouse.down();
+    await page.mouse.move(words.x + words.width - 2, words.y + words.height / 2, { steps: 5 }); await page.mouse.up();
+    await page.waitForTimeout(200);
+    assert.ok(await page.evaluate(() => getSelection().toString().length > 5 && !document.activeElement.matches('#composer textarea')), 'selected text stays selected');
+    await page.evaluate(() => { getSelection().removeAllRanges(); document.querySelector('#pick-me').remove(); });
+    // A button in the messages (copy, read aloud) clicked with the mouse hands the cursor back too; pressed by the keyboard it keeps it.
+    await page.evaluate(() => { const button = document.createElement('button'); button.id = 'press-me'; button.textContent = 'Copy'; document.querySelector('#feed').append(button); button.scrollIntoView(); });
+    await page.locator('#press-me').click();
+    await waitBox('a mouse click on a button in the messages');
+    await page.locator('#press-me').focus(); await page.keyboard.press('Enter'); await page.waitForTimeout(200);
+    assert.equal(await page.evaluate(() => document.activeElement?.id), 'press-me', 'Enter on a button keeps the keyboard there');
+    await page.evaluate(() => document.querySelector('#press-me').remove());
+
     await page.locator('#rail .item').first().focus();
     // Up and Down walk the chat list with a visible focus ring.
     await page.keyboard.press('ArrowDown');
@@ -117,7 +142,7 @@ test('the keyboard alone switches chats, types into the message box, walks lists
     const help = page.getByRole('dialog', { name: 'Keyboard shortcuts' });
     await help.waitFor();
     const listed = await help.locator('kbd').allTextContents();
-    for (const combo of ['Ctrl+Alt+Space', 'Ctrl+Shift+↑ / ↓', 'Alt+↑ / ↓', 'Ctrl+1 … 9', 'Ctrl+[', 'Ctrl+K', 'Ctrl+,', 'Ctrl+/']) assert.ok(listed.includes(combo), `the list shows ${combo}`);
+    for (const combo of ['Start typing', 'Ctrl+Alt+Space', 'Ctrl+Shift+↑ / ↓', 'Alt+↑ / ↓', 'Ctrl+1 … 9', 'Ctrl+[', 'Ctrl+K', 'Ctrl+,', 'Ctrl+/']) assert.ok(listed.includes(combo), `the list shows ${combo}`);
     await page.keyboard.press('Escape');
     await help.waitFor({ state: 'detached' });
     await page.locator('.pf-trigger').click();
@@ -142,6 +167,87 @@ test('the keyboard alone switches chats, types into the message box, walks lists
     await macHelp.waitFor();
     assert.ok((await macHelp.locator('kbd').allTextContents()).includes('⌘⇧Space'), 'the Mac list shows Cmd+Shift+Space');
     await mac.close();
+  } finally {
+    await browser.close();
+    await app.close?.();
+    if (memory === undefined) delete process.env.REX_DESK_MEMORY; else process.env.REX_DESK_MEMORY = memory;
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may hold a file a moment */ }
+  }
+});
+
+// Rex keeps a chat in its own window and works in the main one: Ctrl+Alt+Space from the list or Tasks must land in that window's box.
+test('Ctrl+Alt+Space puts the cursor in the box of a chat that is open in its own window', async () => {
+  const dir = mkdtempSync(path.join(process.env.TEMP || process.cwd(), 'rex-keys-'));
+  const memory = process.env.REX_DESK_MEMORY; process.env.REX_DESK_MEMORY = path.join(dir, 'memory');
+  const app = await createApp({ dataDirectory: path.join(dir, 'data'), port: 0, requireAccount: false, runnerFactory });
+  const browser = await chromium.launch();
+  try {
+    await fetch(`${app.address}/api/config`, { method: 'PUT', headers: { 'content-type': 'application/json', 'x-rex-desk': '1' }, body: JSON.stringify({ ...app.store.config(), tourDismissed: true, name: 'Rex' }) });
+    const at = new Date().toISOString();
+    app.store.put('run', 'run-ann', { id: 'run-ann', role: 'specialist', computer: thisComputer(), title: 'Ann', provider: 'claude', state: 'completed', createdAt: at, taskIds: [] });
+    app.store.put('specialist', 'ann', { id: 'ann', name: 'Ann', projectSlug: 'demo', purpose: 'Ann for the demo app.', runId: 'run-ann' });
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' });
+    const page = await context.newPage();
+    await page.goto(`${app.address}/#/chat/run-ann`);
+    await page.locator('#composer textarea').waitFor({ timeout: 30_000 });
+    // The chat's menu opens it in its own window; the main window then shows only a note.
+    await page.locator('.head-more').first().click();
+    const [popup] = await Promise.all([page.waitForEvent('popup'), page.getByRole('menuitem', { name: 'Open in its own window' }).click()]);
+    await popup.locator('#composer textarea').waitFor({ timeout: 30_000 });
+    await page.waitForFunction(() => !document.querySelector('#composer textarea'));
+    const inPopupBox = () => popup.evaluate(() => document.activeElement?.matches('#composer textarea') || false);
+    const waitPopupBox = async what => { for (let i = 0; i < 50 && !(await inPopupBox()); i++) await page.waitForTimeout(100); assert.ok(await inPopupBox(), `${what}: the cursor is in the box of the chat's own window`); };
+    for (const [what, go] of [['from the list', null], ['from Tasks', '#/tasks']]) {
+      await popup.locator('button:visible').first().focus();
+      assert.equal(await inPopupBox(), false);
+      if (go) { await page.evaluate(hash => { location.hash = hash; }, go); await page.waitForFunction(hash => location.hash.startsWith(hash), go); }
+      await page.locator('#rail .place').first().focus();
+      await page.keyboard.press('Control+Alt+Space');
+      await waitPopupBox(what);
+      if (go) assert.ok((await page.evaluate(() => location.hash)).startsWith(go), 'the main window stays where it was');
+    }
+  } finally {
+    await browser.close();
+    await app.close?.();
+    if (memory === undefined) delete process.env.REX_DESK_MEMORY; else process.env.REX_DESK_MEMORY = memory;
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* Windows may hold a file a moment */ }
+  }
+});
+
+// A narrow main window shows only the note for a chat in its own window; like Slack, the list must stay one tap away.
+test('with a chat in its own window, the main window still reaches the list at any width', async () => {
+  const dir = mkdtempSync(path.join(process.env.TEMP || process.cwd(), 'rex-keys-'));
+  const memory = process.env.REX_DESK_MEMORY; process.env.REX_DESK_MEMORY = path.join(dir, 'memory');
+  const app = await createApp({ dataDirectory: path.join(dir, 'data'), port: 0, requireAccount: false, runnerFactory });
+  const browser = await chromium.launch();
+  try {
+    await fetch(`${app.address}/api/config`, { method: 'PUT', headers: { 'content-type': 'application/json', 'x-rex-desk': '1' }, body: JSON.stringify({ ...app.store.config(), tourDismissed: true, name: 'Rex' }) });
+    const at = new Date().toISOString();
+    app.store.put('run', 'run-ann', { id: 'run-ann', role: 'specialist', computer: thisComputer(), title: 'Ann', provider: 'claude', state: 'completed', createdAt: at, taskIds: [] });
+    app.store.put('specialist', 'ann', { id: 'ann', name: 'Ann', projectSlug: 'demo', purpose: 'Ann for the demo app.', runId: 'run-ann' });
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' });
+    const page = await context.newPage();
+    await page.goto(`${app.address}/#/chat/run-ann`);
+    await page.locator('#composer textarea').waitFor({ timeout: 30_000 });
+    await page.locator('.head-more').first().click();
+    const [popup] = await Promise.all([page.waitForEvent('popup'), page.getByRole('menuitem', { name: 'Open in its own window' }).click()]);
+    await popup.locator('#composer textarea').waitFor({ timeout: 30_000 });
+    const note = page.locator('.dt-note'), rail = page.locator('#rail');
+    await note.waitFor();
+    // Narrow: only the note shows, and its back button opens the list.
+    await page.setViewportSize({ width: 700, height: 800 });
+    await page.waitForFunction(() => !document.querySelector('#rail')?.checkVisibility());
+    const back = page.locator('.dt-lead').getByRole('button', { name: 'Back to the list' });
+    assert.ok(await back.isVisible(), 'a narrow main window shows a way back to the list');
+    await back.click();
+    await rail.waitFor({ state: 'visible' });
+    assert.ok(await page.locator('#rail').getByText('Ann').filter({ visible: true }).count(), 'the list shows the chats');
+    // Wide with the list hidden: the list button on the note brings it back.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.keyboard.press('Control+b');
+    await page.waitForFunction(() => document.documentElement.classList.contains('rail-off'));
+    await page.locator('.dt-lead .pane-toggle').click();
+    await page.waitForFunction(() => !document.documentElement.classList.contains('rail-off'));
   } finally {
     await browser.close();
     await app.close?.();

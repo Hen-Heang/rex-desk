@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { openAccounts } from '../lib/open-accounts';
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import { t } from '../lib/i18n';
@@ -11,6 +12,7 @@ import { startTour } from './tour';
 // the version, and the menu with the account, plan, personalization, AI provider, settings, appearance, about and the tour.
 import { askConfirm } from '../../../public/confirm.js';
 import { signOutPhone } from '../lib/webpush';
+import { openStudy, useStudyOut } from '../components/study';
 import { modKey, useKeysHelp } from '../lib/keyboard';
 import { api } from '../lib/api';
 type ThemeApi = { preference?: string; set?: (value: string) => void };
@@ -50,6 +52,7 @@ export function Profile() {
     if (!await askConfirm(t('Sign out of Rex Desk on this computer? Running agents of this account stop.'))) return;
     await signOutPhone(api); await api('/auth/logout', { method: 'POST', data: {} }); location.href = '/signin';
   };
+  const studyOut = useStudyOut();
   const page = (tab = '') => { setOpen(false); void go({ to: '/$section', params: { section: 'settings' }, search: tab ? { tab } : {} }); };
   const item = (run: () => void, icon: React.ReactNode, label: string, extra: React.ReactNode = null, _same = false) => (
     <button type="button" className="pf-item" role="menuitem" onClick={run}><span>{icon}</span><span className="pf-label">{label}</span>{extra}</button>
@@ -67,13 +70,14 @@ export function Profile() {
         <div className="pf-div" />
         {free ? item(() => page('backup'), PF_ICON.up, t('Upgrade plan'), null, false) : null}
         {item(() => { setOpen(false); void go({ to: '/$section', params: { section: 'person' } }); }, PF_ICON.sliders, t('Personalization'), null, false)}
-        {item(() => { setOpen(false); void import('../components/accounts').then(module => module.accountsDialog()); }, PF_ICON.chip, t('AI provider'), null, false)}
+        {item(() => { setOpen(false); void openAccounts(); }, PF_ICON.chip, t('AI provider'), null, false)}
         {item(() => page(), PF_ICON.gear, t('Settings'), null, false)}
         {item(() => { setOpen(false); useKeysHelp.setState({ open: true }); }, PF_ICON.keys, t('Keyboard shortcuts'), <span className="pf-ver">{modKey()}/</span>, false)}
         <div className="pf-div" />
         <div className="pf-appear" role="group" aria-label={t('Appearance')}><span className="pf-seg-wrap">{seg('light', t('Light'))}{seg('system', t('System'))}{seg('dark', t('Dark'))}</span></div>
         <div className="pf-div" />
         {item(() => page('about'), PF_ICON.info, t('About Rex Desk'), <><span className="pf-ver">{version}</span>{updateNew ? <span className="pf-dot good" title={t('Update ready')} /> : null}</>, false)}
+        {item(() => { setOpen(false); openStudy(); }, PF_ICON.learn, t('Learn Rex Desk'), studyOut ? <span className="pf-ver">{t('In its own window')}</span> : null, false)}
         {item(() => { setOpen(false); startTour(); }, PF_ICON.compass, t('Take the tour'), null, false)}
         {signedIn ? <><div className="pf-div" />{item(() => void logOut(), PF_ICON.logout, t('Log out'), null, false)}</> : null}
       </div>

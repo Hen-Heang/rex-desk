@@ -114,6 +114,17 @@ unsafe fn mac_alpha(window: *mut std::ffi::c_void, alpha: f64) {
     let send: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, f64) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn() as *const ());
     send(window, sel_registerName(c"setAlphaValue:".as_ptr()), alpha);
 }
+// A pinned window also shows over another app that is full screen: on every Space (bit 0), beside a full-screen window (bit 8).
+#[cfg(target_os = "macos")]
+unsafe fn mac_over_full_screen(window: *mut std::ffi::c_void, on: bool) {
+    const OVER: usize = 1 | 1 << 8;
+    const OWN_FULL_SCREEN: usize = 1 << 7;
+    let get: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> usize = std::mem::transmute(objc_msgSend as unsafe extern "C" fn() as *const ());
+    let set: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize) = std::mem::transmute(objc_msgSend as unsafe extern "C" fn() as *const ());
+    let now = get(window, sel_registerName(c"collectionBehavior".as_ptr()));
+    let next = if on { (now | OVER) & !OWN_FULL_SCREEN } else { (now & !OVER) | OWN_FULL_SCREEN };
+    set(window, sel_registerName(c"setCollectionBehavior:".as_ptr()), next);
+}
 fn make_solid(window: &tauri::WebviewWindow) {
     set_solid(window, 100);
     let _ = window.eval("window.__rexSolid && window.__rexSolid(100)");
@@ -169,7 +180,9 @@ fn badge_dot() -> &'static [u8] {
 }
 
 // Wry's default flags stay. Pop-ups share the main window's browser, so they get the same flags.
-const SHELL_SCRIPT: &str = if cfg!(target_os = "macos") { "window.__REX_SHELL = 'macos';" } else if cfg!(target_os = "windows") { "window.__REX_SHELL = 'windows';" } else { "window.__REX_SHELL = 'linux';" };
+// Mac windows accept the first mouse press (accept_first_mouse), so a header of a window behind others moves it at once.
+// __REX_DRAG: the page may ask Tauri itself to move the window (capabilities/window-drag.json); without it the page asks through /drag.
+const SHELL_SCRIPT: &str = if cfg!(target_os = "macos") { "window.__REX_SHELL = 'macos'; window.__REX_DRAG = true;" } else if cfg!(target_os = "windows") { "window.__REX_SHELL = 'windows'; window.__REX_DRAG = true;" } else { "window.__REX_SHELL = 'linux'; window.__REX_DRAG = true;" };
 const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
 
 // Windows (WebView2): the window never showed the microphone prompt, so voice failed with NotAllowedError. For the
@@ -232,6 +245,8 @@ fn chat_window(key: &str) -> Option<(String, String)> {
         "main" if id.is_empty() => "/chat".to_string(),
         "run" if !id.is_empty() && safe => format!("/chat/{id}"),
         "room" if !id.is_empty() && safe => format!("/room/{id}"),
+        // Learn Rex Desk in a window of its own (ui/src/components/study.tsx), so a new user reads a step and does it in the app.
+        "study" if id.is_empty() => "/study".to_string(),
         _ => return None,
     };
     Some((format!("chat-{kind}-{id}"), page))
@@ -247,11 +262,100 @@ fn tell_detached(app: &tauri::AppHandle, gone: Option<&str>) {
         let _ = main.eval(&format!("window.__rexDetached && window.__rexDetached([{}])", keys.join(",")));
     }
 }
+// The main window or a chat's own window kept above other apps. File and report windows follow: while one is pinned they
+// open above it too, or they would open hidden behind it.
+fn pinned(app: &tauri::AppHandle, gone: Option<&str>) -> bool {
+    app.webview_windows().iter().any(|(label, window)| !label.starts_with("page-") && Some(label.as_str()) != gone && window.is_always_on_top().unwrap_or(false))
+}
+fn pages_follow(app: &tauri::AppHandle, on: bool) {
+    for (label, window) in app.webview_windows() {
+        if label.starts_with("page-") { set_on_top(&window, on); }
+    }
+}
+fn set_on_top(window: &tauri::WebviewWindow, on: bool) {
+    let _ = window.set_always_on_top(on);
+    // tao moves the window into the top layer by a deferred SetWindowPos but sets its WS_EX_TOPMOST bit at once; when the
+    // move lands after the bit, Windows skips it and the window stays under other apps while it says it is on top. Leaving
+    // the top layer and joining it again here, right away, puts it there for sure, without taking focus.
+    #[cfg(target_os = "windows")]
+    if let Ok(handle) = window.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+        let hwnd = handle.0 as windows_sys::Win32::Foundation::HWND;
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        // SAFETY: the handle is this live window's own; these calls change only its place among other windows.
+        unsafe {
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            if on { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags); }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(ns) = window.ns_window() {
+        let ns = ns as usize;
+        // SAFETY: the pointer is this live window's NSWindow; its collection behavior is set on the main thread as AppKit requires.
+        let _ = window.run_on_main_thread(move || unsafe { mac_over_full_screen(ns as *mut std::ffi::c_void, on) });
+    }
+}
 // Smallest a phone, largest a tablet.
 const CHAT_MIN: (f64, f64) = (375.0, 667.0);
 const CHAT_MAX: (f64, f64) = (1024.0, 1366.0);
-fn detach(app: &tauri::AppHandle, key: &str) {
+const CHAT_SIZE: (f64, f64) = (430.0, 780.0);
+// Where a new chat window opens: whole inside the screen's work area (never under the taskbar or off the edge),
+// at the right side so it leaves the main window's list alone, below the main window's title bar so its buttons stay
+// free, each further one a step to the left.
+fn chat_spot(app: &tauri::AppHandle) -> ((f64, f64), Option<(f64, f64)>) {
+    let monitor = app.get_webview_window("main").and_then(|main| main.current_monitor().ok().flatten()).or_else(|| app.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else { return (CHAT_SIZE, None) };
+    let (scale, area) = (monitor.scale_factor(), monitor.work_area());
+    let (left, top) = (area.position.x as f64 / scale, area.position.y as f64 / scale);
+    let (wide, tall) = (area.size.width as f64 / scale, area.size.height as f64 / scale);
+    let (gap, bar) = (16.0, 48.0);
+    let size = (CHAT_SIZE.0.min(wide - 2.0 * gap).max(320.0), CHAT_SIZE.1.min(tall - bar - gap).max(400.0));
+    let open = app.webview_windows().keys().filter(|label| chat_key(label).is_some()).count() as f64;
+    let x = (left + wide - size.0 - gap - open * 32.0).max(left);
+    let y = (top + tall - size.1 - gap).max(top + bar.min(tall - size.1).max(0.0));
+    (size, Some((x, y)))
+}
+// The Learn window: narrow like a guide, beside the main window (right of it, else left of it, else over its right edge),
+// as tall as the main window, so the guide and the app are both in view. A size and place it had before win when they
+// still fall on a screen.
+const STUDY_SIZE: (f64, f64) = (440.0, 760.0);
+const STUDY_MIN: (f64, f64) = (360.0, 420.0);
+fn study_spot(app: &tauri::AppHandle, saved: Option<(f64, f64, f64, f64)>) -> ((f64, f64), Option<(f64, f64)>) {
+    let main = app.get_webview_window("main");
+    let monitor = main.as_ref().and_then(|main| main.current_monitor().ok().flatten()).or_else(|| app.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else { return (STUDY_SIZE, None) };
+    if let Some((x, y, w, h)) = saved {
+        let size = (w.max(STUDY_MIN.0), h.max(STUDY_MIN.1));
+        // On a screen if a good piece of its top bar is: never a window lost off every screen after a screen was unplugged.
+        let seen = app.available_monitors().unwrap_or_default().iter().any(|screen| {
+            let scale = screen.scale_factor();
+            let (left, top) = (screen.work_area().position.x as f64 / scale, screen.work_area().position.y as f64 / scale);
+            let (wide, tall) = (screen.work_area().size.width as f64 / scale, screen.work_area().size.height as f64 / scale);
+            x + size.0 - 80.0 > left && x + 80.0 < left + wide && y >= top - 8.0 && y + 40.0 < top + tall
+        });
+        if seen { return (size, Some((x, y))) }
+    }
+    let (scale, area) = (monitor.scale_factor(), monitor.work_area());
+    let (left, top) = (area.position.x as f64 / scale, area.position.y as f64 / scale);
+    let (wide, tall) = (area.size.width as f64 / scale, area.size.height as f64 / scale);
+    let gap = 8.0;
+    let (mut x, mut y, mut h) = (left + wide - STUDY_SIZE.0 - 16.0, top + 48.0, STUDY_SIZE.1);
+    if let Some(main) = main {
+        if let (Ok(place), Ok(size)) = (main.outer_position(), main.outer_size()) {
+            let (mx, my) = (place.x as f64 / scale, place.y as f64 / scale);
+            let (mw, mh) = (size.width as f64 / scale, size.height as f64 / scale);
+            x = if mx + mw + gap + STUDY_SIZE.0 <= left + wide { mx + mw + gap } else if mx - gap - STUDY_SIZE.0 >= left { mx - gap - STUDY_SIZE.0 } else { (mx + mw - STUDY_SIZE.0 - 16.0).max(left) };
+            y = my.max(top);
+            h = mh;
+        }
+    }
+    let h = h.min(top + tall - y).max(STUDY_MIN.1.min(tall));
+    let y = y.min(top + tall - h).max(top);
+    ((STUDY_SIZE.0.min(wide), h), Some((x.min(left + wide - STUDY_SIZE.0).max(left), y)))
+}
+fn detach(app: &tauri::AppHandle, key: &str, saved: Option<(f64, f64, f64, f64)>) {
     let Some((label, page)) = chat_window(key) else { return };
+    let study = key == "study:";
     if let Some(window) = app.get_webview_window(&label) {
         let _ = window.unminimize();
         let _ = window.show();
@@ -266,6 +370,8 @@ fn detach(app: &tauri::AppHandle, key: &str) {
     url.set_query(Some("embed=1&detached=1"));
     url.set_fragment(Some(&page));
     let (handle, own) = (app.clone(), label.clone());
+    let (size, spot) = if study { study_spot(app, saved) } else { chat_spot(app) };
+    let (least, most) = if study { (STUDY_MIN, (4096.0, 4096.0)) } else { (CHAT_MIN, CHAT_MAX) };
     let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
         .disable_drag_drop_handler()
         .additional_browser_args(BROWSER_ARGS)
@@ -273,21 +379,33 @@ fn detach(app: &tauri::AppHandle, key: &str) {
         .initialization_script(SHELL_SCRIPT)
         .background_color(tauri::window::Color(10, 14, 25, 255))
         .title("Rex Desk")
-        .inner_size(430.0, 780.0)
-        .min_inner_size(CHAT_MIN.0, CHAT_MIN.1)
-        .max_inner_size(CHAT_MAX.0, CHAT_MAX.1)
+        .inner_size(size.0, size.1)
+        .min_inner_size(least.0.min(size.0), least.1.min(size.1))
+        .max_inner_size(most.0, most.1)
         .on_document_title_changed(|window, title| { let _ = window.set_title(&title); });
+    let builder = match spot { Some((x, y)) => builder.position(x, y), None => builder };
     #[cfg(target_os = "windows")]
     let builder = builder.decorations(false).shadow(true);
     #[cfg(target_os = "macos")]
-    let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+    let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true).accept_first_mouse(true);
     let Ok(window) = builder.build() else { return };
     #[cfg(windows)]
     allow_own_microphone(&window);
+    // The page saved where its own top-left corner was; Windows places a window by its outer frame, which reaches past
+    // that by an invisible resize border. Moving by that border puts the window back exactly, so it never creeps over time.
+    if let (true, Some((x, y, _, _)), Some(at)) = (study, saved, spot) {
+        if at == (x, y) {
+            if let (Ok(inner), Ok(outer), Ok(scale)) = (window.inner_position(), window.outer_position(), window.scale_factor()) {
+                let (dx, dy) = ((inner.x - outer.x) as f64 / scale, (inner.y - outer.y) as f64 / scale);
+                if dx != 0.0 || dy != 0.0 { let _ = window.set_position(tauri::LogicalPosition::new(x - dx, y - dy)); }
+            }
+        }
+    }
     let (handle, own) = (app.clone(), label.clone());
     window.on_window_event(move |event| {
         if let WindowEvent::Destroyed = event {
             tell_detached(&handle, Some(&own));
+            if !pinned(&handle, Some(&own)) { pages_follow(&handle, false); }
         }
     });
     tell_detached(app, None);
@@ -299,7 +417,10 @@ fn open_link(app: &tauri::AppHandle, from: &str, url: tauri::Url, features: taur
         match url.path() {
             "/detach" => {
                 // Not in this callback: Windows can hang when a webview is made inside another webview's event.
-                if let Some(key) = value("key") { let app = app.clone(); thread::spawn(move || detach(&app, &key)); }
+                // The Learn window's last size and place, as the page saved them (x, y, w, h in screen points).
+                let number = |name: &str| value(name).and_then(|value| value.parse::<f64>().ok()).filter(|value| value.is_finite());
+                let saved = match (number("x"), number("y"), number("w"), number("h")) { (Some(x), Some(y), Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some((x, y, w.min(4096.0), h.min(4096.0))), _ => None };
+                if let Some(key) = value("key") { let app = app.clone(); thread::spawn(move || detach(&app, &key, saved)); }
             }
             "/undetach" => {
                 if let Some(window) = value("key").and_then(|key| chat_window(&key)).and_then(|(label, _)| app.get_webview_window(&label)) { let _ = window.close(); }
@@ -320,6 +441,12 @@ fn open_link(app: &tauri::AppHandle, from: &str, url: tauri::Url, features: taur
                         let size = size.to_logical::<f64>(scale);
                         let _ = window.set_size(tauri::LogicalSize::new((size.width + by).clamp(CHAT_MIN.0, CHAT_MAX.0), size.height));
                     }
+                }
+                "/ontop" => {
+                    let on = value("v").as_deref() == Some("1");
+                    if on { pages_follow(app, true); }
+                    set_on_top(&window, on);
+                    if !on && !pinned(app, Some(from)) { pages_follow(app, false); }
                 }
                 "/solid" => {
                     let value = value("v").and_then(|value| value.parse::<usize>().ok()).unwrap_or(100);
@@ -364,6 +491,7 @@ fn open_link(app: &tauri::AppHandle, from: &str, url: tauri::Url, features: taur
         .title("Rex Desk")
         .background_color(page_background(&url))
         .inner_size(1200.0, 820.0)
+        .always_on_top(pinned(app, None))
         .on_document_title_changed(|window, title| { let _ = window.set_title(&title); })
         .build();
     match built {
@@ -728,7 +856,7 @@ fn main() {
             #[cfg(target_os = "windows")]
             let builder = builder.decorations(false).shadow(true);
             #[cfg(target_os = "macos")]
-            let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+            let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true).accept_first_mouse(true);
             let window = builder.build()?;
             #[cfg(windows)]
             allow_own_microphone(&window);

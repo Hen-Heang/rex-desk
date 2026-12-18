@@ -87,7 +87,8 @@ test('a desk synced to its own database shows no plan and no Upgrade plan in the
 
 test('a page opened from Settings, like Devices, stays open: closing Settings does not go back over it', () => {
   const settings = readFileSync(new URL('../ui/src/classic/settings.tsx', import.meta.url), 'utf8');
-  assert.match(settings, /const close = \(\) => \{ leaving\.current = window\.setTimeout\(/, 'closing waits a moment before going back');
+  assert.match(settings, /const close = \(\) => \{\s+if \(leaving\.current \|\| !location\.hash\.startsWith\('#\/settings'\)\) return;/, 'a close already on its way is not sent again');
+  assert.match(settings, /leaving\.current = window\.setTimeout\(\(\) => \{ if \(history\.length > 1\) history\.back\(\);/, 'closing waits a moment before going back');
   assert.match(settings, /const open = \(type: string, id\?: string\) => \{ clearTimeout\(leaving\.current\);/, 'opening a page cancels that step back');
 });
 

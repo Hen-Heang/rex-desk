@@ -11,9 +11,11 @@ import { MERGED_FILES, mergeNotes, mergeForgotten, parseNotes, noteKey } from '.
 const parseNotesHas = (text, match) => [...parseNotes(text).sections.values()].some(items => items.some(line => match(noteKey(line))));
 import { execFile } from 'node:child_process';
 import { PhoneHttps } from './phone-https.js';
+import { chatLinks } from './chat-links.js';
 
 const now = () => new Date().toISOString();
-const STALE_CHAT_MS = 24 * 3600000;
+const STALE_CHAT_MS = 24 * 3600000, SWEEP_MS = 5 * 60000, SWEEP_BACK_MS = 3 * 3600000;
+const byTime = commands => commands.filter(Boolean).sort((left, right) => String(left.at || '').localeCompare(String(right.at || '')));
 const CHAT_DEEP_MS = 6 * 3600000, CHAT_DEEP_SPAN = 24 * 3600000;
 const SAFETY_MS = 5 * 60000, SETTLE_MS = 60000, MORE_MS = 2000, FALLBACK_MS = 20000, BEAT_MS = 60000, CLOUD_BEAT_MS = 5 * 60000, NOTE_BYTES = 16000;
 const LOOK_MS = FALLBACK_MS;
@@ -23,6 +25,11 @@ const statusKey = agents => JSON.stringify(Object.entries(agents || {}).sort(([l
 const SWEEP_WAIT_MS = 90000, STEP_MS = 30000, ONLINE_MS = 15000, CLOUD_MS = 90000, PAGE = 400, QUEUE_DAYS = 7, COPY_EVENTS = 400, COPY_KEEP = 160, COPY_TEXT = 6000, COPY_TOOL = 1500, REPEAT_MS = 10 * 60000, PICTURE_BYTES = 2 * 1024 * 1024, CARRY_BYTES = 8 * 1024 * 1024;
 const isPageArtifact = item => Boolean(item.page) || /\.html?$/i.test(item.file);
 const PICTURE = /\.(png|jpe?g|gif|webp|bmp)$/i;
+// What a chat shared (names, not the files) rides with its copy, so the chat info lists on another computer show every shared
+// file and picture, not only those still in the last messages the copy keeps (L765). The file itself comes when it is opened.
+const SHARED_KEEP = 300, SHARED_FIELDS = ['id', 'file', 'title', 'type', 'page', 'createdAt', 'from', 'taskId', 'result', 'shared'];
+const sharedList = artifacts => artifacts.slice().sort((left, right) => String(left.createdAt).localeCompare(String(right.createdAt))).slice(-SHARED_KEEP)
+  .map(item => Object.fromEntries(SHARED_FIELDS.filter(key => item[key] !== undefined && item[key] !== '').map(key => [key, item[key]])));
 const legacyFileId = file => createHash('sha1').update(path.resolve(String(file)).toLowerCase()).digest('hex');
 export const chatFileId = file => {
   const upload = /[\\/]uploads[\\/]([^\\/]+)[\\/]([^\\/]+)$/.exec(String(file || ''));
@@ -169,15 +176,16 @@ export class Peers {
     }
   }
   applyAll(changes) {
-    const delivered = [];
+    const delivered = [], arrived = [];
     for (const change of changes) {
       const value = change.kind === 'roommsg' && change.value ? { ...change.value, tasks: this.desk.rooms.tasksIn(change.value.text) } : change.value;
       const result = this.store.applyRemote(change.kind, change.id, value, change.deleted);
       if (result.isNew && change.kind === 'roommsg') delivered.push(value);
-      if (result.changed && change.kind === 'peercmd') void this.runCommand(this.store.get('peercmd', change.id));
+      if (result.changed && change.kind === 'peercmd') arrived.push(change.id);
       if (result.changed && change.kind === 'task') this.tasksArrived = true;
       if (result.changed && change.kind === 'chatfile' && value?.data) this.saveUpload(value);
     }
+    for (const command of byTime(arrived.map(id => this.store.get('peercmd', id)))) void this.runCommand(command);
     for (const message of delivered) {
       if (Date.now() - Date.parse(message.at) > QUEUE_DAYS * 86400000 || message.paused) continue;
       const room = this.store.get('room', message.roomId); if (!room) continue;
@@ -280,7 +288,11 @@ export class Peers {
         if (run.sentIds?.includes(command.id)) result = run;
         else {
           const picked = this.pickedHere(run, command.input);
-          result = ['starting', 'running', 'queued', 'waiting', 'verifying'].includes(run.state) ? await this.desk.say(run.id, text, { ...picked, echoed, sendId: command.id }) : await this.desk.resume(run.id, { ...picked, prompt: text, silent: echoed, sendId: command.id });
+          result = await this.inOrder(run.id, () => {
+            // A turn still live counts as busy even when its saved state already says it ended: resuming it would refuse the message.
+            const busy = this.desk.live.has(run.id) || ['starting', 'running', 'queued', 'waiting', 'verifying'].includes(this.store.get('run', run.id)?.state);
+            return busy ? this.desk.say(run.id, text, { ...picked, echoed, sendId: command.id }) : this.desk.resume(run.id, { ...picked, prompt: text, silent: echoed, sendId: command.id });
+          });
         }
         }
       }
@@ -289,6 +301,21 @@ export class Peers {
     const sealed = command.action === 'answer' && command.input?.answer?.sealed;
     this.store.put('peercmd', command.id, { ...this.store.get('peercmd', command.id), ...(sealed ? { input: { interactionId: command.input.interactionId } } : {}), done: true, doneAt: now(), error, runId: result?.id || '' });
     this.running.delete(command.id);
+  }
+  // Messages for one chat are handed over one at a time, in arrival order; a resume holds the line only until its turn is live.
+  async inOrder(runId, deliver) {
+    const lines = this.chatLines ||= new Map(), before = lines.get(runId) || Promise.resolve();
+    let free = () => {};
+    const mine = before.then(() => new Promise(resolve => { free = resolve; }));
+    lines.set(runId, mine);
+    await before;
+    try {
+      const sent = Promise.resolve().then(deliver);
+      const live = new Promise(resolve => { const look = setInterval(() => { if (this.desk.live.has(runId)) { clearInterval(look); resolve(); } }, 20); const done = () => { clearInterval(look); resolve(); }; sent.then(done, done); });
+      await Promise.race([live, sent.catch(() => {})]);
+      free();
+      return await sent;
+    } finally { free(); if (lines.get(runId) === mine) lines.delete(runId); }
   }
   pickedHere(run, input = {}) {
     const ai = run.provider || this.store.config().provider || 'claude', { provider, model, effort, permissionMode } = input || {};
@@ -302,7 +329,18 @@ export class Peers {
     if (!task) throw new Error(`Task #${number || input.taskId} is not on this computer yet. Sync its tracker here first.`);
     return { ...input, taskId: task.id };
   }
-  pendingCommands() { for (const command of this.store.list('peercmd').filter(item => !item.done && item.target === this.self.id)) void this.runCommand(command); }
+  // The shared cursor skips a row uploaded minutes after it was stamped, so messages to this computer are looked for again.
+  async sweepCommands() {
+    if (!this.store.cloud?.ready || !this.store.cloud.pullCommands) return 0;
+    const back = this.swept ? SWEEP_BACK_MS : STALE_CHAT_MS, since = (Date.now() - back).toString(36).padStart(9, '0');
+    const rows = await this.store.cloud.pullCommands(since);
+    if (!Array.isArray(rows)) return 0;
+    this.swept = true;
+    const missing = rows.filter(row => row.value?.target === this.self.id && !row.value.done && !this.store.get('peercmd', row.id)?.done);
+    if (missing.length) this.applyAll(missing);
+    return missing.length;
+  }
+  pendingCommands() { for (const command of byTime(this.store.list('peercmd').filter(item => !item.done && item.target === this.self.id))) void this.runCommand(command); }
 
   async pullChats({ from = '', after = '', overlap = 120000 } = {}) {
     if (!this.store.cloud?.ready || !this.store.cloud.pullChat) return false;
@@ -399,7 +437,8 @@ export class Peers {
     const run = this.store.get('run', runId); if (!this.copies(run)) return;
     const top = Number(this.store.db.prepare('SELECT max(sequence) AS top FROM events WHERE run_id=?').get(runId)?.top || 0);
     const pending = this.store.listBy('interaction', 'runId', runId).filter(item => item.state === 'pending').map(item => item.id).join(',');
-    const key = `${top}|${run.updatedAt || run.createdAt || ''}|${run.state || ''}|${pending}`, mark = this.store.get('copymark', runId);
+    const listed = artifacts || this.store.listBy('artifact', 'runId', runId);
+    const key = `s2|${top}|${run.updatedAt || run.createdAt || ''}|${run.state || ''}|${pending}|${listed.length}`, mark = this.store.get('copymark', runId);
     if (artifacts && mark?.key === key) return;
     const trim = (value, max) => typeof value === 'string' && value.length > max ? `${value.slice(0, max)}…` : value;
     const events = [];
@@ -413,10 +452,11 @@ export class Peers {
     const slim = Object.fromEntries(Object.entries(this.desk.withActivity?.(run) || run).filter(([key, value]) => !['queued', 'mirror', 'prompt'].includes(key) && JSON.stringify(value ?? '').length < 4000));
     const asks = this.store.listBy('interaction', 'runId', runId).filter(item => item.state === 'pending')
       .map(item => Object.fromEntries(Object.entries(item).filter(([, value]) => JSON.stringify(value ?? '').length < 20000)));
-    const body = JSON.stringify({ slim, events, asks }), hash = createHash('sha256').update(body).digest('base64url');
-    if ((this.copied ||= new Map()).get(runId) !== hash && mark?.hash !== hash) this.store.put('chatcopy', runId, { id: runId, agentId: run.specialistId, run: slim, events, asks, at: now() });
+    const shared = sharedList(listed), links = chatLinks(this.store, runId);
+    const body = JSON.stringify({ slim, events, asks, shared, links }), hash = createHash('sha256').update(body).digest('base64url');
+    if ((this.copied ||= new Map()).get(runId) !== hash && mark?.hash !== hash) this.store.put('chatcopy', runId, { id: runId, agentId: run.specialistId, run: slim, events, asks, shared, links, at: now() });
     this.copied.set(runId, hash);
-    this.sharePictures(events, run.specialistId); const files = this.shareEvidence(runId, run.specialistId, artifacts, mark?.files || {});
+    this.sharePictures(events, run.specialistId); const files = this.shareEvidence(runId, run.specialistId, listed, mark?.files || {});
     if (mark?.key !== key || mark?.hash !== hash || JSON.stringify(mark?.files || {}) !== JSON.stringify(files)) this.store.put('copymark', runId, { id: runId, key, hash, files });
   }
   sharePictures(events, agentId = '') {
@@ -560,6 +600,11 @@ export class Peers {
     return this.store.list('chatcopy').filter(copy => !direct.has(copy.id) && !this.runOwner(copy.id) && this.copyWins(copy))
       .flatMap(copy => (copy.asks || []).filter(item => !direct.has(item.id) && !(this.answered ||= new Set()).has(item.id)).map(item => ({ ...item, remote: copy.node, cloudCopy: true })));
   }
+  // The shared files of chats that run on another computer, for the chat info lists here. A chat that runs here lists its own.
+  copiedArtifacts() {
+    return this.store.list('chatcopy').filter(copy => copy.node && copy.node !== this.self.id && Array.isArray(copy.shared) && !this.store.get('run', copy.id))
+      .flatMap(copy => copy.shared.map(item => ({ ...item, runId: copy.id, remote: copy.node })));
+  }
   askCopy(interactionId) {
     if (this.store.get('interaction', interactionId) || this.interactionOwner(interactionId)) return null;
     return this.store.list('chatcopy').find(copy => copy.node && copy.node !== this.self.id && (copy.asks || []).some(item => item.id === interactionId)) || null;
@@ -681,6 +726,7 @@ export class Peers {
       if ((this.timers.get('chatpush') || 0) <= Date.now()) { this.timers.set('chatpush', Date.now() + 60000); try { step('sync: settling split chats', () => this.desk.chatSplits?.settleAll()); step('sync: detecting split chats', () => this.desk.chatSplits?.detect()); step('sync: pushing chat messages', () => this.pushChats()); } catch {} finally { doing(''); } }
       if (this.tasksArrived || (this.timers.get('tasks') || 0) <= Date.now()) { this.tasksArrived = false; this.timers.set('tasks', Date.now() + 60000); await bounded(() => this.desk.localTasks?.settle()); }
       if ((this.timers.get('commands') || 0) <= Date.now()) { this.timers.set('commands', Date.now() + 3000); this.pendingCommands(); }
+      if (this.store.cloud?.ready && (this.timers.get('sweep') || 0) <= Date.now()) { this.timers.set('sweep', Date.now() + SWEEP_MS); await bounded(() => this.sweepCommands()); }
       const cloud = this.store.cloud?.ready, changed = cloud && this.sentStatus !== undefined && statusKey(this.mineStatus()) !== this.sentStatus;
       if (linked && (changed || (this.timers.get('beat') || 0) <= Date.now())) { this.timers.set('beat', Date.now() + BEAT_MS); const agents = this.mineStatus(); if (this.note({ p: { name: this.self.name, agents } })) this.sentStatus = statusKey(agents); }
       if (changed || catchUp || (this.timers.get('presence') || 0) <= Date.now()) {

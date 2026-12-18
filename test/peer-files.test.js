@@ -5,45 +5,15 @@ import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { chromium } from 'playwright';
 import { createApp } from '../src/server.js';
+import { fakeRelay, fakeSocket } from './helpers.js';
 import { PhoneRelay } from '../src/phone-relay.js';
-import { relayFrame, readRelayFrame, RELAY_OP } from '../src/phone-relay-frame.js';
+import { RELAY_OP } from '../src/phone-relay-frame.js';
 import { PEER_FILE_MAX } from '../src/peer-files.js';
 
 const runnerFactory = () => ({ async start() {}, async interrupt() {}, close() {} });
 const ACCOUNT = 'user-1', RUN = '96246b25-cf97-4d17-a70b-9b3e290bf160', VIDEO = '1795570251060-stanford-agents.mp4', PICTURE = '1795570000000-cover.png';
 const REAL = 'D:\\Rex Desk\\artifacts\\96246b25-cf97-4d17-a70b-9b3e290bf160\\1795570251060-stanford-agents.mp4';
 
-function fakeSocket() {
-  const listeners = {}, socket = { readyState: 1, onSend: () => {}, addEventListener: (name, fn) => { listeners[name] = fn; }, send: frame => socket.onSend(readRelayFrame(frame)), close() {}, emit: (name, event) => listeners[name]?.(event) };
-  socket.play = (op, streamId, payload) => socket.emit('message', { data: relayFrame(op, streamId, payload) });
-  return socket;
-}
-function fakeRelay(holders) {
-  let next = 0; const streams = new Map(), asked = [];
-  for (const [node, socket] of holders) socket.onSend = frame => {
-    const stream = streams.get(frame.streamId); if (!stream) return;
-    if (frame.op === RELAY_OP.RES) { const head = JSON.parse(frame.payload); stream.head(head); }
-    else if (frame.op === RELAY_OP.RES_BODY) { if (frame.payload.length) stream.controller.enqueue(new Uint8Array(frame.payload)); else { stream.controller.close(); streams.delete(frame.streamId); } }
-    else if (frame.op === RELAY_OP.ABORT) { stream.controller.error(new Error('aborted')); streams.delete(frame.streamId); }
-    void node;
-  };
-  const fetcher = async (url, { headers = {} } = {}) => {
-    const address = new URL(url), [, , , , node] = address.pathname.split('/');
-    asked.push({ node, key: address.searchParams.get('key'), range: headers.range || '' });
-    if (headers.authorization !== 'Bearer desk-a-token') return new Response('', { status: 401 });
-    const socket = holders.get(decodeURIComponent(node)); if (!socket) return new Response('desk offline', { status: 503 });
-    const streamId = (next += 2);
-    return new Promise(resolve => {
-      const stream = {}; let controller;
-      const body = new ReadableStream({ start(c) { controller = c; }, cancel() { socket.play(RELAY_OP.ABORT, streamId, Buffer.from('{}')); streams.delete(streamId); } });
-      stream.controller = { enqueue: chunk => controller.enqueue(chunk), close: () => controller.close(), error: error => controller.error(error) };
-      stream.head = head => { const out = new Headers(); for (const [key, value] of Object.entries(head.headers || {})) out.set(key, String(value)); resolve(new Response([204, 304].includes(head.status) ? null : body, { status: head.status, headers: out })); };
-      streams.set(streamId, stream);
-      socket.play(RELAY_OP.REQ, streamId, Buffer.from(JSON.stringify({ method: 'GET', path: `/api/peer/file?key=${encodeURIComponent(address.searchParams.get('key'))}`, headers: headers.range ? { range: headers.range } : {}, device: { id: `desk.${address.searchParams.get('from')}`, name: 'A phone' }, account: { id: ACCOUNT }, end: true })));
-    });
-  };
-  return { fetcher, asked };
-}
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
 test('a 40 MB video and a picture made on the other computer open here through the relay, and the reason shows when they cannot', { timeout: 180000 }, async () => {
@@ -120,6 +90,12 @@ test('a 40 MB video and a picture made on the other computer open here through t
     assert.match(said, /on Rex Laptop, which is offline/);
     const page404 = await fetch(`${base}/artifacts/${other}`);
     assert.equal(page404.status, 404); assert.match(await page404.text(), /which is offline/);
+    // Download asks for the file itself: the reason comes as words the app shows, never as a page the window would drop silently (L824).
+    const download404 = await fetch(`${base}/artifacts/${other}?download=1`);
+    assert.equal(download404.status, 404); assert.match(download404.headers.get('content-type'), /json/);
+    const why = await download404.json();
+    assert.equal(why.title, 'This file is on your other computer.'); assert.match(why.body, /on Rex Laptop, which is offline/);
+    assert.equal(why.reason, 'offline'); assert.equal(why.holder, 'Rex Laptop'); assert.equal(why.retry, false, 'a computer that is off is not worth a Try again');
 
     deskA.desk.peerFiles.fetcher = async () => new Response('x', { status: 206, headers: { 'content-range': `bytes 0-0/${PEER_FILE_MAX + 1}` } });
     const huge = await (await fetch(`${base}/api/files/open?path=${encodeURIComponent(`/artifacts/${RUN}/1795570400000-huge.mp4`)}`)).json();
@@ -146,4 +122,28 @@ test('without Rex Desk Plus no file is asked from another computer, and the note
   assert.equal(await peers.ask('data/artifacts/run-1/shot.png'), null);
   assert.equal(called, 0, 'no call');
   assert.match(peers.say('data/artifacts/run-1/shot.png', 'shot.png'), /shot\.png is on another computer/);
+});
+
+test('the note tells apart a computer that is off, one that is on but did not answer, a broken link, a phone link turned off and a removed file', async () => {
+  const { PeerFiles, RETRY_REASONS } = await import('../src/peer-files.js');
+  const { evidenceId } = await import('../src/peers.js');
+  const key = 'data/artifacts/run-1/1797298173709-deck.html', hint = evidenceId('run-1', '1797298173709-deck.html');
+  const records = { [`chatfile:${hint}`]: { node: 'work' } };
+  const desk = { store: { nodeId: 'me', get: (kind, id) => records[`${kind}:${id}`] || null }, net: { token: () => 'session' }, peers: { settings: () => ({ peers: [] }), cloudSeen: new Map([['work', { name: 'Work PC' }], ['spare', { name: 'Spare' }]]), lastHeard: () => 0 } };
+  const answer = (byNode) => async url => { const node = new URL(url).pathname.split('/')[4], got = byNode[node]; if (got instanceof Error) throw got; return new Response('', { status: got }); };
+  const reason = async byNode => { const peers = new PeerFiles(desk, { fetcher: answer(byNode) }); assert.equal(await peers.ask(key), null); return { ...peers.why(key), text: peers.say(key) }; };
+
+  const off = await reason({ work: 503, spare: 404 });
+  assert.equal(off.reason, 'offline'); assert.match(off.text, /deck\.html is on Work PC, which is offline/);
+  const silent = await reason({ work: 504, spare: 404 });
+  assert.equal(silent.reason, 'no-answer'); assert.match(silent.text, /^Work PC is on, but it did not send deck\.html in time/);
+  const broken = await reason({ work: new Error('fetch failed'), spare: 404 });
+  assert.equal(broken.reason, 'failed'); assert.match(broken.text, /^Work PC is on, but the link to it failed/);
+  const phones = await reason({ work: 403, spare: 404 });
+  assert.equal(phones.reason, 'phones-off'); assert.match(phones.text, /Work PC has its phone link turned off/);
+  const removed = await reason({ work: 404, spare: 404 });
+  assert.equal(removed.reason, 'deleted'); assert.match(removed.text, /deck\.html is no longer on Work PC: it was removed there/);
+  delete records[`chatfile:${hint}`];
+  assert.equal((await reason({ work: 404, spare: 404 })).reason, 'not-found', 'without knowing which computer made it, a 404 is not called removed');
+  assert.deepEqual(RETRY_REASONS, ['no-answer', 'failed']);
 });

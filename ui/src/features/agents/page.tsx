@@ -7,6 +7,7 @@ import { useSnapshot } from '../../lib/query';
 import { Picker } from '../../components/picker';
 import { Av, RexCore } from '../../classic/av';
 import { Stage } from '../../classic/stage';
+import { agentTone } from '../../classic/rail';
 import { useClassicOpen } from '../../classic/open';
 import { aiId, aiName, aiChoices, confirmAiSwitch } from '../../../../public/ai-names.js';
 const TRACKER_NAMES: Record<string, string> = { orbit: 'Orbit', flow: 'Flow', morningmate: 'Morningmate' };
@@ -111,7 +112,7 @@ function Cover({ agent, hue }: { agent: any; hue: number }) {
 
 function Head({ agent, loop }: { agent: any; loop: any }) {
   const open = useClassicOpen();
-  const state = agent.status?.state || 'idle', tone = ({ busy: 'working', replying: 'working', waiting: 'warn', idle: 'good' } as Record<string, string>)[state] || '';
+  const tone = agentTone(agent);
   const unsure = (agent.unsure || []).filter(Boolean), lessons = agent.lessons || [];
   const hue = [...String(agent.id)].reduce((sum, char) => (sum * 31 + char.charCodeAt(0)) % 360, 7);
   const stats: [unknown, string][] = [[unsure.length, unsure.length === 1 ? t('question for you') : t('questions for you')], [lessons.length, lessons.length === 1 ? t('lesson learned') : t('lessons learned')], [loop.on ? STEP[loop.every] || `${loop.every}m` : t('Off'), t('own loop')]];
@@ -274,7 +275,7 @@ function AgentProfile({ agent, snap }: { agent: any; snap: any }) {
   const tabId = ['about', 'notes', 'work', 'setup'].includes(tab) ? tab : 'about';
   const fact = (label: string, value: React.ReactNode) => <div className="agp-fact" key={label}><span>{label}</span><b>{value}</b></div>;
   return (
-      <div className="page ag agp" data-agent={agent.id}>
+      <div data-feature="agent-page" className="page ag agp" data-agent={agent.id}>
         <Head agent={agent} loop={loop} />
         <nav className="agp-tabs" role="tablist" aria-label={t('Profile sections')}>{[['about', t('Profile')], ['notes', t('Soul and memory')], ['work', t('Work')], ['setup', t('Setup')]].map(([key, label]) => (
           <button key={key} type="button" role="tab" aria-selected={tabId === key} className={tabId === key ? 'on' : ''} onClick={() => setTab(key)}>{label}{key === 'work' && loop.on ? <span className="agp-live" title={t('Own loop is on')} /> : null}</button>

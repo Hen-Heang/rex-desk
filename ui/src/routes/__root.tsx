@@ -10,18 +10,23 @@ import { t } from '../lib/i18n';
 import { useSnapshot } from '../lib/query';
 import { bootMarkup } from '../lib/boot';
 import { useUi } from '../lib/ui-store';
+import '../lib/downloads';
 import { Rail } from '../classic/rail';
 import { usePaneKeys, usePanes } from '../classic/panes';
+import { LeadButtons } from '../classic/stage';
 import { useKeyboard } from '../lib/keyboard';
 import { TourGate } from '../classic/tour';
 import { StarCard } from '../components/star';
 import { OverlayHost } from '../components/overlay';
 import { Palette } from '../components/palette';
 import { KeysHelp } from '../components/keys-help';
+import { Study, StudyWindow, studyWindowHere } from '../components/study';
 import { SyncNote, UpdateCard } from '../components/update';
 import { NoticesHost, toggleNotices } from '../components/notices';
+import { TopPin } from '../components/chat/head';
 import { SolidSlider } from '../components/solid-slider';
 import { bringBack, chatKey, chatName, detach, detachedHere, mainRunOf, seeThroughWorks, solidKey, useDetached } from '../lib/detach';
+import { dragOnMove } from '../lib/drag';
 
 export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()({
   component: Shell,
@@ -46,6 +51,8 @@ function Shell({ children }: { children?: React.ReactNode }) {
   const path = useRouterState({ select: state => state.location.pathname });
   // Pages for someone not signed in yet stand alone: no sidebar, and nothing that asks for the desk.
   if (path === '/signin') return <>{children ?? <Outlet />}</>;
+  // Learn Rex Desk in a window of its own: only the courses, no list or chat.
+  if (studyWindowHere) return <StudyWindow />;
   return <FirstDesk><SignedIn path={path}>{children}</SignedIn></FirstDesk>;
 }
 
@@ -70,18 +77,18 @@ const startsOnList = () => !detachedHere && matchMedia('(max-width:760px)').matc
 function SignedIn({ children, path }: { path: string; children?: React.ReactNode }) {
   const toast = useUi(state => state.toast);
   usePaneKeys();
-  useKeyboard(path);
+  const { data: snap } = useSnapshot();
+  const detached = useDetached(), chat = chatKey(path, mainRunOf(snap));
+  useKeyboard(path, chat);
   const [listFirst] = useState(startsOnList);
   const first = useRef(true);
   useEffect(() => { if (first.current) { first.current = false; return; } document.querySelector('.chat-shell')?.classList.remove('show-rail'); }, [path]);
-  const { data: snap } = useSnapshot();
-  const detached = useDetached(), chat = chatKey(path, mainRunOf(snap));
   const away = !detachedHere && chat && detached.has(chat);
   return (
     <>
       {detachedHere ? <DetachedFrame chat={chat} /> : <><WinBar /><RailEdge /></>}
       <div className={`chat-shell${listFirst ? ' show-rail' : ''}`}>
-        {detachedHere ? null : <aside className="rail" id="rail"><Rail /></aside>}
+        {detachedHere ? null : <aside data-feature="rail" className="rail" id="rail"><Rail /></aside>}
         <main className="stage" id="stage">{away ? <DetachedNote chat={chat} name={chatName(snap, chat)} /> : children ?? <Outlet />}</main>
       </div>
       <ProfilePopHost />
@@ -91,10 +98,11 @@ function SignedIn({ children, path }: { path: string; children?: React.ReactNode
       <OverlayHost />
       <Palette />
       <KeysHelp />
+      <Study />
       <UpdateCard />
       {winBarKind() ? null : <SyncNote />}
       <NoticesHost />
-      <div id="toast" role="status" aria-live="polite" className={toast ? `on${toast.bad ? ' bad' : ''}` : ''}>{toast?.text || ''}</div>
+      <div id="toast" role="status" aria-live="polite" className={toast ? `on${toast.bad ? ' bad' : ''}${toast.action ? ' has-action' : ''}` : ''}><span>{toast?.text || ''}</span>{toast?.action ? <button type="button" className="toast-act" onClick={() => { const run = toast.action!.run; useUi.setState({ toast: null }); run(); }}>{toast.action.label}</button> : null}</div>
     </>
   );
 }
@@ -104,8 +112,8 @@ const shell = () => (window as unknown as { __REX_SHELL?: string }).__REX_SHELL 
 const askWindow = (action: string) => { window.open(`https://rexdesk.window/${action}`, '_blank'); };
 if (shell()) document.documentElement.classList.add(`shell-${shell()}`);
 function dragWindow(event: React.MouseEvent) {
-  if (!shell() || event.button !== 0 || event.detail !== 1 || (event.target as Element).closest('button, a, input, [data-solid-box]')) return;
-  askWindow('drag');
+  if (!shell() || (event.target as Element).closest('button, a, input, [data-solid-box]')) return;
+  dragOnMove(event);
 }
 const winBarKind = () => { const kind = document.documentElement.classList.contains('embed') ? '' : shell(); return kind === 'windows' || kind === 'macos' ? kind : ''; };
 // The middle of the window bar: a slot of its own for the Needs you pill and the cloud sync note, so neither covers a button, then a waiting update and the bell.
@@ -137,7 +145,7 @@ export function WinBar({ bare = false }: { bare?: boolean }) {
   return (
     <div className={`win-bar ${kind}`} role="toolbar" aria-label={t('Window')} onMouseDown={dragWindow} onDoubleClick={event => { if (!(event.target as Element).closest('button')) askWindow('maximize'); }}>
       <span className="win-brand"><img src="/favicon.svg" alt="" width="20" height="20" /><b>{t('Rex Desk')}</b></span><span className="win-fill" />
-      {bare ? null : <WinMiddle />}
+      {bare ? null : <><WinMiddle /><TopPin className="win-btn" /></>}
       {kind === 'windows' ? <>
         <SolidSlider compact />
         <button type="button" className="win-btn" onClick={() => askWindow('minimize')} aria-label={t('Minimize')} title={t('Minimize')}><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2 6.5h8" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" /></svg></button>
@@ -149,9 +157,10 @@ export function WinBar({ bare = false }: { bare?: boolean }) {
 }
 
 // The main window's place for a chat that has a window of its own: one chat shows in one window at a time.
+// It keeps the head's list buttons, so the list stays reachable at any width (a narrow window shows only this page).
 function DetachedNote({ chat, name }: { chat: string; name: string }) {
   return (
-    <div className="stage-main"><div className="dt-note" role="status">
+    <div className="stage-main dt-page"><div className="dt-lead"><LeadButtons /></div><div className="dt-note" role="status">
       <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="8" y="3" width="13" height="13" rx="2.5" /><path d="M16 16v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2h3" /></svg>
       <h2>{t`${name} is open in its own window`}</h2>
       <p className="muted">{t('Close that window to bring the chat back here.')}</p>
@@ -201,9 +210,15 @@ function RailEdge() {
 export const presence = (state?: string) => ({ replying: 'busy', busy: 'busy', waiting: 'waiting', offline: 'off' } as Record<string, string>)[state || ''] || '';
 
 // When the computer stops answering, the last desk stays on screen with a quiet line, never a blank page.
+// The line comes only after the quiet tries of stateQuery fail (about 11 s), and the desk is asked again every 3 s until it answers.
 function Offline() {
-  const { isError, data } = useSnapshot();
+  const { isError, data, refetch, errorUpdatedAt } = useSnapshot();
   const restoring = useIsRestoring();
+  useEffect(() => {
+    if (!isError) return;
+    const timer = setTimeout(() => void refetch(), 3000);
+    return () => clearTimeout(timer);
+  }, [isError, errorUpdatedAt, refetch]);
   if (restoring || !isError || !data) return null;
-  return <p className="offline" role="status">{t('Cannot reach your computer. Showing the last desk and trying again.')}</p>;
+  return <p data-feature="phone-offline" className="offline" role="status"><i className="of-dot" aria-hidden="true" />{t('Cannot reach your computer. Showing the last desk and trying again.')}</p>;
 }

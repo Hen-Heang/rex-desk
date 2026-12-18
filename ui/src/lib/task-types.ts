@@ -52,6 +52,7 @@ export type Interaction = {
   id: string;
   runId?: string;
   kind?: string;
+  method?: string;
   state?: string;
   title?: string;
   createdAt?: string;

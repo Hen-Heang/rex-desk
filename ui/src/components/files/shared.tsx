@@ -1,13 +1,14 @@
 import { t, locale } from '../../lib/i18n';
 import { hhmm, uploadUrl, type ChatEvent } from '../../lib/chat';
 import { PinButton } from '../chat/pins';
-import { openFile, openImage } from './window';
+import { downloadUrl, openFile, openImage } from './window';
 
 // Shared pictures, files and links, found in what was said in this chat (the classic collectShared, without pins).
 const IMAGE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i, VIDEO = /\.(mp4|webm|mov)$/i;
 const URL_PATTERN = /\bhttps?:\/\/[^\s<>()"'`\]]+[^\s<>()"'`\].,;:!?]/g;
 const WINDOWS_PATH = /(?:^|[\s`'"(])([A-Za-z]:\\(?:[^\\/:*?"<>|\r\n`]+\\)*[^\\/:*?"<>|\r\n`\s]+\.[A-Za-z0-9]{1,6})(?=$|[\s`'").,;:])/g;
 const baseName = (file: string) => String(file).split(/[\\/]/).pop() || file;
+const decoded = (text: string) => { try { return decodeURIComponent(text); } catch { return text; } };
 const isUpload = (file: string) => /[\\/]uploads[\\/][0-9a-f-]{36}[\\/]/i.test(file);
 const local = (url: string) => /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/(api|artifacts)\//.test(url);
 export type Shared = { name: string; path?: string; url: string; at: string; from: string; video?: boolean; host?: string };
@@ -28,6 +29,8 @@ export function collectSharedEntries(entries: SharedEntry[], artifacts: SharedAr
       add(files, `f:${file}`, item);
     }
     for (const match of text.matchAll(/!\[[^\]]*\]\((\/(?:artifacts|api\/uploads)\/[^)\s]+)\)/g)) add(media, `m:${match[1]}`, { ...meta, name: baseName(match[1].split('?')[0]), url: match[1], video: VIDEO.test(match[1].split('?')[0]) });
+    // A file an agent shared ([Open name](/artifacts/...)): on another computer's copy of the chat it has no artifact record, only this link.
+    for (const match of text.matchAll(/(?<!!)\[[^\]\n]+\]\((\/(?:artifacts|api\/uploads)\/[^)\s]+)\)/g)) { const url = match[1], name = decoded(baseName(url.split('?')[0])).replace(/^\d{10,}-/, ''); if (IMAGE.test(name) || VIDEO.test(name)) add(media, `m:${url}`, { ...meta, name, url, video: VIDEO.test(name) }); else add(files, `f:${url}`, { ...meta, name, path: '', url }); }
     for (const match of text.matchAll(URL_PATTERN)) { const url = match[0]; if (local(url)) continue; let host = url; try { host = new URL(url).host; } catch { /* kept whole */ } add(links, `l:${url}`, { ...meta, name: url, url, host }); }
     for (const match of (attached ? text.slice(0, attached.index) : text).matchAll(WINDOWS_PATH)) { const file = match[1]; add(files, `f:${file}`, { ...meta, name: baseName(file), path: file, url: isUpload(file) ? uploadUrl(file) : '' }); }
   }
@@ -35,10 +38,24 @@ export function collectSharedEntries(entries: SharedEntry[], artifacts: SharedAr
     const url = `/artifacts/${artifact.runId}/${encodeURIComponent(artifact.file)}`, meta = { from: artifact.from || t('Agent'), at: artifact.createdAt || '' };
     const video = /^video\//.test(artifact.type || '') || VIDEO.test(artifact.file);
     if (/^image\//.test(artifact.type || '') || IMAGE.test(artifact.file) || video) add(media, `m:${url}`, { ...meta, name: artifact.file, url, video });
-    else add(files, `f:${url}`, { ...meta, name: artifact.file, path: '', url });
+    else add(files, `f:${url}`, { ...meta, name: artifact.file.replace(/^\d{10,}-/, ''), path: '', url });
   }
   const newest = (left: Shared, right: Shared) => right.at.localeCompare(left.at);
   return { media: media.sort(newest), files: files.sort(newest), links: links.sort(newest) };
+}
+
+// Links from the whole chat, read by the server (GET /runs/:id/links), added to those found in the messages on screen: the page
+// holds only the last messages, and another computer's copy only the last 160 (L767).
+export type ChatLink = { url: string; at: string; you?: boolean };
+export function withChatLinks(shared: ReturnType<typeof collectShared>, links: ChatLink[] | undefined, agentName: string) {
+  if (!links?.length) return shared;
+  const seen = new Set(shared.links.map(item => item.url)), added: Shared[] = [];
+  for (const link of links) {
+    if (seen.has(link.url)) continue; seen.add(link.url);
+    let host = link.url; try { host = new URL(link.url).host; } catch { /* kept whole */ }
+    added.push({ name: link.url, url: link.url, host, at: String(link.at || ''), from: link.you ? t('You') : agentName });
+  }
+  return added.length ? { ...shared, links: [...shared.links, ...added].sort((left, right) => right.at.localeCompare(left.at)) } : shared;
 }
 
 const when = (at: string) => at ? `${new Date(at).toLocaleDateString(locale(), { month: 'short', day: 'numeric' })} ${hhmm(at)}` : '';
@@ -66,6 +83,7 @@ export function SharedList({ shared, tab, pinChat }: { shared: ReturnType<typeof
         <span className="sh-icon" aria-hidden="true">{kind(item.name, 'file')}</span>
         <span className="sh-text"><b title={item.path || item.name}>{item.name}</b><small>{item.from} · {when(item.at)}</small>{item.url ? null : <code title={item.path}>{item.path}</code>}</span>
         <button type="button" className="btn small" onClick={() => void openFile(item.path || item.url)}>{t('Open')}</button>
+        {item.url ? <a className="btn small" href={downloadUrl(item.url)} download>{t('Download')}</a> : null}
         {pinChat ? <PinButton chat={pinChat} kind="file" item={item} /> : null}
       </li>
     ))}</ul>;

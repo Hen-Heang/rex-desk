@@ -240,7 +240,8 @@ export class Store extends EventEmitter {
   backupOff(part) { return this.get('backup', 'parts')?.[part] === false; }
   isPrivate(kind, value) {
     if (!value) return false;
-    if (kind === 'mcpauth' || kind === 'copymark') return true;
+    // blocksent keeps the last soul, memory and lessons an agent was sent: they stay on this computer.
+    if (kind === 'mcpauth' || kind === 'copymark' || kind === 'blocksent') return true;
     if (BACKUP_PART[kind] && this.backupOff(BACKUP_PART[kind])) return true;
     // A room turn holds the whole room's talk, so one cloud-kept member keeps every member's turn there local.
     if (kind === 'run') return this.privateAgent(value.specialistId) || this.privateAgent(value.roomAgent) || this.privateRoom(value.roomOf);

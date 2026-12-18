@@ -81,6 +81,8 @@ export function Composer({ chatKey, placeholder, disabled = false, commands, onS
   useLayoutEffect(() => {
     const area = box.current; if (!area) return;
     const was = area.style.height; area.style.transition = 'none'; area.style.height = 'auto';
+    // A box on a hidden pane (the phone shows the list first) measures 0: leave it its natural one-line height, not 0 px.
+    if (!area.scrollHeight) { area.style.height = ''; area.style.transition = ''; return; }
     const next = `${Math.min(area.scrollHeight, 240)}px`;
     // Put the old height back before the new one, so the box grows smoothly instead of jumping.
     area.style.height = was || next; void area.offsetHeight; area.style.transition = ''; area.style.height = next;
@@ -189,7 +191,7 @@ export function Composer({ chatKey, placeholder, disabled = false, commands, onS
   const filePicker = <input ref={picker} type="file" id={embedded ? undefined : 'file-input'} multiple hidden onChange={event => { if (event.target.files) void add(event.target.files); event.target.value = ''; }} />;
 
   return (
-    <div className={`composer${embedded ? ' composer-embedded' : ''}`} id={embedded ? undefined : 'composer'} ref={shell}
+    <div data-feature="composer" className={`composer${embedded ? ' composer-embedded' : ''}`} id={embedded ? undefined : 'composer'} ref={shell}
       onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
       onDrop={event => { if (!event.dataTransfer.files.length) return; event.preventDefault(); void add(event.dataTransfer.files); }}>
       <div className="composer-inner">{top}{embedded ? null : <HandoffHint run={run as any} />}

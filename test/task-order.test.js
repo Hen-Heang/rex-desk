@@ -71,10 +71,10 @@ test('blocker 1 and 2: a queued handoff waits, starts by itself at the front, re
     assert.match((await w.call(w.boss, 'desk_update_task', { taskId: made.taskNumber, status: 'done' })).error, /never started/, 'a giver cannot close work that never started');
     assert.equal(w.desk.localTasks.canTake(w.agents.Builder.id, made.id).ok, false, 'the waiting handoff does not let it skip the line');
     assert.ok(w.store.get('team-task', waiting[0].id));
-    w.desk.localTasks.update(old.id, { status: 'done' });
-    await w.desk.team.check(); await pause(300);
+    w.desk.localTasks.update(old.id, { status: 'done' }); // as the person does in the app: no tool call, no timer
+    await pause(300);
     const started = w.store.get('team-task', waiting[0].id);
-    assert.equal(started.state, 'working', 'it started when it reached the front');
+    assert.equal(started.state, 'working', 'it started by itself as soon as it reached the front');
     assert.deepEqual(w.task(made.id).takenBy, [w.agents.Builder.id]);
     await w.end('Builder');
     assert.equal(w.store.get('team-task', waiting[0].id).state, 'done', 'the result went back to the giver');
@@ -268,7 +268,9 @@ test('review fix: desk_dispatch from an agent that is not a manager never starts
   const w = await world();
   try {
     await w.make('A first', { assignee: 'builder', priority: 'high' }); const second = await w.make('B second', { assignee: 'builder' });
-    assert.match((await w.call(w.boss, 'desk_dispatch', { taskId: second.taskNumber })).error, /Only the main agent|not the first task in Builder's line/);
+    // A project agent loads desk_dispatch only through desk_run (ROLE_DEFERRED); either way it is refused.
+    const asked = await w.call(w.boss, 'desk_run', { use: 'desk_dispatch', input: { taskId: second.taskNumber } });
+    assert.match(asked.error || JSON.stringify(asked.data), /Only the main agent|not the first task in Builder's line/);
     assert.equal(w.store.list('run').filter(run => run.taskId === second.id).length, 0);
   } finally { await w.done(); }
 });
@@ -313,5 +315,17 @@ test('review 0.0.147, problem 2: a failed change undoes only its own writes, and
     assert.equal(w.task(loose.id).giver, undefined);
     assert.ok(w.task(other.id), 'the task another agent made is kept');
     assert.equal(w.task(shared.id).title, 'Shared, renamed', 'the change by the other agent is kept');
+  } finally { await w.done(); }
+});
+
+test('a queued card starts by itself when a manager moves it to the front of an idle agent\'s line', async () => {
+  const w = await world();
+  try {
+    await w.make('Old work', { assignee: 'builder' });
+    const made = (await w.call(w.boss, 'desk_create_task', { title: 'Urgent work', project: 'shop', assignTo: 'builder' })).data;
+    const [waiting] = w.teamOf('Builder'); assert.equal(waiting.state, 'queued');
+    w.desk.localTasks.placeInLane(made.id, null, 1, { by: 'you', note: '' });
+    await pause(300);
+    assert.equal(w.store.get('team-task', waiting.id).state, 'working', 'moved to the front of a free agent, it starts at once');
   } finally { await w.done(); }
 });

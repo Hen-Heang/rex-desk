@@ -61,3 +61,27 @@ export function mergeForgotten(left = {}, right = {}) {
   return out;
 }
 export const MERGED_FILES = name => name === 'user.md' || /^workflows\/[a-z0-9._-]+\.md$/.test(name);
+
+const SKIP = new Set('the and for with from that this when then than they them their into onto only also each every before after about what your you our are was were has have had not but its his her him any all one two can may must should will just own does did done goes get gets via per'.split(' '));
+const meaning = line => new Set((noteKey(line).match(/[a-z0-9]+/g) || []).filter(word => word.length > 2 && !SKIP.has(word)));
+
+// Agents save the same rule in their own words: of lines sharing most of their words, keep only the newest (last).
+export function dropRepeats(lines, { overlap = 0.7, least = 6 } = {}) {
+  const sets = lines.map(meaning);
+  return lines.filter((line, index) => sets[index].size < least || !sets.slice(index + 1).some(later => {
+    if (later.size < least) return false;
+    let shared = 0; for (const word of sets[index]) if (later.has(word)) shared++;
+    return shared / Math.min(sets[index].size, later.size) >= overlap;
+  }));
+}
+
+// What changed in a block the agent already read this session: its new and removed lines, or '' when that is not shorter than the block.
+export function changedLines(before, after, title) {
+  const old = String(before || '').split('\n'), now = String(after || '').split('\n');
+  const had = new Set(old), has = new Set(now);
+  const added = now.filter(line => line.trim() && !had.has(line)), removed = old.filter(line => line.trim() && !has.has(line));
+  if (!added.length && !removed.length) return '';
+  const text = [`${title} changed since you last read it. Only the changed lines are here; everything else is as before.`,
+    added.length ? `New or changed:\n${added.join('\n')}` : '', removed.length ? `No longer there:\n${removed.join('\n')}` : ''].filter(Boolean).join('\n');
+  return text.length < String(after).length * 0.8 ? text : '';
+}

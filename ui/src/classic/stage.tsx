@@ -4,6 +4,7 @@ import { useRouterState } from '@tanstack/react-router';
 import { usePanes } from './panes';
 import { useSnapshot } from '../lib/query';
 import { chatKey, detach, detachedHere, mainRunOf } from '../lib/detach';
+import { dragFromHead, OwnWindowButtons } from '../components/chat/head';
 
 // The classic stage (public/chat.js renderStage): the head row, the banner, the feed, the composer, and the side panel.
 // Same markup and class names, so the classic styles draw it exactly as before.
@@ -44,6 +45,7 @@ export function StageHead({ title, meta = '', chips = null, actions = null, back
 }
 
 export type StageProps = StageHeadProps & {
+  feature?: string;
   members?: React.ReactNode; banner?: React.ReactNode; children?: React.ReactNode; composer?: React.ReactNode; side?: React.ReactNode;
   sideClass?: string; top?: boolean; start?: boolean; feedClass?: string; feedRef?: React.Ref<HTMLDivElement>; onScroll?: React.UIEventHandler<HTMLDivElement>; toEnd?: React.ReactNode;
   /** A chat: the head (given in `head`) and the composer float over the feed, which scrolls under both. */ float?: boolean; head?: React.ReactNode;
@@ -73,7 +75,7 @@ function useHeadAway(feed: HTMLDivElement | null, top: HTMLDivElement | null) {
   return away;
 }
 
-export function Stage({ members = null, banner = null, children, composer = null, side = null, sideClass = '', top = false, start = false, feedClass = '', feedRef, onScroll, toEnd = null, float = false, head: floatHead = null, ...head }: StageProps) {
+export function Stage({ members = null, banner = null, children, composer = null, side = null, sideClass = '', top = false, start = false, feedClass = '', feedRef, onScroll, toEnd = null, float = false, head: floatHead = null, feature, ...head }: StageProps) {
   const [feed, setFeed] = useState<HTMLDivElement | null>(null), [over, setOver] = useState<HTMLDivElement | null>(null);
   const main = useRef<HTMLDivElement>(null), foot = useRef<HTMLDivElement>(null);
   const feedSet = useCallback((node: HTMLDivElement | null) => {
@@ -92,7 +94,7 @@ export function Stage({ members = null, banner = null, children, composer = null
   }, [float, over]);
   if (float) return (
     <>
-      <div ref={main} className={`stage-main float${away ? ' head-away' : ''}`}>
+      <div ref={main} data-feature={feature} className={`stage-main float${away ? ' head-away' : ''}`}>
         <div className={`feed ${feedClass}`} id="feed" ref={feedSet} onScroll={onScroll}><div className="feed-inner" id="feed-inner">{banner ? <div id="banner">{banner}</div> : null}{children}</div></div>
         <div className="float-top" ref={setOver}><div id="head">{floatHead}</div><div id="members">{members}</div></div>
         <div className="float-foot" ref={foot}>{composer}</div>
@@ -103,8 +105,8 @@ export function Stage({ members = null, banner = null, children, composer = null
   );
   return (
     <>
-      <div className={`stage-main${start ? ' start' : ''}`}>
-        <div><div id="head"><StageHead {...head} /></div><div id="members">{members}</div></div>
+      <div data-feature={feature} className={`stage-main${start ? ' start' : ''}`}>
+        <div><div id="head" onMouseDown={detachedHere ? dragFromHead : undefined}><StageHead {...head} /><OwnWindowButtons /></div><div id="members">{members}</div></div>
         <div id="banner">{banner}</div>
         <div className={`feed ${feedClass}`} id="feed" ref={feedRef} onScroll={onScroll}><div className="feed-inner" id="feed-inner">{children}</div></div>
         {composer || <div />}

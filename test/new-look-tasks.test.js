@@ -183,6 +183,68 @@ test('Needs you: groups, picks, approvals, quick answers, wake-ups and the chat 
   await waitSent('POST', /\/rooms\/x\/wakes\/w1$/);
 });
 
+// A picked option must look picked and stay picked, also when its label holds a comma ("Yes, ship it").
+test('Needs you: picked options show as picked, with commas in their labels, single and multi, after a reload too', { skip }, async t => {
+  const state = desk({ interactions: [{ id: 'q9', runId: 'r1', kind: 'question', state: 'pending', title: 'Ship it?', createdAt: at(1), request: { questions: [
+    { id: 'go', question: 'Ship now?', options: [{ label: 'Yes, ship it' }, { label: 'No, wait' }] },
+    { id: 'parts', question: 'Which parts?', multiSelect: true, options: [{ label: 'Cart, checkout' }, { label: 'Prices' }, { label: 'Help, guide' }] },
+  ] } }] });
+  const { page, waitSent } = await open(t, { state, hash: '/inbox' });
+  const chip = label => page.locator('.ny-pane .sugg-chip', { hasText: label });
+  const shown = async label => chip(label).evaluate(button => button.classList.contains('on') && button.getAttribute('aria-pressed') === 'true' && button.querySelector('.num').textContent === '✓');
+  await chip('Yes, ship it').waitFor({ timeout: 20000 });
+  await chip('Yes, ship it').click();
+  assert.ok(await shown('Yes, ship it'), 'a single pick with a comma shows as picked');
+  assert.ok(!await shown('No, wait'));
+  await page.locator('.ny-pane .qnext').click();
+  await chip('Cart, checkout').click(); await chip('Help, guide').click(); await chip('Prices').click(); await chip('Prices').click();
+  assert.ok(await shown('Cart, checkout') && await shown('Help, guide') && !await shown('Prices'), 'multi picks with commas show, and a second click unpicks');
+  await chip('Help, guide').click();
+  assert.ok(!await shown('Help, guide'), 'a picked label with a comma can be unpicked');
+  await chip('Help, guide').click();
+  await page.reload();
+  await chip('Cart, checkout').waitFor({ timeout: 20000 });
+  assert.ok(await shown('Cart, checkout') && await shown('Help, guide'), 'the picks stay after a reload');
+  await page.locator('.ny-pane .qback').click();
+  assert.ok(await shown('Yes, ship it'), 'going back shows the first pick');
+  await page.locator('.ny-pane .qnext').click();
+  await page.locator('.ny-pane .qsend').click();
+  assert.deepEqual((await waitSent('POST', /\/interactions\/q9\/answer$/)).data, { action: 'accept', content: { go: 'Yes, ship it', parts: 'Cart, checkout, Help, guide' } });
+});
+
+test('Needs you: each shared piece has its own OK, the next piece from the same agent opens, and OK all says what it covers first', { skip }, async t => {
+  const piece = (id, minutes, title) => ({ id, runId: 'r1', kind: 'review', state: 'pending', parked: true, createdAt: at(minutes), title: `Is this OK? #L1 ${title}`, request: { pictures: [{ type: 'image/png', url: '/icon.svg', title }] } });
+  const state = desk({ runs: [{ id: 'r1', specialistId: 'a1', state: 'idle', title: 'Builder chat' }, { id: 'r2', specialistId: 'a2', state: 'idle', title: 'Checker chat' }],
+    interactions: [{ id: 'q0', runId: 'r2', kind: 'question', state: 'pending', title: 'Checker asks', createdAt: at(0.5), request: { requestedSchema: { properties: { answer: { type: 'string' } } } } }, piece('pa', 1, 'Cart total'), piece('pb', 2, 'Login button'), piece('pc', 3, 'Menu order')] });
+  const { page, sent, waitSent } = await open(t, { state, hash: '/inbox', routes: { 'POST /interactions/pa/answer': route => { state.interactions.find(item => item.id === 'pa').state = 'answered'; return route.fulfill({ json: { answered: true } }); }, 'POST /interactions/ok-all': route => route.fulfill({ json: { answered: 2 } }) } });
+  await page.locator('.ny-list').waitFor({ timeout: 20000 });
+  assert.match(await page.locator('.stage-head').first().innerText(), /4 waiting/, 'the count is the real number of pieces');
+  const pane = page.locator('.ny-pane');
+  await page.locator('.ny-item', { hasText: 'Cart total' }).click();
+  await pane.getByText('Cart total').first().waitFor();
+  await pane.getByRole('button', { name: 'OK', exact: true }).click();
+  assert.deepEqual((await waitSent('POST', /\/interactions\/pa\/answer$/)).data, { action: 'accept', content: {} });
+  await pane.locator('.ny-dq', { hasText: 'Login button' }).waitFor();
+  assert.equal(await page.locator('.ny-item.on').innerText().then(text => /Login button/.test(text)), true, 'the next piece from the same agent opens, not the newest question');
+  sent.length = 0;
+  await pane.getByRole('button', { name: 'OK all 2', exact: true }).click();
+  const box = pane.locator('.ny-okall');
+  await box.waitFor();
+  assert.match(await box.innerText(), /OK all 2 from Builder chat\?[\s\S]*#L1 Login button[\s\S]*#L1 Menu order/);
+  assert.equal(sent.filter(call => call.method === 'POST').length, 0, 'nothing is sent before the second press');
+  await box.getByRole('button', { name: 'Cancel' }).click();
+  await box.waitFor({ state: 'detached' });
+  await pane.getByRole('button', { name: 'OK all 2', exact: true }).click();
+  await box.getByRole('button', { name: 'OK all 2', exact: true }).click();
+  assert.deepEqual((await waitSent('POST', /\/interactions\/ok-all$/)).data, { ids: ['pb', 'pc'] });
+  // On a phone the piece opens from the list: its What to change box keeps its one-line height, never cut to 0 while the pane was hidden.
+  await page.setViewportSize({ width: 400, height: 800 });
+  await page.reload(); await page.locator('.ny-list').waitFor();
+  await page.locator('.ny-item.on').click();
+  const area = await pane.locator('.composer textarea').evaluate(area => ({ height: area.clientHeight, needs: area.scrollHeight }));
+  assert.ok(area.height > 0 && area.height >= area.needs, `the box shows its placeholder whole: ${JSON.stringify(area)}`);
+});
+
 test('Needs you with nothing waiting says all clear', { skip }, async t => {
   const { page } = await open(t, { hash: '/inbox' });
   await page.getByText('All clear').waitFor({ timeout: 20000 });

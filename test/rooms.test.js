@@ -707,6 +707,23 @@ test('evidence shared in a personal chat without a task is never filed on a task
   assert.equal(desk.shareEvidence('personal', { file: shot, title: 'Slider again', result: 'passed' }).taskId, 't2');
 });
 
+test('a page shown in a room without a taskId links only the task the agent works on there, and Needs you shows the page title', async () => {
+  const { store, desk, turns, dara, room } = setup();
+  await desk.rooms.post(room.id, { text: '@dara explain the checkout change' });
+  await waitFor(() => turns.some(item => item.run.specialistId === dara.id));
+  const roomRun = store.get('run', store.get('specialist', dara.id).roomRuns[room.id]);
+  store.put('task', 'old', { id: 'old', local: true, taskNumber: 'L2', title: 'Old idea', status: 'backlog', roomWork: { agentId: dara.id, roomId: room.id, at: now() } });
+  const page = path.join(temporary('page-room'), 'checkout.html'); writeFileSync(page, '<!doctype html><p>Checkout</p>');
+  const shown = desk.shareEvidence(roomRun.id, { file: page, title: 'Checkout price fix', page: true, needsOk: true });
+  assert.equal(shown.taskId, null, 'an old task the agent once had in the room is not guessed');
+  await waitFor(() => desk.rooms.messages(room.id).some(item => item.text.includes('**Explanation: Checkout price fix**')));
+  assert.equal(store.get('interaction', shown.needsOk).title, 'Is this OK? Checkout price fix');
+  store.put('task', 'now', { id: 'now', local: true, taskNumber: 'L9', title: 'Checkout total', status: 'todo', roomWork: { agentId: dara.id, roomId: room.id, at: now(), pickedAt: now() } });
+  const again = desk.shareEvidence(roomRun.id, { file: page, title: 'Checkout price fix', page: true, needsOk: true });
+  assert.equal(again.taskId, 'now', 'the task the agent picked up in the room');
+  assert.equal(store.get('interaction', again.needsOk).title, 'Is this OK? #L9 Checkout price fix');
+});
+
 test('a reply that only acknowledges wakes no other agent, a request still does', async () => {
   assert.ok(ackOnly('Holding. All work paused on my side.'));
   assert.ok(ackOnly('Agreed.')); assert.ok(ackOnly('Understood. @vanna nothing to add from me.'));
@@ -845,4 +862,19 @@ test('agents in a room see the owner by their own name, and a desk with no name 
   assert.equal(desk.snapshot().person, 'Sokha', 'the screens get the same name');
   store.saveConfig({ ...store.publicConfig(), name: 'Rex' });
   assert.equal(desk.personName(), '', 'the factory default name is not taken as the owner\'s');
+});
+
+test('a room shows an agent writing only while it writes in that room, not while it is busy elsewhere', () => {
+  const { store, desk, dara, room } = setup();
+  const other = desk.rooms.create('Other room', [dara.id]);
+  const at = new Date().toISOString(), writing = roomId => desk.rooms.snapshot().rooms.find(item => item.id === roomId).members.find(member => member.id === dara.id).writing;
+  store.put('run', 'own', { id: 'own', role: 'specialist', specialistId: dara.id, state: 'running', createdAt: at });
+  assert.equal(desk.rooms.member(dara.id).state, 'replying', 'Dara is busy in her own chat');
+  assert.equal(writing(room.id), false); assert.equal(writing(other.id), false);
+  store.put('run', 'own', { ...store.get('run', 'own'), state: 'finished' });
+  store.put('run', 'in-room', { id: 'in-room', role: 'specialist', specialistId: dara.id, roomAgent: dara.id, roomOf: room.id, state: 'running', createdAt: at });
+  assert.equal(writing(room.id), true); assert.equal(writing(other.id), false);
+  store.put('run', 'in-room', { ...store.get('run', 'in-room'), state: 'finished', roomTurn: null });
+  store.put('run', 'turn', { id: 'turn', role: 'specialist', specialistId: dara.id, state: 'running', roomTurn: { roomId: other.id }, createdAt: at });
+  assert.equal(writing(room.id), false); assert.equal(writing(other.id), true);
 });

@@ -6,7 +6,7 @@ Find the job in the first table, open that file, and search for the name given. 
 
 | To change | Start in |
 |---|---|
-| An agent tool (`desk_*`) | `src/mcp.js` `createMcp`; less-used tools are hidden behind `DEFERRED_TOOLS` |
+| An agent tool (`desk_*`) | `src/mcp.js` `createMcp`; less-used tools are hidden behind `DEFERRED_TOOLS`, and tools a role can never use behind `ROLE_DEFERRED` |
 | An HTTP route (`/api/...`) | `src/server.js` `createApp`; search for the path |
 | The prompt an agent gets | `src/coordinator.js` `prompt`, `taskPrompt`; standing rules in `src/specialists.js`; clones in `src/shadow-clone.js` `prompt` |
 | What happens during or after a turn | `src/coordinator.js` `execute` |
@@ -22,10 +22,11 @@ Find the job in the first table, open that file, and search for the name given. 
 | AI accounts showing at once, then checked | `ui/src/classic/tour-ai.tsx` `seedTourAi`, `loadTourAi`; the accounts window in `ui/src/components/accounts.tsx` |
 | What an agent is doing now (chat, sidebar, island, `desk_team`) | `src/coordinator.js` `liveStatus` (from `setActivity`, kept in memory and laid over the runs in `snapshot` and the chat copy, never saved on the run, and open waits; Claude's `agent-step` in `src/runners.js` reports a step as it starts); drawn with `nowText` in `ui/src/classic/rail.tsx` |
 | How a message looks | `ui/src/lib/markdown.ts` for text, `ui/src/components/chat/activity.tsx` for steps (step lines in `ui/src/lib/tool-line.ts`), `public/chat.css` for style |
+| How any screen should look (rules every UI change follows) | `docs/DESIGN-RULES.md`, and for pages, screens, panels and modals `docs/LAYOUT-RULES.md`; tokens in `public/chat.css` `:root`; checked by `scripts/design-check.mjs` (known older breaks in `test/design-allowlist.json`) |
 | A Settings page | `ui/src/features/settings/dialog.tsx` (frame, autosave) and one `tab-*.tsx` file per tab |
 | Needs you | `ui/src/components/tasks/inbox.tsx`; questions start in `src/coordinator.js` `ask`, `answer`; each question's notice (`src/notify.js`) opens that question, and an answered one shows its outcome (`settledEntry` in `ui/src/lib/inbox.ts`) |
 | The owner's name in rooms | `Desk.personName` in `src/coordinator.js` (account name, else the name in Settings); used by `src/rooms.js` prompts and the room member list |
-| A pull request already open | `publishChecks` in `src/coordinator.js` asks GitHub (`pullRequestState`); a merged or closed one makes way for a new one |
+| A pull request already open | `publishChecks` in `src/coordinator.js` asks GitHub (`pullRequestState`); a merged or closed one makes way for a new one. `publish` pushes to an open one, also one opened outside Rex Desk (`openPullRequest`), and returns its link |
 | Tasks pages in the new look | `ui/src/components/tasks/`: `list.tsx` List, `lanes.tsx` Lanes and Tree, `task.tsx` task page; data in `ui/src/lib/tasks.ts`, edits in `ui/src/lib/task-actions.ts` |
 | Sidebar | `ui/src/classic/rail.tsx`, groups in `ui/src/components/groups.tsx` (wired in `ui/src/classic/live.ts`) |
 | UI text or Khmer | `t('English text')` in the page, Khmer in `public/i18n/km.json`; run `node scripts/i18n-keys.mjs` |
@@ -75,9 +76,10 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/store.js`: SQLite records, settings, encryption, versions
 - `src/db-tidy.js`: database compact, regroup and read-ahead before a desk opens, in a worker, with boot progress
 - `src/mcp.js`: the `desk_*` tools agents call
+- `src/tool-views.js`: short views of big tool results (`desk_runs`), so agents read less
 - `src/stdio.js`: MCP over stdin and stdout, passed on to the running desk
 - `src/toolbox.js`: `desk_find` and `desk_run`: the person's other MCP tools and skills
-- `src/processes.js`: running programs, git helpers, making worktrees, free ports
+- `src/processes.js`: running programs (finds claude, codex and gh in their install folders when PATH is stale), git helpers, making worktrees, free ports
 - `src/headless.js`: starts programs with no console window on Windows
 - `src/stall-watch.js`: logs what the server was doing when it froze
 - `src/keep-alive.js`: keeps idle local connections open so agent tool calls are not reset
@@ -109,7 +111,7 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/agent-tools.js`: skills, commands, and MCP servers an agent has
 - `src/market.js`: Market: skills and MCP servers, switched on per agent or team
 - `src/team.js`: tasks one agent gives another
-- `src/rooms.js`: group chats, mentions, meetings
+- `src/rooms.js`: group chats, mentions, meetings; `writing` marks a member only while its run writes in that room
 - `src/waits.js`: waits on CI, processes, and files; background jobs
 - `src/schedules.js`: scheduled messages
 - `src/shadow-clone.js`: clones: one copy of an agent per task
@@ -121,7 +123,7 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/project-rules.js`: per-project rules, moving agents between computers
 - `src/a2a.js`: A2A server for outside agents
 - `src/net.js`: messages between two people's agents
-- `src/reports.js`: finished-work notes to the person
+- `src/reports.js`: finished-work notes to the person; a manager gets one line per burst, and board closes are kept read with no push
 - `src/report.js`: weekly report
 - `src/risk.js`: risk score before an automatic pull request
 
@@ -134,6 +136,8 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/connectors.js`: tracker definitions and saved connections
 - `src/orbit.js`: Orbit tasks
 - `src/orbit-report.js`: files bug and feature reports in Orbit
+- `src/orbit-feedback.js`: sends those reports as the Rex Desk account, with no Orbit sign-in (official builds, flag `orbit_feedback`)
+- `src/build-info.js`: whether this is an official build (`build-info.json`, written by `desktop/stage.mjs` in the release workflow)
 - `src/orbit-triage.js`: daily triage of an Orbit goal by a cheap typed model (`desk_triage`)
 - `src/query.js`: a typed sentence to a tracker search
 - `src/naming.js`: English titles and branch names
@@ -153,6 +157,7 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/live-checkout.js`: pulls the checkout the desk runs from
 - `src/feedback.js`: words and files the person sends with a Needs you answer, put into what each agent reads
 - `src/files.js`: file window: open, save, preview
+- `src/downloads.js`: Download in the desktop app: saves into Downloads, Show in folder
 - `src/file-edit.js`: safe edits of text and `.env` files
 - `src/images.js`: picture types and cached task images
 - `src/pins.js`: pinned files and links
@@ -176,7 +181,7 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/sealed.js`: locks a secret typed on another device
 - `src/keychain.js`: macOS Keychain
 - `src/native.js`: the app's own Windows program: sealing and staying awake
-- `src/github.js`: GitHub accounts and sign-in
+- `src/github.js`: GitHub accounts and sign-in, plain messages when gh is missing or signed out
 - `src/turso.js`: cloud sync
 - `src/turso-setup.js`: one-click Turso sign-in
 - `src/file-backup.js`: cloud copy of files
@@ -184,6 +189,7 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/peers.js`: sync between the person's computers
 - `src/peer-files.js`: files that are on another computer
 - `src/chat-split.js`: two copies of one chat after a move
+- `src/chat-links.js`: every link a chat shared, for the chat info Links list
 - `src/phone-relay.js`: phone through `api.rexdesk.dev`
 - `src/phone-relay-frame.js`: its binary frames
 - `src/phone-https.js`: phone through Tailscale
@@ -236,6 +242,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `ui/src/lib/last-chat.ts`: the last open chat and its scroll place, kept for the next start
 - `ui/src/lib/markdown.ts`: message text
 - `ui/src/components/chat/activity.tsx`: agent steps, file changes and the terminal
+- `ui/src/components/study.tsx`: Learn Rex Desk, the courses of rexdesk.app shown inside the app (`/api/study` gets the one-time sign-in code)
 - `ui/src/components/chat/copy.tsx`: copy button under a reply
 - `ui/src/components/chat/float-pop.tsx`: popups over the message box (settings, context), drawn on the page body; a bottom sheet on a phone
 - `ui/src/styles/composer-float.css`: the glass message box, its chip, ring and popups
@@ -248,8 +255,9 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `ui/src/components/chat/clones.tsx`: clones above an agent's chat; `cloneInfo` gives a clone's own chat its head badge, task chip and Hand back / Kill menu items
 - `ui/src/lib/chat-copy.ts`: the last messages of each opened chat kept in this browser, so a chat opens at once from that copy
 - `ui/src/components/chat/live-wait.tsx`: `LiveWait`, a chat with no copy yet shows the agent's plan step, its action and the files it touched over glass placeholder bubbles
-- `ui/src/components/chat/head.tsx` and `ui/src/lib/chat-head.ts`: the floating chat head (agent chats and group chats): one name pill (avatar with the activity badge, plan bar with the last steps on hover, the phone's back arrow, a dot while the chat is also open in the Claude app), Stop, and one More menu that holds everything else (side panel, own window, see-through, Claude app, voice); in an own window it also drags the window and keeps the window buttons in the top-right corner; `Stage` with `float` lets the messages scroll under it
+- `ui/src/components/chat/head.tsx` and `ui/src/lib/chat-head.ts`: the floating chat head (agent chats and group chats): one name pill (avatar with the activity badge, plan bar with the last steps on hover, the phone's back arrow, a dot while the chat is also open in the Claude app), Stop, and one More menu that holds everything else (side panel, own window, keep on top, see-through, Claude app, voice); in an own window it also drags the window and keeps the window buttons in the top-right corner; `Stage` with `float` lets the messages scroll under it
 - `ui/src/lib/detach.ts`: a chat in its own window (detach, bring back, see-through keys, `sideRoom`: the window grows to the right for the side panel, or the panel slides over as a sheet); the window itself is `detach` and its `grow` action in `desktop/src-tauri/src/main.rs`
+- `ui/src/lib/keep-on-top.ts`: "Keep on top" for the main window and each chat's own window, saved per window; the pin is `TopPin` in `ui/src/components/chat/head.tsx`, and the window itself is the `ontop` action in `desktop/src-tauri/src/main.rs` (file windows follow it)
 - `ui/src/components/groups.tsx`: sidebar folders
 - `ui/src/components/tasks/lanes.tsx`: Tasks: Lanes and Tree (classic look)
 - `ui/src/components/playbook.tsx`: playbook step row and editor; `ui/src/features/pages/project.tsx`: project page
@@ -291,6 +299,9 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `public/pwa.js`: registers it
 - `ui/src/lib/webpush.ts`: turn on phone notifications
 - `public/install-guide.js`: install on a phone
+- `ui/src/lib/open-accounts.ts`: opens the AI accounts dialog (AI usage) from the phone menu, profile menu and setup links; a chunk that fails to load shows a plain error
+- `ui/src/lib/full-height.ts`: an installed iPhone app on iOS 26+ whose page stops above the home bar gets `ios-short` (no bottom inset added); `kb-open` while the on-screen keyboard is up (small bottom gap)
+- `ui/src/lib/stale-build.ts`: a phone page left open on an old desk build loads the new one, once per build
 - `public/presence.js`: is this window in front
 
 ### Voice
@@ -321,6 +332,8 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 
 - `scripts/browser-test.js`: the recorded end-to-end test (`npm run test:browser`)
 - `scripts/verify.js`: syntax check of every file
+- `scripts/design-check.mjs`: new code in ui/src that breaks docs/DESIGN-RULES.md, or a centered page column that breaks docs/LAYOUT-RULES.md
+- `scripts/review-check.mjs`: CI check that a ui/src change carries its Design review (and Layout review) answers in the commit message or pull request description
 - `scripts/i18n-keys.mjs`: texts with no Khmer yet
 - `scripts/release-desktop.mjs`: publishes the installers
 - `scripts/release-github.mjs`: signs this fork's build for its own app

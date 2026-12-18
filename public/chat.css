@@ -110,6 +110,7 @@ body.live-replying #feed-inner .bubble.typing{display:none}
 @media (prefers-reduced-motion:reduce){.live-caret{animation:none}}
 .feed .md{overflow-wrap:anywhere}.feed .md pre{max-width:100%;overflow-x:auto}
 .steps summary .latest{flex:1 1 0}
+/* layout: the chat is read like prose, so its messages keep a readable line length; the empty sides are the stage around the conversation. */
 .feed-inner{max-width:820px;margin:0 auto;padding:0 20px;display:flex;flex-direction:column;gap:14px}
 .msg{display:flex;gap:10px;max-width:100%}.msg.mine{flex-direction:row-reverse}
 .avatar{width:28px;height:28px;border-radius:50%;background:var(--raised);display:grid;place-items:center;font-size:12px;font-weight:600;flex:none;color:var(--muted)}
@@ -132,6 +133,7 @@ body.live-replying #feed-inner .bubble.typing{display:none}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 
 .composer{border-top:1px solid var(--line);background:var(--panel);padding:12px 20px}
+/* layout: the composer lines up with the chat column above it, so what you type sits under what you read. */
 .composer-inner{max-width:820px;margin:0 auto;position:relative}
 .composer textarea{width:100%;resize:none;min-height:44px;max-height:180px;padding:10px 78px 10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--bg)}
 .composer .send{position:absolute;right:8px;bottom:8px}
@@ -139,14 +141,18 @@ body.live-replying #feed-inner .bubble.typing{display:none}
 .menu{position:absolute;bottom:100%;left:0;margin-bottom:6px;min-width:220px;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.25);overflow:hidden;z-index:5}
 .menu button{display:flex;gap:8px;align-items:center;width:100%;padding:7px 10px;border:0;background:none;text-align:left}.menu button.on,.menu button:hover{background:var(--raised)}
 .members{display:flex;gap:6px;flex-wrap:wrap;padding:8px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
-.page{max-width:820px;margin:0 auto;padding:0 20px}
-.projects{display:grid;gap:10px;padding:0 20px;max-width:820px;margin:0 auto;width:100%}
+/* A page uses the whole stage beside the sidebar, at the same edges as every other page (tasks, devices, monitor): its own content sets its width, not a centered box. */
+.feed-inner:has(> .page){max-width:none;padding-left:0;padding-right:0}
+.page{padding:20px clamp(16px,2.5vw,36px) 36px}
+/* Project memory is prose: it starts at the page edge like the playbook beside it, and its card keeps a readable line length. */
+.page.pjm{display:flex;flex-direction:column;gap:12px}.page.pjm>.card{max-width:760px}
 .dialog-back{position:fixed;inset:0;background:rgba(0,0,0,.45);display:grid;place-items:center;z-index:20}
 .dialog{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;width:min(420px,92vw);display:flex;flex-direction:column;gap:10px}
 .dialog h2{margin:0;font-size:16px}.dialog label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted)}
 .dialog input[type=text]{padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
 .dialog .pick{display:flex;gap:8px;align-items:center;color:var(--ink);flex-direction:row;font-size:13px}
-#toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);background:#1e2230;color:#fff;border:1px solid rgba(255,255,255,.14);padding:10px 16px;border-radius:12px;font-size:14px;font-weight:500;line-height:1.4;max-width:min(520px,calc(100vw - 32px));text-align:center;box-shadow:0 10px 30px rgba(0,0,0,.35);opacity:0;pointer-events:none;transition:opacity .2s;z-index:30}
+#toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);overflow-wrap:anywhere;background:#1e2230;color:#fff;border:1px solid rgba(255,255,255,.14);padding:10px 16px;border-radius:12px;font-size:14px;font-weight:500;line-height:1.4;max-width:min(520px,calc(100vw - 32px));text-align:center;box-shadow:0 10px 30px rgba(0,0,0,.35);opacity:0;pointer-events:none;transition:opacity .2s;z-index:30}
+#toast.has-action{display:flex;align-items:center;gap:14px;pointer-events:auto;text-align:left}#toast .toast-act{flex:none;border:0;border-radius:8px;padding:6px 12px;background:rgba(255,255,255,.14);color:#fff;font:inherit;font-weight:600;cursor:pointer}#toast .toast-act:hover{background:rgba(255,255,255,.24)}
 #toast.on{opacity:1}#toast.act{pointer-events:auto;text-align:left}#toast .toast-act{display:block;margin:8px 0 0 auto;padding:4px 12px;border-radius:6px;border:1px solid rgba(255,255,255,.4);background:rgba(255,255,255,.12);color:#fff;font:inherit;font-size:13px;cursor:pointer}#toast .toast-act:hover{background:rgba(255,255,255,.22)}#toast.bad{background:#b3261e;border-color:rgba(255,255,255,.25);color:#fff}
 
 @media (max-width:760px){.chat-shell{grid-template-columns:1fr}.rail{display:none}.chat-shell.show-rail .rail{display:flex}.chat-shell.show-rail .stage{display:none}}
@@ -251,12 +257,13 @@ body.live-replying #feed-inner .bubble.typing{display:none}
 .md hr{border:0;border-top:1px solid var(--line);margin:10px 0}
 .md del{opacity:.7}.md em{font-style:italic}
 .md .md-table{overflow-x:auto;margin:6px 0 10px;border:1px solid var(--line);border-radius:10px}
-.md table{border-collapse:collapse;width:100%;font-size:13.5px}
-.md th,.md td{padding:6px 10px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
-.md th{background:var(--raised);font-weight:600;white-space:nowrap}.md tr:last-child td{border-bottom:0}
+/* Columns size to their content and the table scrolls sideways when it is wider than the chat, instead of squeezing one column so a long link wraps over many lines. A single long token (file path, code) wraps inside a capped width. */
+.md table{border-collapse:collapse;width:max-content;font-size:13.5px}
+.md th,.md td{padding:6px 10px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line);overflow-wrap:anywhere;max-width:46ch}
+.md th{background:var(--raised);font-weight:600;white-space:nowrap;max-width:none}.md tr:last-child td{border-bottom:0}
 .md .a-center{text-align:center}.md .a-right{text-align:right}
 .md pre.md-code{margin:6px 0 10px}
-.md td:first-child{white-space:nowrap;font-weight:500}
+.md td:first-child{font-weight:500}
 
 /* ---- agent replies without a border, like a document; terminal blocks ---- */
 .feed-inner{max-width:780px}
@@ -291,7 +298,7 @@ body.live-replying #feed-inner .bubble.typing{display:none}
 .assigned{display:flex;align-items:center;gap:8px;margin:0}
 
 /* ---- terminal panel on the right ---- */
-.side{display:none;flex-direction:column;width:clamp(320px,36vw,560px);min-height:0;border-left:1px solid var(--line);background:#0d0f12;color:#d6dae0}
+.side{--side-w:clamp(320px,36vw,560px);display:none;flex-direction:column;width:var(--side-w);min-height:0;border-left:1px solid var(--line);background:#0d0f12;color:#d6dae0}
 .side.on{display:flex}
 .side-head{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid #22262c}.side-head .spacer{flex:1}.side-head .muted{color:#8b93a1;font-size:12px}
 .side-body{flex:1;overflow:auto;padding:12px 14px;display:flex;flex-direction:column;gap:14px;font-family:var(--mono);font-size:12px;line-height:1.5}
@@ -324,7 +331,7 @@ body.live-replying #feed-inner .bubble.typing{display:none}
 .av0{background:linear-gradient(135deg,#5b8def,#7c5cf0)}.av1{background:linear-gradient(135deg,#ef6f6c,#f2a35c)}.av2{background:linear-gradient(135deg,#34c38f,#2aa6c6)}.av3{background:linear-gradient(135deg,#e56bb5,#9a6bf0)}
 .av4{background:linear-gradient(135deg,#f0b429,#ef7c3c)}.av5{background:linear-gradient(135deg,#3fb6e6,#4f6cf0)}.av6{background:linear-gradient(135deg,#7bc86c,#2e9f6b)}.av7{background:linear-gradient(135deg,#a07bf0,#d65ca8)}
 .item .av{margin-right:0}
-.side.info{background:var(--panel);color:var(--ink);width:clamp(300px,26vw,380px)}.side.info .side-head{border-bottom-color:var(--line)}
+.side.info{--side-w:clamp(300px,26vw,380px);background:var(--panel);color:var(--ink);width:var(--side-w)}.side.info .side-head{border-bottom-color:var(--line)}
 .side.info .side-body{font-family:var(--sans);font-size:14px;gap:6px;padding:0 16px 16px}
 .rhero{display:flex;flex-direction:column;align-items:center;gap:8px;padding:22px 0 12px;text-align:center}
 .ravatar{position:relative;border:0;background:none;padding:0;border-radius:50%;cursor:pointer}.ravatar .cam{position:absolute;inset:0;display:grid;place-items:center;border-radius:50%;background:rgba(0,0,0,.5);color:#fff;font-size:12px;font-weight:600;opacity:0;transition:opacity .15s}.ravatar:hover .cam,.ravatar:focus-visible .cam{opacity:1}
@@ -501,7 +508,6 @@ html[data-theme=light] .nc0{color:#3559c7}html[data-theme=light] .nc1{color:#c24
 /* ---- agent card uses the whole stage ---- */
 .page.ag{max-width:none;margin:0;padding:28px clamp(20px,3vw,40px) 40px}
 
-.feed-inner:has(> .page.ag),.feed-inner:has(> .page.lt){max-width:none;padding-left:0;padding-right:0}
 .page.lt{max-width:none;margin:0;padding-left:clamp(20px,3vw,40px);padding-right:clamp(20px,3vw,40px);grid-template-columns:minmax(0,1fr) 300px}
 @media (max-width:860px){.page.lt{grid-template-columns:minmax(0,1fr)}.page.lt .lt-side{position:static;order:-1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px}.page.lt .lt-made{grid-column:1/-1;margin:0;padding-top:10px}.page.lt .lt-del{grid-column:1/-1;order:0;margin-top:8px}}
 
@@ -573,7 +579,6 @@ body.ptt::after{content:"Listening… let go of Space to stop";position:fixed;le
 .who .vmic{vertical-align:-2px;margin-left:4px;opacity:.75}
 
 /* ---- About you uses the whole stage: the profile on the left, everything learned on the right ---- */
-.feed-inner:has(> .page.pf){max-width:none;padding-left:0;padding-right:0}
 .page.pf{max-width:none;margin:0;padding:24px clamp(20px,3vw,40px) 40px;display:grid;grid-template-columns:minmax(260px,320px) minmax(0,1fr);gap:20px 32px;align-items:start}
 .page.pf>*{grid-column:2;min-width:0}
 .page.pf>.brainbar{grid-column:1 / -1}
@@ -586,7 +591,6 @@ body.ptt::after{content:"Listening… let go of Space to stop";position:fixed;le
 .away-dialog{width:min(560px,94vw);max-width:560px}.away-row{display:flex;gap:10px}.away-row label{flex:1}
 
 /* ---- Tasks: sources on the left, the list as columns on the right, using the whole width ---- */
-.feed-inner:has(> .page.tk){max-width:none;padding-left:0;padding-right:0}
 .page.tk{max-width:none;margin:0;padding:18px clamp(16px,2.5vw,32px) 32px;display:grid;grid-template-columns:230px minmax(0,1fr);gap:28px;align-items:start}
 .tk-side{position:sticky;top:12px;display:flex;flex-direction:column;gap:2px}
 .tk-side h3{margin:12px 8px 4px;font-size:12px;font-weight:600;color:var(--muted)}.tk-side h3:first-child{margin-top:0}
@@ -646,7 +650,6 @@ body.ptt::after{content:"Listening… let go of Space to stop";position:fixed;le
 .warn-text{color:var(--warn,#c77d1a)}
 
 /* ---- a tracker task: the issue left, facts and work right ---- */
-.feed-inner:has(> .page.tp){max-width:none;padding-left:0;padding-right:0}
 .page.tp{max-width:none;margin:0;padding:22px clamp(16px,2.5vw,36px) 36px;display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:28px;align-items:start}
 .tp-main{display:flex;flex-direction:column;gap:18px;min-width:0}
 .tp-head h1{margin:2px 0 0;font-size:22px;line-height:1.3;letter-spacing:-.01em}.tp-head .orig{margin:6px 0 0;color:var(--muted);font-size:13.5px}
@@ -666,7 +669,6 @@ body.ptt::after{content:"Listening… let go of Space to stop";position:fixed;le
 .acct-wait{display:flex;gap:8px;align-items:center;margin:0;font-size:13px}
 
 /* ---- Devices: this computer and other computers on the left, the phone with its QR code on the right ---- */
-.feed-inner:has(> .page.dv){max-width:none;padding-left:0;padding-right:0}
 .page.dv{max-width:none;margin:0;padding:20px clamp(16px,2.5vw,36px) 40px;display:flex;flex-direction:column;gap:22px}
 .dv-group{display:flex;flex-direction:column;gap:6px;min-width:0}
 .dv-group h2,.dv-adv summary{margin:0 0 0 2px;font-size:12px;font-weight:600;color:var(--muted)}
@@ -801,7 +803,7 @@ body.ptt::after{content:"Listening… let go of Space to stop";position:fixed;le
   .composer .foot{flex-wrap:wrap;row-gap:4px}
   .composer .foot select,.composer .foot .pick{max-width:46vw;min-width:0;overflow:hidden;text-overflow:ellipsis}
   .feed-inner,.bubble,.md{min-width:0;max-width:100%;overflow-wrap:anywhere}
-  .md pre,.md table{max-width:100%;overflow-x:auto}
+  .md pre{max-width:100%;overflow-x:auto}
   .stage-head{min-width:0}.stage-head>*{min-width:0}
 }
 @media (max-width:760px){.composer .foot{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}.composer .foot::-webkit-scrollbar{display:none}.composer .foot .spacer{display:none}.composer .foot>*{flex:none}}
@@ -930,15 +932,26 @@ body.ptt::after{content:"Listening… let go of Space to stop";position:fixed;le
 .st-everywhere>span:first-child{flex:1;display:flex;flex-direction:column;gap:2px}.st-everywhere>.btn{flex:none;white-space:nowrap}
 .md-page{display:inline-flex;align-items:center;gap:8px;margin:6px 0;padding:8px 14px;border:1px solid var(--accent);border-radius:10px;background:color-mix(in srgb,var(--accent) 10%,var(--panel));color:var(--ink);font-weight:600}
 .md-page:hover{background:color-mix(in srgb,var(--accent) 18%,var(--panel))}
+.md-page-dl{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;margin:6px 0 6px 6px;vertical-align:middle;border:1px solid var(--line);border-radius:10px;color:var(--muted,var(--ink));text-decoration:none}.md-page-dl::before{content:"";width:16px;height:16px;background:currentColor;-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4v11M7 10l5 5 5-5M5 20h14'/%3E%3C/svg%3E") center/contain no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4v11M7 10l5 5 5-5M5 20h14'/%3E%3C/svg%3E") center/contain no-repeat}.md-page-dl:hover{color:var(--ink);background:color-mix(in srgb,var(--ink) 6%,transparent)}
 .md-page-icon{width:14px;height:16px;border:2px solid var(--accent);border-radius:3px;position:relative}.md-page-icon::after{content:"";position:absolute;left:2px;right:2px;top:4px;height:2px;background:var(--accent);box-shadow:0 4px 0 var(--accent)}
 .page-view{position:fixed;inset:0;z-index:60;display:flex;flex-direction:column;background:var(--bg)}
 .pv-bar{display:flex;align-items:center;gap:8px;padding:calc(10px + var(--sat)) 16px 10px;border-bottom:1px solid var(--line);background:var(--panel)}.pv-bar b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pv-bar .spacer{flex:1}
+.pv-bar .spacer{flex:1}.pv-bar .btn{white-space:nowrap;flex:none}.pv-bar b{min-width:0}
+@media (max-width:560px){.pv-bar .pv-new{display:none}}
 /* The page view is a solid sheet with its own header. In the desktop app it starts under the window bar, so its title and buttons never sit on the bar's search, bell and window buttons. */
 .page-view.pv{background:var(--solid,var(--bg));-webkit-backdrop-filter:none;backdrop-filter:none;box-shadow:none}
 .page-view.pv .pv-bar{background:color-mix(in srgb,var(--ink) 4%,var(--solid,var(--bg)))}
 html.has-win-bar .page-view.pv{top:40px}
 html.has-win-bar .page-view.pv .pv-bar{padding-top:10px}
+.study-body{position:relative;flex:1;min-height:0;display:flex}
+.study-frame{flex:1;width:100%;border:0;opacity:0}.study-frame.on{opacity:1}
+/* Learn in a window of its own (components/study.tsx): its bar moves the window; the Mac's window buttons sit at its left. */
+.study-pop,.study-back{display:inline-flex;align-items:center;gap:6px}.study-own-bar{user-select:none;-webkit-user-select:none;padding-top:8px;padding-bottom:8px}
+.shell-macos .study-own-bar{padding-left:84px}.study-own-bar .ch-win{margin-left:2px}.study-top{display:inline-grid;place-items:center;padding:0 8px}.study-top.on{color:var(--accent);border-color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent)}
+@media (max-width:520px){.study-back span{display:none}}
+/* The first-time tip under the Learn bar: one line, an action and a close, never shown again once used or closed. */
+.study-tip{display:flex;align-items:center;gap:10px;padding:8px 12px 8px 16px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--accent) 9%,transparent);font-size:13px;line-height:1.4}.study-tip>span{flex:1;min-width:0}.study-tip .btn{flex:none}
+.study-wait{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center;color:var(--muted)}.study-wait p{margin:0;max-width:44ch}
 .pv-frame{flex:1;min-height:0;width:100%;border:0;background:#fff;color-scheme:light}
 .tok{margin-top:4px;font-size:11px;color:var(--muted);opacity:.8}
 .rstop{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:4px 0 8px 44px}
@@ -968,7 +981,6 @@ html.has-win-bar .page-view.pv .pv-bar{padding-top:10px}
 .mo-plain{list-style:none;margin:8px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:6px}.mo-plain li{display:flex;justify-content:space-between;padding:6px 10px;border:1px solid var(--line);border-radius:10px;font-size:13px}
 .mo-log{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:4px}.mo-log li{font-size:13px;color:var(--muted)}
 @media(max-width:640px){.mo-row{grid-template-columns:1fr auto}.mo-badge{grid-column:1/-1;justify-self:start}}
-.feed-inner:has(> .page.monitor){max-width:none;padding-left:0;padding-right:0}
 .page.monitor .mo-auto{flex-direction:row;font-size:13px;color:var(--ink)}
 
 /* Sub-agents in the chat */
@@ -991,7 +1003,6 @@ html.has-win-bar .page-view.pv .pv-bar{padding-top:10px}
 .pshared .shared{max-height:340px;overflow:auto}
 /* Notifications */
 .page.notices{max-width:none;margin:0;padding:22px clamp(16px,2.5vw,36px) 36px;display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:22px;align-items:start}
-.feed-inner:has(> .page.notices){max-width:none;padding-left:0;padding-right:0}
 @media (max-width:980px){.page.notices{grid-template-columns:1fr}}
 .nt-bar{display:flex;align-items:center;gap:10px;margin-bottom:12px}.nt-bar .tab{padding:5px 14px}
 .nt-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
@@ -1122,6 +1133,7 @@ html.has-win-bar .page-view.pv .pv-bar{padding-top:10px}
 .fw-editor{flex:1;min-height:0;display:flex}.fw-editor.hidden{display:none}
 .fw-editor .CodeMirror{flex:1;height:100%;font-family:var(--mono);font-size:13px;line-height:1.55;background:var(--panel);color:var(--ink)}
 .fw-view{flex:1;min-height:0;overflow:auto}
+/* layout: a Markdown file in the file window is prose, so it keeps a readable line length. */
 .fw-md{max-width:860px;margin:0 auto;padding:20px 28px 40px;font-size:14.5px;line-height:1.65}
 .fw-frame{width:100%;height:100%;border:0;background:#fff;display:block;color-scheme:light}
 .fw-media{display:grid;place-items:center;height:100%;padding:16px;background:repeating-conic-gradient(var(--raised) 0 25%,transparent 0 50%) 0 0/20px 20px}.fw-media img,.fw-media video{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px}
@@ -1380,7 +1392,7 @@ button.wt-task-open:hover .wt-task-name{color:var(--accent)}
   .head-actions [data-action="term-open"]{--ic:url("data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20viewBox%3D'0%200%2024%2024'%20fill%3D'none'%20stroke%3D'black'%20stroke-width%3D'2'%20stroke-linecap%3D'round'%20stroke-linejoin%3D'round'%3E%3Cpath%20d%3D'M4%2017l6-6-6-6M12%2019h8'%2F%3E%3C%2Fsvg%3E")}
 
   /* under the message box: small pills in one row, the hint hidden, room for the home bar */
-  .composer{padding:8px 10px calc(6px + env(safe-area-inset-bottom))}
+  .composer{padding:8px 10px calc(14px + env(safe-area-inset-bottom))}
   .composer .box2{border-radius:22px;padding:6px 6px 6px 4px;align-items:center}
   .composer textarea{padding:8px 4px;line-height:1.4}
   #draft::placeholder{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1608,6 +1620,10 @@ html[data-theme=dark] #update-card{box-shadow:0 20px 60px rgb(0 0 0 / .55)}
 #sync-note{position:fixed;left:16px;bottom:16px;z-index:28;display:flex;align-items:center;gap:8px;padding:7px 12px;border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--muted);font-size:12.5px;box-shadow:0 6px 20px rgb(0 0 0 / .18);animation:uc-rise .25s cubic-bezier(.16,1,.3,1)}
 #sync-note .sn-dot{width:7px;height:7px;border-radius:50%;background:var(--accent);animation:uc-wait 1.8s ease-out infinite}
 @media (max-width:760px){#sync-note{bottom:calc(84px + env(safe-area-inset-bottom))}}
+/* The computer is not answering (a dropped relay, a sleeping desk): the last desk stays on screen under this line while the page tries again. */
+.offline{position:fixed;bottom:calc(112px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);z-index:28;display:flex;align-items:center;gap:8px;max-width:min(560px,calc(100vw - 48px));margin:0;text-align:left;line-height:1.35;padding:7px 12px;border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--muted);font-size:12.5px;box-shadow:0 6px 20px rgb(0 0 0 / .18);animation:uc-rise .25s cubic-bezier(.16,1,.3,1)}
+.offline .of-dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--warn);animation:uc-wait 1.8s ease-out infinite}
+@media (max-width:760px){.offline{bottom:calc(104px + env(safe-area-inset-bottom));border-radius:14px}}
 @media (prefers-reduced-motion:reduce){#sync-note,#sync-note .sn-dot{animation:none}}
 
 /* Agent avatars: a picture on a soft ring, so a light picture still reads on a light panel. */
@@ -1875,7 +1891,6 @@ html:lang(km) :is(.btn,button,.chip,.tab,label,small){line-height:1.6}
 
 /* ---- Agents online: the person's agents on the internet. A list of agents and conversations on the left, the one picked
    on the right. Amber only for what waits on the person; green for online and linked; the accent for the live talk. ---- */
-.feed-inner:has(> .page.na){max-width:none;padding-left:0;padding-right:0}
 .page.na{max-width:none;margin:0;padding:20px clamp(16px,2.5vw,32px) 32px;display:grid;grid-template-columns:300px minmax(0,1fr);gap:20px;align-items:start}
 .na-rail{position:sticky;top:12px;display:flex;flex-direction:column;gap:18px;max-height:calc(100dvh - 120px);overflow:auto;padding-right:2px}
 .na-group{display:flex;flex-direction:column;gap:2px}
@@ -1983,7 +1998,6 @@ html:lang(km) :is(.btn,button,.chip,.tab,label,small){line-height:1.6}
 .pbp-example{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:8px 0 0;font-size:12.5px;color:var(--muted)}
 .pbp-example-t{flex:1 1 220px;min-width:0}
 .exp-flag{align-self:center;padding:2px 8px;border:1px solid var(--line);border-radius:999px;font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
-.feed-inner:has(> .page.exp){max-width:none;padding-left:0;padding-right:0}
 .page.exp{display:block;overflow:auto;max-width:none;margin:0;padding:0}
 @media (max-width:820px){.page.na{grid-template-columns:1fr}.na-rail{position:static;max-height:none}.na-msg{max-width:92%}.na-head{flex-wrap:wrap}}
 @media (prefers-reduced-motion:reduce){.na-box,.na-choice{transition:none}}
@@ -2173,7 +2187,7 @@ html:lang(km) :is(.btn,button,.chip,.tab,label,small){line-height:1.6}
 /* ---- Agent profile: a system Settings page (Windows 11 Settings, macOS System Settings). Grouped lists of rows on
    hairlines, the label on the left and the control on the right, 13px system text, the accent only for state. ---- */
 .page.agp{--g-bg:color-mix(in srgb,var(--ink) 3.5%,var(--panel));--g-line:color-mix(in srgb,var(--line) 85%,transparent);--g-hover:color-mix(in srgb,var(--ink) 4%,transparent);--g-seg:color-mix(in srgb,var(--ink) 7%,transparent);--g-thumb:var(--raised);
-  max-width:760px;margin:0;padding:24px clamp(18px,3vw,36px) 48px;display:flex;flex-direction:column;gap:0;font-size:13px;line-height:1.4}
+  margin:0;padding:24px clamp(18px,3vw,36px) 48px;display:flex;flex-direction:column;gap:0;font-size:13px;line-height:1.4}
 html[data-theme=light] .page.agp{--g-bg:color-mix(in srgb,var(--panel) 80%,#fff);--g-thumb:#fff}
 .agp-head{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:center;padding:0 2px 18px}
 .agp-head .av.xl{width:44px;height:44px;font-size:16px}
@@ -2361,7 +2375,7 @@ button.wh-pill:hover{background:color-mix(in srgb,var(--accent) 20%,transparent)
 @media (max-width:760px){.agp-tabs button{padding-inline:6px;font-size:12.5px}}
 
 /* ---- Agent profile, social layout: cover, big avatar over its edge, name, bio, numbers, underline tabs, a body and a side card. ---- */
-.page.agp{max-width:1040px;padding:0 0 56px}
+.page.agp{padding:0 0 56px}
 .agp-cover{margin-bottom:0}
 .agp-cover{position:relative;height:190px;overflow:hidden;background:linear-gradient(135deg,hsl(var(--ch) 62% 46%),hsl(var(--ch) 58% 26%));border-radius:12px}
 .agp-h0{--ch:215}
@@ -2426,7 +2440,7 @@ button.wh-pill:hover{background:color-mix(in srgb,var(--accent) 20%,transparent)
   .agp-block:has(>.agp-rules){padding:0}
   .agp-block>.agp-rules{border:0;border-radius:0;background:none;padding:12px 14px;box-shadow:none}
 }
-.feed-inner:has(>.page.agp){max-width:none;padding:0 20px}.feed-inner>.page.agp{max-width:1120px;margin:0 auto;width:100%}
+.feed-inner:has(>.page.agp){padding:0 20px}
 .agp-modal{position:fixed;inset:0;z-index:70;display:grid;place-items:center;padding:3vh 3vw;background:rgb(0 0 0 / .55);backdrop-filter:blur(3px)}
 .agp-sheet{position:relative;width:min(1040px,100%);max-height:100%;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:14px;background:var(--panel);box-shadow:0 24px 70px rgb(0 0 0 / .45);overflow:hidden}
 .agp-scroll{overflow-y:auto;overscroll-behavior:contain;padding:12px 12px 0}
@@ -2844,6 +2858,11 @@ html:has(.iv[open]){overflow:hidden}
 .ny-answer:focus{outline:0;border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 16%,transparent)}
 .ny-dact{display:flex;justify-content:flex-end;gap:8px}
 .ny-dcard>.qcard{margin:0;box-shadow:none}
+.ny-okall{scroll-margin-bottom:160px;display:flex;flex-direction:column;gap:8px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--raised)}
+/* The confirm box stays clear of the toast at the bottom of the window (#toast sits 96px up). */
+.ny-detail:has(.ny-okall){padding-bottom:160px}
+.ny-okall b{font-size:13.5px;font-weight:600}
+.ny-okall ul{margin:0;padding-left:18px;font-size:13px;line-height:1.5;color:var(--muted);max-height:180px;overflow-y:auto}
 .ny-shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}
 .ny-shots figure{margin:0;display:flex;flex-direction:column;gap:6px;min-width:0}
 .ny-shots img,.ny-shots video{width:100%;max-height:420px;object-fit:contain;object-position:top;border:1px solid var(--line);border-radius:6px;background:var(--raised);cursor:zoom-in}

@@ -4,6 +4,7 @@ import { holdIdleConnections } from './keep-alive.js';
 import { cutLog } from './cut-log.js';
 import { exitLog } from './exit-log.js';
 import { openDefault } from './open-default.js';
+import { saveDownload, showDownload } from './downloads.js';
 import { aiProvider } from './codex.js';
 import { agyCommand } from './antigravity.js';
 import http from 'node:http';
@@ -38,7 +39,7 @@ import { readyLines } from '../public/voice-phrases.js';
 import { setupPrompt } from './setup-prompt.js';
 import { handleA2aHttp, a2aSettings, setA2a, A2aRelay } from './a2a.js';
 import { PhoneRelay, waitingPage, phoneOffPage } from './phone-relay.js';
-import { PeerFiles, dataKey, servableFile, openedInside } from './peer-files.js';
+import { PeerFiles, RETRY_REASONS, dataKey, servableFile, openedInside } from './peer-files.js';
 import { handoffPrompt } from './handoff.js';
 import { cachedTaskImage, cachedTaskMedia } from './images.js';
 import { weeklyReport } from './report.js';
@@ -67,13 +68,24 @@ function signInPage(response) {
   response.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" });
   return response.end('<!doctype html><meta charset="utf-8"><body style="margin:0;display:grid;place-items:center;min-height:100vh;font:15px/1.6 system-ui,sans-serif;background:#16181d;color:#e6e8eb;text-align:center;padding:24px"><div style="max-width:440px"><p style="font-size:17px;font-weight:600;margin:0 0 8px">This page opens from Rex Desk.</p><p style="margin:0;color:#aab0ba">Close this window and open the page again from its chat in Rex Desk.</p></div></body>');
 }
-function missingPage(response, store, key, peerFiles = null) {
+function missingPage(response, store, key, peerFiles = null, { download = false } = {}) {
   const why = store.cloud?.files?.why?.(key), peer = peerFiles?.say?.(key) || '';
   // What the computer that has it said comes first: it is the real reason (that computer is off, the file is too large).
   const [title, body] = peer ? ['This file is on your other computer.', peer] : MISSING_SAYS[why?.reason] || ['This file is not on this computer yet.', 'It was made on your other computer. It arrives here once both computers are connected through your Rex Desk account. Open it on the computer that made it, or try again later.'];
+  // A Download asks for the file itself: a page here would only be a failed download the window drops without a word (L824),
+  // so it gets the reason as words the app shows.
+  if (download) {
+    const said = peerFiles?.why?.(key), name = path.basename(key).replace(/^\d{10,}-/, '');
+    response.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...missingHeaders(store, key) });
+    return response.end(JSON.stringify({ error: `${title} ${body}`, title, body, name, ...(said ? { reason: said.reason, holder: said.holder || '', size: said.size || 0, retry: RETRY_REASONS.includes(said.reason) } : {}) }));
+  }
   response.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'", ...missingHeaders(store, key) });
   return response.end(`<!doctype html><meta charset="utf-8"><body style="margin:0;display:grid;place-items:center;min-height:100vh;font:15px/1.6 system-ui,sans-serif;background:#16181d;color:#e6e8eb;text-align:center;padding:24px"><div style="max-width:440px"><p style="font-size:17px;font-weight:600;margin:0 0 8px">${escapeHtml(title)}</p><p style="margin:0;color:#9aa3b1">${escapeHtml(body)}</p>${why?.detail ? `<p style="margin:12px 0 0;color:#6b7380;font-size:13px">${escapeHtml(why.detail)}</p>` : ''}</div></body>`);
 }
+// Over the phone relay the whole desk goes on every change: an agent's full instructions and a task's raw tracker copy are never shown
+// by the page, and together they were about a fifth of it (8.8 MB on a busy desk), enough to push a phone's read past its limit.
+export const relaySlim = snapshot => ({ runs: (snapshot.runs || []).map(({ instructions, ...run }) => run), tasks: (snapshot.tasks || []).map(({ raw, ...task }) => task) });
+
 export const LOCAL_VOICE_WAIT_MS = 20000;
 // ffmpeg (REX_FFMPEG or PATH, not bundled) only turns Telegram voice notes (Ogg/Opus) into WAV; without it they are posted as audio.
 let ffmpegChecked;
@@ -100,11 +112,14 @@ import { readdirSync } from 'node:fs';
 import { knowledgeGraph } from './knowledge.js';
 import { BackoffPoll } from './poll-backoff.js';
 import { FeatureFlags } from './feature-flags.js';
-import { accountSignIn, accountDatabase, accountFlags, publicFlags, accountMe, accountReachable, accountRevokeAll, billingCheckout, billingPortal, billingPack, billingDetails, ACCOUNT_API } from './rexdesk-account.js';
+import { officialBuild } from './build-info.js';
+import { feedbackSender } from './orbit-feedback.js';
+import { accountSignIn, accountDatabase, accountFlags, publicFlags, accountMe, accountReachable, accountRevokeAll, billingCheckout, billingPortal, billingPack, billingDetails, studyAddress, STUDY_SITE, ACCOUNT_API } from './rexdesk-account.js';
 import { createSurvey } from './survey.js';
 import { bridge } from './local-ai.js';
 import { marketList, setToolOff, setItemTeam, setHookTeam, addTeamHook, removeTeamHook, placeInstalled, HOOK_EVENTS_OK } from './market.js';
 import { devSkipSetup } from './dev-setup.js';
+import { chatLinks, copiedLinks } from './chat-links.js';
 
 const exec = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -187,7 +202,8 @@ export function serveFile(request, response, file, { sandbox = false, download =
   else if (frame) headers['Content-Security-Policy'] = "frame-ancestors 'self'";
   // The app's own pages say which build they are, so the phone's saved files are used only with a page of the same build (public/sw.js).
   if (!sandbox && type.startsWith('text/html')) headers['X-Rex-Build'] = buildToken();
-  if (download) headers['Content-Disposition'] = `attachment; filename="${path.basename(file).replaceAll('"', '')}"`;
+  // A name in Khmer or Korean is not allowed in a plain header (the request would fail), so it goes as UTF-8 with a plain fallback.
+  if (download) { const name = path.basename(file).replace(/^\d{10,}-/, ''); headers['Content-Disposition'] = `attachment; filename="${name.replace(/[^\x20-\x7e]|"/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`; }
   const range = request.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
   if (range) {
     const start = Number(range[1]), end = Math.min(range[2] ? Number(range[2]) : stat.size - 1, stat.size - 1);
@@ -304,6 +320,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     const took = (Date.now() - began) / 1000, line = `${new Date().toISOString()} Opened the desk in ${took.toFixed(1)} s (${timing.join(', ')})`;
     if (took >= 5) console.error(line); else if (catchUp) console.log(line);
     desk.computer = computer;
+    desk.feedbackSender = () => feedbackSender({ official: officialBuild(), flags: featureFlags.values(), accountToken: flagToken, ...(accountApi ? { accountBase: accountApi } : {}), ...(accountFetcher ? { fetcher: accountFetcher } : {}) });
     if (catchUp) {
       watchStalls({ logFile: path.join(dataRoot, 'server-error.log') });
       // Windows must not move the server's memory to the page file (a black window for minutes on a hard drive).
@@ -343,9 +360,9 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     // Voice notes transcribe only when ffmpeg and a ready speech engine exist; otherwise the audio is posted as-is.
     const transcribeVoiceNote = async (ogg, language) => {
       const ffmpeg = ffmpegPath(); if (!ffmpeg) return { error: 'ffmpeg is not installed on this computer; it is needed to turn a Telegram voice note (OGG) into sound a voice engine can read' };
-      const tmp = path.join(dataRoot, 'telegram', `t-${Date.now()}`);
-      mkdirSync(path.dirname(tmp), { recursive: true });
-      const inFile = `${tmp}.oga`, wavFile = `${tmp}.wav`;
+      const stem = path.join(dataRoot, 'telegram', `t-${Date.now()}`);
+      mkdirSync(path.dirname(stem), { recursive: true });
+      const inFile = `${stem}.oga`, wavFile = `${stem}.wav`;
       try {
         writeFileSync(inFile, ogg);
         execFileSync(ffmpeg, ['-y', '-i', inFile, '-ar', '16000', '-ac', '1', '-f', 'wav', wavFile], { stdio: 'ignore', windowsHide: true });
@@ -370,6 +387,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     desk.peers.onRemoteChange = () => { remoteAt = '-'; remoteOpen(); }; remoteOpen();
     if (!process.env.NODE_TEST_CONTEXT) desk.peers.start();
     desk.mcpUrl = `${address}/mcp`; desk.reattachHosts(); desk.projectRules.watch(); void desk.findPullRequests();
+    try { desk.splitJoinedReviews(); } catch (error) { store.event('', 'error', { message: `Splitting joined reviews: ${error.message}` }); }
     void desk.resumeInterrupted(); desk.reports.start(); desk.notifier.start(); void desk.fillEnglishNames(); desk.memory.ensure(); desk.rooms.cleanup(); desk.specialists.normalizeModels(); desk.specialists.ensureMain();
     if (!process.env.NODE_TEST_CONTEXT) void desk.refreshModels().catch(error => store.event('', 'models-error', { message: error.message }));
     if (!process.env.NODE_TEST_CONTEXT && store.config().provider !== 'gemini') void desk.refreshModels({ provider: 'gemini' }).catch(() => {});
@@ -575,7 +593,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     if (!early) await opening;
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Referrer-Policy', 'no-referrer');
-    response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://lh3.googleusercontent.com https://avatars.githubusercontent.com; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'");
+    response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://lh3.googleusercontent.com https://avatars.githubusercontent.com; media-src 'self' blob:; connect-src 'self'; frame-src 'self' " + STUDY_SITE + "; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'");
     try {
       const host = request.headers.host;
       const hostname = host ? new URL(`http://${host}`).hostname : '';
@@ -729,7 +747,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
         throw new Error('Unknown action.');
       }
       if (url.pathname === '/api/about' && request.method === 'GET') return json(response, 200, await aboutRexDesk({ store, rooms: desk.rooms.list(), update: updates.status(), install: process.env.REX_DESK_EXE ? path.dirname(process.env.REX_DESK_EXE) : root, fresh: url.searchParams.has('fresh') }));
-      if (url.pathname === '/api/state') { const snapshot = desk.snapshot(); return jsonCached(response, request, 200, { ...snapshot, ...(response.rexRemote ? { mcpExpired: (snapshot.mcpExpired || []).map(item => ({ ...item, elsewhere: true })) } : {}), update: { ...updates.status(), whenIdle: updateWhenIdle, busy: busyAgents(store) }, cloudSync: session.cloud || null, flags: featureFlags.values(), account: { email: session.email, role: role() }, code: codeVersion(), surveyStamp, ...(devSkipSetup() && !response.rexRemote ? { devSkipSetup: true } : {}) }); }
+      if (url.pathname === '/api/state') { const snapshot = desk.snapshot(); return jsonCached(response, request, 200, { ...snapshot, ...(response.rexRemote ? { ...relaySlim(snapshot), mcpExpired: (snapshot.mcpExpired || []).map(item => ({ ...item, elsewhere: true })) } : {}), update: { ...updates.status(), whenIdle: updateWhenIdle, busy: busyAgents(store) }, cloudSync: session.cloud || null, flags: featureFlags.values(), account: { email: session.email, role: role() }, code: codeVersion(), build: encodeURIComponent(buildToken()), surveyStamp, ...(devSkipSetup() && !response.rexRemote ? { devSkipSetup: true } : {}) }); }
       if (['/api/database/turso-start', '/api/database/turso-finish', '/api/database/connect'].includes(url.pathname)) ownDatabaseOnly();
       if (url.pathname === '/api/database/turso-start' && request.method === 'POST') { tursoPending?.cancel(); tursoPending = await tursoSignIn(); return json(response, 200, { url: tursoPending.url }); }
       if (url.pathname === '/api/database/turso-finish' && request.method === 'POST') {
@@ -783,6 +801,12 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
         if (url.pathname === '/api/billing/checkout') { const result = await billingCheckout(token, input.offer === 'year' ? 'year' : 'month', accountOptions); watchPlan(token); return json(response, 200, result); }
         if (url.pathname === '/api/billing/portal') return json(response, 200, await billingPortal(token, accountOptions));
         if (url.pathname === '/api/billing/pack') { const result = await billingPack(token, accountOptions); if (store.cloud.checkSpace) { store.cloud.spaceAt = 0; void store.cloud.checkSpace(); } return json(response, 200, result); }
+      }
+      if (url.pathname === '/api/study' && request.method === 'POST') {
+        const token = session.account?.token || store.cloud.account?.saved?.token;
+        // 409, not 401: a 401 here would sign this browser out of the desk; the guide shows its own Sign in instead.
+        if (!token) return json(response, 409, { error: 'Sign in with your Rex Desk account first (Settings, Backup and updates).', signedOut: true });
+        return json(response, 200, { url: await studyAddress(token, await body(request), accountOptions) });
       }
       // Sign out everywhere ends every sign-in of the account and its cloud keys; chats and files here are untouched, and the next sign-in gets a fresh backup key.
       if (url.pathname === '/api/account/sign-out-everywhere' && request.method === 'POST') {
@@ -988,7 +1012,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       if (url.pathname === '/api/agents/add' && request.method === 'POST') { const input = await body(request), provider = aiProvider(input.provider || 'claude'); const created = desk.agents.addProfile(provider, input.name); return json(response, 200, created.restored ? created : { ...created, ...desk.agents.login(provider, created.profile) }); }
       if (url.pathname === '/api/accounts/auto' && request.method === 'GET') return json(response, 200, { on: !store.get('accounts', 'auto')?.off });
       if (url.pathname === '/api/accounts/auto' && request.method === 'POST') { const on = (await body(request)).on !== false; store.put('accounts', 'auto', { id: 'auto', off: !on }); return json(response, 200, { on }); }
-      if (url.pathname === '/api/agents' && request.method === 'GET') { void desk.refreshClaudeUsage().then(notify, () => {}); return json(response, 200, await desk.agents.overview({ refresh: url.searchParams.has('refresh') })); }
+      if (url.pathname === '/api/agents' && request.method === 'GET') { void desk.refreshClaudeUsage().then(notify, () => {}); return json(response, 200, await desk.agents.overview({ refresh: url.searchParams.has('refresh'), quick: url.searchParams.has('quick') })); }
       if (url.pathname === '/api/agents/profile' && request.method === 'POST') {
         const input = await body(request);
         input.provider = aiProvider(input.provider || 'claude');
@@ -1048,7 +1072,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
         if (part === 'links' && request.method === 'POST') return json(response, 200, await desk.net.linkAction(agentId, String(input.link || ''), String(input.action || '')));
       }
       const netThread = url.pathname.match(/^\/api\/net\/threads\/([^/]+)$/);
-      if (netThread && request.method === 'GET') return json(response, 200, desk.net.thread(decodeURIComponent(netThread[1])));
+      if (netThread && request.method === 'GET') return json(response, 200, desk.net.detail(decodeURIComponent(netThread[1])));
       if (netThread && request.method === 'POST') { const input = await body(request); return json(response, 200, await desk.net.act(decodeURIComponent(netThread[1]), String(input.action || ''), input.text)); }
       if (url.pathname === '/api/a2a') {
         const input = request.method === 'POST' ? await body(request) : null;
@@ -1215,6 +1239,17 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       if (fileMatch && request.method === 'GET') return json(response, 200, desk.fileForPerson(fileMatch[1]));
       if (fileMatch && request.method === 'POST') return json(response, 200, desk.saveFileForPerson(fileMatch[1], (await body(request)).content));
       const interactionMatch = url.pathname.match(/^\/api\/interactions\/([^/]+)\/answer$/);
+      if (url.pathname === '/api/interactions/ok-all' && request.method === 'POST') {
+        // OK all (L745): this computer's questions in one go, so the agent hears once; a question from another computer goes to that computer.
+        const { ids = [] } = await body(request), list = Array.isArray(ids) ? ids.map(String).slice(0, 100) : [], ok = { action: 'accept', content: {} };
+        const local = list.filter(entry => store.get('interaction', entry)); let answered = 0;
+        for (const entry of list.filter(other => !store.get('interaction', other))) {
+          const copy = desk.peers.askCopy(entry), owner = !copy && desk.peers.interactionOwner(entry);
+          if (copy) { await desk.peers.answerAsk(copy, entry, ok); answered += 1; } else if (owner) { await desk.peers.forward(owner, 'POST', `/api/interactions/${encodeURIComponent(entry)}/answer`, ok); answered += 1; }
+        }
+        if (!local.length && !answered) return json(response, 200, desk.okAll([]));
+        return json(response, 200, { answered: answered + (local.length ? desk.okAll(local).answered : 0) });
+      }
       if (url.pathname === '/api/storage' && request.method === 'GET') return json(response, 200, await desk.storage.summary({ fresh: url.searchParams.get('fresh') === '1', wait: false }));
       // Duplicates are searched only when the person presses Find duplicates: it reads every same-size file.
       if (url.pathname === '/api/storage/duplicates' && request.method === 'POST') return json(response, 200, await desk.storage.summary({ findDuplicates: true }));
@@ -1259,7 +1294,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       if (interactionMatch && request.method === 'POST') { const owner = !store.get('interaction', interactionMatch[1]) && desk.peers.interactionOwner(interactionMatch[1]); return json(response, 200, owner ? await desk.peers.forward(owner, 'POST', url.pathname, await body(request)) : desk.answer(interactionMatch[1], await body(request))); }
       const unsendMatch = url.pathname.match(/^\/api\/runs\/([^/]+)\/messages\/(\d+)$/);
       if (unsendMatch && request.method === 'DELETE') return json(response, 200, desk.unsend(unsendMatch[1], unsendMatch[2]));
-      const runMatch = url.pathname.match(/^\/api\/runs\/([^/]+)(?:\/(messages|stop|resume|verify|publish|say|fresh|handoff-hint|app|voice|continue))?$/);
+      const runMatch = url.pathname.match(/^\/api\/runs\/([^/]+)(?:\/(messages|links|stop|resume|verify|publish|say|fresh|handoff-hint|app|voice|continue))?$/);
       if (runMatch) {
         const [, runId, action] = runMatch;
         if (request.method === 'POST' && ['say', 'resume'].includes(action)) {
@@ -1273,11 +1308,13 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
         if (copy) {
           // An agent's chat is in full on every computer (rex_chat); the copy's own short list is only for older versions.
           const shared = action === 'messages' && store.syncedChat(runId) ? store.events(runId, { visible: true, limit: historyLimit(url) }) : [];
+          if (request.method === 'GET' && action === 'links') return json(response, 200, copiedLinks(store, copy));
           if (request.method === 'GET') return json(response, 200, action === 'messages' ? (shared.length ? shared : copy.events || []) : { ...copy.run, remote: copy.node, cloudCopy: true });
           if (request.method === 'POST') return json(response, 200, await desk.peers.chatAction(copy, action, await body(request)));
         }
         if (request.method === 'GET') {
           if (action === 'messages') return json(response, 200, store.events(runId, { visible: true, limit: historyLimit(url) }));
+          if (action === 'links') return json(response, 200, chatLinks(store, runId));
           return json(response, 200, desk.run(runId));
         }
         if (request.method === 'POST') {
@@ -1341,6 +1378,11 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       if (url.pathname === '/api/files/doc' && request.method === 'GET') { const html = await desk.files.doc(url.searchParams.get('path') || ''); response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:;" }); response.end(html); return; }
       if (url.pathname === '/api/files/save' && request.method === 'POST') { const input = await body(request); try { return json(response, 200, desk.files.save(input.path, input)); } catch (error) { return json(response, error.status || 400, { error: error.message, conflict: error.status === 409 }); } }
       if (url.pathname === '/api/files/format' && request.method === 'POST') { const input = await body(request); return json(response, 200, await desk.files.format(input.path, input.text)); }
+      // Download in the desktop app: the file's bytes go into Downloads, and Show in folder points at it there (src/downloads.js).
+      // Only the app on this computer: a phone or another computer never writes into this one's Downloads.
+      if (url.pathname.startsWith('/api/downloads/') && remoteSocket) return json(response, 403, { error: 'Saving to Downloads works only in the app on this computer.' });
+      if (url.pathname === '/api/downloads/save' && request.method === 'POST') return json(response, 200, await saveDownload(request, url.searchParams.get('name'), { size: Number(request.headers['content-length']) || 0 }));
+      if (url.pathname === '/api/downloads/show' && request.method === 'POST') { const input = await body(request); return json(response, 200, showDownload(input.path, input.how)); }
       if (url.pathname === '/api/files/reveal' && request.method === 'POST') { const input = await body(request); return json(response, 200, desk.files.reveal(input.path, input.how)); }
       if (url.pathname === '/api/worktrees' && request.method === 'GET') return json(response, 200, await desk.worktrees.list());
       const worktreeChanges = /^\/api\/worktrees\/([\w-]+)\/changes$/.exec(url.pathname);
@@ -1536,7 +1578,10 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
         const [, runId, encodedFile] = artifactMatch, file = decodeURIComponent(encodedFile);
         // A page opens at its keyed address, so a reload inside its sandbox keeps working.
         if (!keyed && request.method === 'GET' && /\.html?$/i.test(file) && !url.searchParams.has('download')) { response.writeHead(303, { Location: `/artifacts/k/${artifactKey(runId)}/${runId}/${encodedFile}${url.search}`, 'Cache-Control': 'no-store' }); return response.end(); }
-        if (desk.storage.gone(`data/artifacts/${runId}/${path.basename(file)}`)) { response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }); return response.end('This file was deleted.'); }
+        if (desk.storage.gone(`data/artifacts/${runId}/${path.basename(file)}`)) {
+          if (url.searchParams.has('download')) return json(response, 404, { error: 'This file was deleted from this computer.', reason: 'deleted-here', name: path.basename(file).replace(/^\d{10,}-/, '') });
+          response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }); return response.end('This file was deleted.');
+        }
         const artifact = store.list('artifact').find(item => item.runId === runId && item.file === file);
         if (!artifact) {
           const picture = desk.peers.evidencePicture(runId, file);
@@ -1546,16 +1591,17 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
           if (!existsSync(carried)) await store.cloud.files?.fetchOne?.(`data/artifacts/${runId}/${path.basename(file)}`).catch(() => false);
           if (!existsSync(carried)) await desk.peerFiles.keep(`data/artifacts/${runId}/${path.basename(file)}`).catch(() => false);
           if (existsSync(carried)) return serveFile(request, response, carried, { sandbox: /\.html?$/i.test(file) ? 'scripts' : false, download: url.searchParams.has('download') });
-          if (await desk.peerFiles.pipe(`data/artifacts/${runId}/${path.basename(file)}`, request, response, { download: url.searchParams.has('download'), headers: peerSafety(file, { page: true }) })) return;
-          const notHere = () => missingPage(response, store, `data/artifacts/${runId}/${path.basename(file)}`, desk.peerFiles);
+          // keep() has just asked the other computers; when it heard why the file cannot come, asking again only doubles the wait.
+          if (!desk.peerFiles.why(`data/artifacts/${runId}/${path.basename(file)}`) && await desk.peerFiles.pipe(`data/artifacts/${runId}/${path.basename(file)}`, request, response, { download: url.searchParams.has('download'), headers: peerSafety(file, { page: true }) })) return;
+          const notHere = () => missingPage(response, store, `data/artifacts/${runId}/${path.basename(file)}`, desk.peerFiles, { download: url.searchParams.has('download') });
           return notHere();
         }
         const location = path.join(store.media('artifacts'), runId, path.basename(file));
         if (!existsSync(location)) desk.peers.restoreEvidence(runId, file);
         if (!existsSync(location)) await store.cloud.files?.fetchOne?.(`data/artifacts/${runId}/${path.basename(file)}`).catch(() => false);
         if (!existsSync(location)) await desk.peerFiles.keep(`data/artifacts/${runId}/${path.basename(file)}`).catch(() => false);
-        if (!existsSync(location) && await desk.peerFiles.pipe(`data/artifacts/${runId}/${path.basename(file)}`, request, response, { download: url.searchParams.has('download'), headers: peerSafety(file, { page: artifact.page }) })) return;
-        if (!existsSync(location)) { const notHere = () => missingPage(response, store, `data/artifacts/${runId}/${path.basename(file)}`, desk.peerFiles); return notHere(); }
+        if (!existsSync(location) && !desk.peerFiles.why(`data/artifacts/${runId}/${path.basename(file)}`) && await desk.peerFiles.pipe(`data/artifacts/${runId}/${path.basename(file)}`, request, response, { download: url.searchParams.has('download'), headers: peerSafety(file, { page: artifact.page }) })) return;
+        if (!existsSync(location)) { const notHere = () => missingPage(response, store, `data/artifacts/${runId}/${path.basename(file)}`, desk.peerFiles, { download: url.searchParams.has('download') }); return notHere(); }
         return serveFile(request, response, location, { sandbox: artifact.type === 'text/html' ? (artifact.page ? 'scripts' : true) : false, download: url.searchParams.has('download') });
       }
       if (url.pathname.startsWith('/api/')) return json(response, 404, { error: 'API route not found.' });
@@ -1578,7 +1624,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
           try { fresh = existsSync(newInstallMarker); } catch {}
           if (fresh) { try { unlinkSync(newInstallMarker); } catch {} }
           response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-          return response.end(readFileSync(index, 'utf8').replace('<html lang="en"', `<html lang="en" data-rex-new="${fresh ? 'true' : 'false'}"`));
+          return response.end(readFileSync(index, 'utf8').replace('<html lang="en"', `<html lang="en" data-rex-new="${fresh ? 'true' : 'false'}" data-rex-build="${encodeURIComponent(buildToken())}"`));
         }
         response.writeHead(503, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return response.end(NEW_LOOK_MISSING);
       }

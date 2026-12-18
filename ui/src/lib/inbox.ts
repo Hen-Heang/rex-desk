@@ -1,5 +1,5 @@
 import { t } from './i18n';
-import type { Agent, Expired, Interaction, PhoneAsk, Playbook, PlaybookStep, Snapshot, Task, TeamTask, TelegramRow, Wake } from './task-types';
+import type { Agent, Expired, Interaction, PhoneAsk, Snapshot, Task, TeamTask, TelegramRow, Wake } from './task-types';
 
 export type Who = { name: string; project: string; agent: Agent | null };
 export type Entry = {
@@ -87,47 +87,6 @@ export function ago(value: string, now = Date.now()) {
   const minutes = Math.max(0, Math.round((now - new Date(value).getTime()) / 60000));
   if (!Number.isFinite(minutes)) return '';
   return minutes < 1 ? t('now') : minutes < 60 ? t`${minutes}m` : minutes < 1440 ? t`${Math.round(minutes / 60)}h` : t`${Math.round(minutes / 1440)}d`;
-}
-
-// Playbook step names and "done when" lines from the default playbooks are translated; ones the person wrote are not.
-const STEP_WORDS = (): Record<string, string> => ({
-  'Plan': t('Plan'), 'Do': t('Do'), 'Check': t('Check'), 'Your OK': t('Your OK'), 'Done': t('Done'), 'Find cause': t('Find cause'),
-  'Build': t('Build'), 'Review': t('Review'), 'Ship': t('Ship'), 'Draft': t('Draft'), 'Deliver': t('Deliver'), 'Fix': t('Fix'), 'Report': t('Report'),
-  'Pull request': t('Pull request'), 'PR review': t('PR review'), 'Merge': t('Merge'),
-  'the plan is agreed': t('the plan is agreed'), 'the work is done': t('the work is done'), 'the work is checked': t('the work is checked'),
-  'you approve': t('you approve'), 'the task is finished': t('the task is finished'), 'the cause is found': t('the cause is found'),
-  'the tests pass': t('the tests pass'), 'the reviewer approves': t('the reviewer approves'),
-  'the change is pushed or the pull request is open': t('the change is pushed or the pull request is open'),
-  'the draft is ready': t('the draft is ready'), 'delivered to you': t('delivered to you'),
-  'the real cause is found and shown': t('the real cause is found and shown'), 'the fix is in and the tests pass': t('the fix is in and the tests pass'),
-  'the reviewer says OK; changes go back to Fix and become a lesson': t('the reviewer says OK; changes go back to Fix and become a lesson'),
-  'you have a short report of the cause and the fix': t('you have a short report of the cause and the fix'), 'the pull request is open': t('the pull request is open'),
-  'the pull request is approved; changes go back to Fix and become a lesson': t('the pull request is approved; changes go back to Fix and become a lesson'), 'it is merged': t('it is merged'),
-  'the plan is written down': t('the plan is written down'), 'you approve the plan': t('you approve the plan'), 'it is built and the tests pass': t('it is built and the tests pass'),
-  'the reviewer says OK; changes go back to Build and become a lesson': t('the reviewer says OK; changes go back to Build and become a lesson'), 'you have a short report with screenshots': t('you have a short report with screenshots'),
-  'the pull request is open and reviewed': t('the pull request is open and reviewed'),
-});
-export const stepText = (text = '', translate = true) => (translate && Object.hasOwn(STEP_WORDS(), text) ? STEP_WORDS()[text] : String(text));
-export const ownerName = (owner = '') => ({ you: t('You'), agent: t('Agent'), reviewer: t('Reviewer') } as Record<string, string>)[owner.toLowerCase()] || owner;
-export const ownerKey = (value = '') => { const text = value.trim(); for (const role of ['you', 'agent', 'reviewer']) if (text.toLowerCase() === role || text === ownerName(role)) return role; return text || 'agent'; };
-export const kindLabel = (kind = '') => (kind === 'bug' ? t('Bug fix') : kind === 'feature' ? t('Plan or feature') : t('Everyday task'));
-
-export type TrackStep = { name: string; phase: 'done' | 'current' | 'todo'; round: number; owner: string };
-// Where a task stands on its playbook: each step done, current or to do, and the "done when" of the current one.
-export function trackOf(book: Playbook | null | undefined, task: Task) {
-  const slug = String(task.projectSlug || '').toLowerCase().replace(/[^a-z0-9._-]/g, '');
-  if (!book?.steps?.length || String(book.slug || '').toLowerCase() !== slug) return null;
-  const translate = !book.source || book.source === 'default', steps = book.steps, finished = task.status === 'done';
-  const current = !finished && task.step ? steps.findIndex(step => step.id === task.step) : -1;
-  const at = finished ? steps.length : current;
-  const rows: TrackStep[] = steps.map((step, index) => ({
-    name: stepText(step.name, translate),
-    phase: at < 0 ? 'todo' : index < at ? 'done' : index === at ? 'current' : 'todo',
-    round: index === current ? Number(task.stepRound) || 1 : 1,
-    owner: index === current ? ownerName(step.owner) : '',
-  }));
-  const step: PlaybookStep | undefined = current >= 0 ? steps[current] : undefined;
-  return { rows, doneWhen: step?.doneWhen ? stepText(step.doneWhen, translate) : '', finished, placed: current >= 0 };
 }
 
 export function timelineEvents(task: Task, teamTasks: TeamTask[] = [], now = Date.now()) {

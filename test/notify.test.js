@@ -41,6 +41,22 @@ test('an agent that finishes its turn shows its last words; a failure shows the 
   assert.deepEqual(shown.at(-1), ['Rex Agent stopped', 'Not signed in']);
 });
 
+test('a turn an agent runs for its manager (a team task) sends no notice and no phone push; the manager reports to the person', () => {
+  const pushed = [];
+  const { store, shown, notifier } = setup();
+  notifier.webPush = { send: notice => { pushed.push(notice); return Promise.resolve(); } };
+  store.put('run', 'r1', { ...store.get('run', 'r1'), teamTurn: 'team-1' });
+  store.event('r1', 'agent-text', { text: 'Done with the task the manager gave.' }, true);
+  store.put('run', 'r1', { ...store.get('run', 'r1'), state: 'finished' });
+  assert.equal(shown.length, 0, 'no toast for a team turn');
+  assert.equal(pushed.length, 0, 'no phone push for a team turn');
+  store.put('run', 'r1', { ...store.get('run', 'r1'), teamTurn: undefined, state: 'running' });
+  store.event('r1', 'agent-text', { text: 'A reply to the person.' }, true);
+  store.put('run', 'r1', { ...store.get('run', 'r1'), state: 'finished' });
+  assert.deepEqual(shown.at(-1), ['Rex Agent replied', 'A reply to the person.']);
+  assert.equal(pushed.length, 0, 'a routine reply stays in the app: only important things reach the phone');
+});
+
 test('toasts closer together than the gap are dropped', () => {
   const { store, shown } = setup({ minGapMs: 60000 });
   store.put('interaction', 'a', { id: 'a', runId: 'r1', kind: 'question', title: 'one', state: 'pending', createdAt: now() });
@@ -108,4 +124,37 @@ test('an agent that moved to another computer still alerts, though its old chat 
   assert.equal(shown.length, 1); assert.match(shown[0][0], /Needs your answer · Sokha/);
   store.put('chatcopy', 'r1', { id: 'r1', node: store.nodeId, run: { id: 'r1' }, events: [], asks: [{ ...ask, id: 'own1', runId: 'r1' }], at: now() });
   assert.equal(shown.length, 1, 'the copy this computer wrote of its own chat stays quiet');
+});
+
+test('only important things reach the phone: replies and room messages stay in the app, questions and failures push, and an agent can push one message it marks important (Orbit 9f24b921)', () => {
+  const pushed = [];
+  const { store, shown, notifier } = setup();
+  notifier.webPush = { send: notice => { pushed.push(notice.kind); return Promise.resolve(); } };
+  store.event('r1', 'agent-text', { text: 'Routine update.' }, true);
+  store.put('run', 'r1', { ...store.get('run', 'r1'), state: 'finished' });
+  store.put('room', 'room1', { id: 'room1', name: 'Team' });
+  store.put('roommsg', 'm1', { id: 'm1', roomId: 'room1', text: 'Working on it.', from: { type: 'agent', label: 'Builder' } });
+  assert.equal(shown.length, 2, 'the person still sees every update in the app');
+  assert.equal(store.list('notice').length, 2);
+  assert.deepEqual(pushed, [], 'no phone push for a reply or a room message');
+  store.put('interaction', 'q1', { id: 'q1', runId: 'r1', kind: 'question', title: 'Which branch?', state: 'pending', createdAt: now() });
+  store.put('roommsg', 'm2', { id: 'm2', roomId: 'room1', text: '@you please approve the plan', from: { type: 'agent', label: 'Builder' } });
+  store.put('run', 'r1', { ...store.get('run', 'r1'), state: 'running' });
+  store.put('run', 'r1', { ...store.get('run', 'r1'), state: 'failed', error: 'Not signed in' });
+  assert.deepEqual(pushed, ['ask', 'mention', 'failed']);
+  const first = notifier.important(store.get('run', 'r1'), 'The release build is broken; only you can renew the signing key.');
+  assert.equal(first.pushed, true); assert.equal(pushed.at(-1), 'important');
+  const second = notifier.important(store.get('run', 'r1'), 'Another one.');
+  assert.equal(second.pushed, false); assert.match(second.why, /5 minutes/); assert.equal(pushed.length, 4, 'one agent push per chat every 5 minutes');
+});
+
+test('a person who wants every reply on the phone turns it on, and replies and room messages push again (Orbit 9f24b921)', () => {
+  const pushed = [];
+  const { store, notifier } = setup();
+  notifier.webPush = { send: notice => { pushed.push(notice.kind); return Promise.resolve(); } };
+  notifier.setPrefs({ push: { replies: true } });
+  assert.equal(notifier.prefs().push.replies, true);
+  store.event('r1', 'agent-text', { text: 'Done.' }, true);
+  store.put('run', 'r1', { ...store.get('run', 'r1'), state: 'finished' });
+  assert.deepEqual(pushed, ['reply']);
 });

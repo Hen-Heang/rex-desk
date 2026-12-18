@@ -76,6 +76,8 @@ export const openImage = (src: string, list: Pic[] = []) => {
   const all = list.some(item => item.src === src) ? list : [{ src, alt: '' }];
   put({ image: { list: all, index: Math.max(0, all.findIndex(item => item.src === src)) } });
 };
+// The same address with ?download=1: the server sends it as a file to save, on this computer, another of the person's computers or the phone.
+export const downloadUrl = (src: string) => `${src}${src.includes('?') ? '&' : '?'}download=1`;
 // A page an agent made opens full screen in a sandbox with no access to Rex Desk. Only addresses of this server open.
 export const openPage = (src: string, title = t('Explanation')) => { if (/^\/(?!\/)/.test(src)) put({ page: { src, title } }); };
 
@@ -388,7 +390,7 @@ export function FileWindow() {
   return createPortal(
     <>
       {pill}
-      <section ref={node} className={`fw${big ? ' big' : ''}${shown && tab ? '' : ' hidden'}`} aria-label={t('Files')} onDoubleClick={event => { if ((event.target as HTMLElement).closest('.fw-head') && !(event.target as HTMLElement).closest('button')) toggleBig(); }}>
+      <section ref={node} data-feature="files-window" className={`fw${big ? ' big' : ''}${shown && tab ? '' : ' hidden'}`} aria-label={t('Files')} onDoubleClick={event => { if ((event.target as HTMLElement).closest('.fw-head') && !(event.target as HTMLElement).closest('button')) toggleBig(); }}>
         <div className="fw-head">
           <div className="fw-tabs" role="tablist">
             {tabs.map((item, index) => (

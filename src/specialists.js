@@ -8,6 +8,7 @@ import { mkdirSync, renameSync, rmSync, writeFileSync, existsSync } from 'node:f
 import path from 'node:path';
 import { findProjectLogo } from './project-logo.js';
 import { fileURLToPath } from 'node:url';
+import { dropRepeats } from './notes-merge.js';
 export const SKILLS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills');
 const skillFile = name => path.join(SKILLS, name, 'SKILL.md');
 export const EXPLAIN_RENDER = `"${process.execPath}" "${path.join(SKILLS, 'rex-code-explainer', 'scripts', 'render.mjs')}"`;
@@ -46,6 +47,7 @@ const atomic = (file, text) => { mkdirSync(path.dirname(file), { recursive: true
 // Ends early (10 min on the 1 h cache, 1 min on the 5 min one) so a message sent just before still finds it warm.
 export const warmFor = ttl => ttl >= 3600 ? ttl - 600 : Math.max(0, ttl - 60);
 const warmUntil = run => { const last = run?.lastTokens; if (!last?.at || !last.cacheTtl) return ''; const until = new Date(last.at).getTime() + warmFor(last.cacheTtl) * 1000; return until > Date.now() ? new Date(until).toISOString() : ''; };
+export const LESSON_LIMIT = 30;
 export class Specialists {
   constructor(desk) { this.desk = desk; this.store = desk.store; this.memory = desk.memory; }
   // The folder belongs to the computer that made the card; one not on this computer is never used (a missing drive letter fails with "UNKNOWN: unknown error").
@@ -215,35 +217,51 @@ export class Specialists {
     const updated = { ...agent, runId: run.id, earlierRuns: earlier, updatedAt: now() };
     this.store.put('specialist', agent.id, updated); return updated;
   }
-  status(agent) {
+  // One answer to "does this agent need the person": a question of one of its runs waiting in Needs you. A question the agent
+  // asked without stopping (desk_ask returns at once) leaves the run working or ended, so the run's own state cannot tell.
+  // The loop asks with questions: false: an open question parks one step, not the agent, so its loop still runs.
+  status(agent, { questions = true } = {}) {
     if (this.desk.peers?.isRemote(agent)) return this.desk.peers.statusOf(agent);
-    if (agent.kind === 'main') {
-      const run = this.store.list('run').filter(item => item.role === 'coordinator' && (item.main ? item.computer === thisComputer() : item.roomAgent === 'main')).sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)))[0];
-      if (run?.state === 'waiting') return { state: 'waiting', label: 'Needs you', runId: run.id };
+    const main = agent.kind === 'main', runs = this.store.list('run').filter(run => main ? run.role === 'coordinator' && (run.main ? run.computer === thisComputer() : run.roomAgent === 'main') : run.specialistId === agent.id || run.roomAgent === agent.id);
+    const asking = questions ? new Set(this.store.list('interaction').filter(item => item.state === 'pending').map(item => item.runId)) : null;
+    const waits = run => asking ? asking.has(run.id) : run.state === 'waiting';
+    const asked = asking && runs.filter(waits).sort((left, right) => String(right.updatedAt || right.createdAt).localeCompare(String(left.updatedAt || left.createdAt)))[0];
+    if (asked) return { state: 'waiting', label: 'Needs you', runId: asked.id, ...(asked.role === 'worker' && asked.taskId ? { taskId: asked.taskId } : {}) };
+    if (main) {
+      const run = runs.sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)))[0];
+      if (run && waits(run)) return { state: 'waiting', label: 'Needs you', runId: run.id };
       if (run && ['starting', 'running', 'queued', 'verifying'].includes(run.state)) return { state: 'replying', label: 'Working…', runId: run.id, now: this.desk.liveStatus?.(run.id) || null };
       return { state: 'idle', label: 'Asleep', runId: run?.id || '', now: run ? this.desk.liveStatus?.(run.id) || null : null, warmUntil: warmUntil(run), warmTtl: warmFor(run?.lastTokens?.cacheTtl || 0) };
     }
-    const working = ['starting', 'running', 'queued', 'verifying'], runs = this.store.list('run').filter(run => run.specialistId === agent.id);
-    const task = runs.find(run => run.role === 'worker' && [...working, 'waiting'].includes(run.state));
+    const working = ['starting', 'running', 'queued', 'verifying'];
+    const task = runs.find(run => run.specialistId === agent.id && run.role === 'worker' && (working.includes(run.state) || waits(run)));
     if (task) {
       const record = this.store.get('task', task.taskId) || {};
-      return task.state === 'waiting' ? { state: 'waiting', label: 'Needs you', taskId: task.taskId, runId: task.id }
+      return waits(task) ? { state: 'waiting', label: 'Needs you', taskId: task.taskId, runId: task.id }
         : { state: 'busy', label: `Working on #${record.taskNumber || record.externalId || ''} ${record.titleEn || record.title || ''}`.replace(/\s+/g, ' ').trim(), taskId: task.taskId, runId: task.id, now: this.desk.liveStatus?.(task.id) || null };
     }
-    const sessions = runs.filter(run => run.role === 'specialist' || run.id === agent.runId), personal = sessions.find(run => run.id === agent.runId) || sessions.find(run => !run.roomAgent);
-    const waiting = sessions.find(run => run.state === 'waiting'), active = sessions.find(run => working.includes(run.state));
+    const sessions = runs.filter(run => run.specialistId === agent.id && (run.role === 'specialist' || run.id === agent.runId)), personal = sessions.find(run => run.id === agent.runId) || sessions.find(run => !run.roomAgent);
+    const waiting = sessions.find(waits), active = sessions.find(run => working.includes(run.state));
     if (waiting) return { state: 'waiting', label: 'Needs you', runId: waiting.id };
     if (active) return { state: 'replying', label: active.roomAgent ? 'Replying in a room…' : 'Replying…', runId: active.id, now: this.desk.liveStatus?.(active.id) || null };
     const held = personal && this.desk.liveStatus?.(personal.id);
     return { state: 'idle', label: 'Asleep', runId: personal?.id || sessions[0]?.id || '', now: held || null, warmUntil: warmUntil(personal || sessions[0]), warmTtl: warmFor((personal || sessions[0])?.lastTokens?.cacheTtl || 0) };
   }
-  learn(agentId, text, by = 'agent') {
+  // A card keeps at most LESSON_LIMIT lessons. At the limit nothing is dropped: the agent merges the new one into an older one (replaces).
+  learn(agentId, text, by = 'agent', { replaces = '' } = {}) {
     agentId = brainOf(this.store, agentId);
     if (agentId === 'main') this.ensureMain();
     const agent = this.get(agentId), lesson = redactText(String(text || '').replace(/\s+/g, ' ').trim()).slice(0, 300);
     if (!lesson) throw new Error('Write the lesson first.');
-    const lessons = (agent.lessons || []).filter(item => item.text.toLowerCase() !== lesson.toLowerCase());
-    const updated = { ...agent, lessons: [...lessons, { text: lesson, at: now(), by: String(by).slice(0, 40) }].slice(-30), updatedAt: now() };
+    let lessons = (agent.lessons || []).filter(item => item.text.toLowerCase() !== lesson.toLowerCase());
+    const old = String(replaces || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (old) {
+      const matches = lessons.filter(item => item.text.toLowerCase().includes(old));
+      if (matches.length !== 1) throw new Error(`${matches.length ? 'More than one' : 'No'} saved lesson has the words "${replaces}". Nothing was saved. Give words found in only the one lesson this replaces.`);
+      lessons = lessons.filter(item => item !== matches[0]);
+    }
+    if (lessons.length >= LESSON_LIMIT) throw new Error(`You already keep ${lessons.length} lessons, the most a card holds. Nothing was saved and nothing was dropped. Merge this lesson with an older one that says something close (or is no longer needed): call desk_learn again with the merged text and replaces set to words from that older lesson. Your lessons:\n${lessons.map((item, index) => `${index + 1}. ${item.text}`).join('\n')}`);
+    const updated = { ...agent, lessons: [...lessons, { text: lesson, at: now(), by: String(by).slice(0, 40) }], updatedAt: now() };
     this.store.put('specialist', agentId, updated); if (agent.kind !== 'main') this.writeCard(updated); return { saved: true, lessons: updated.lessons.length };
   }
   forget(agentId, index) {
@@ -255,7 +273,7 @@ export class Specialists {
   }
   lessonsText(agentId) {
     const agent = agentId && this.store.get('specialist', brainOf(this.store, agentId)), lessons = agent?.lessons || [];
-    return lessons.length ? `Lessons you learned from the person (follow them):\n${lessons.map(item => `- ${item.text}`).join('\n')}` : '';
+    return lessons.length ? `Lessons you learned from the person (follow them):\n${dropRepeats(lessons.map(item => `- ${item.text}`)).join('\n')}` : '';
   }
   homeDirectory(agent) { return this.memory.file('agents', 'home', agent.id); }
   cleanSources(value) {

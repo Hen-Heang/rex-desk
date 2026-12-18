@@ -5,7 +5,7 @@ import { isMac, useKeysHelp } from '../lib/keyboard';
 // Every keyboard shortcut in one list (Ctrl+/ or the account menu), with the Mac keys on a Mac.
 const keys = (combo: string) => (isMac() ? combo.replace(/Ctrl\+/g, '⌘').replace(/Alt\+/g, '⌥').replace(/Shift\+/g, '⇧') : combo);
 const ROWS = (): [string, string[]][] => [
-  [t('Put the cursor in the message box'), [isMac() ? 'Ctrl+Shift+Space' : 'Ctrl+Alt+Space']],
+  [t('Write in the chat'), [t('Start typing'), isMac() ? 'Ctrl+Shift+Space' : 'Ctrl+Alt+Space']],
   [t('Previous or next chat'), ['Ctrl+Shift+↑ / ↓', 'Alt+↑ / ↓']],
   [t('Chat 1 to 9 in the list'), ['Ctrl+1 … 9']],
   [t('Back to the last chat'), ['Ctrl+[']],
@@ -32,7 +32,7 @@ export function KeysHelp() {
   if (!open) return null;
   const shut = () => useKeysHelp.setState({ open: false });
   return (
-    <div className="cp-back kh-back" onMouseDown={event => { if (event.target === event.currentTarget) shut(); }}>
+    <div data-feature="keys-help" className="cp-back kh-back" onMouseDown={event => { if (event.target === event.currentTarget) shut(); }}>
       <div className="cp kh" role="dialog" aria-modal="true" aria-labelledby="kh-title">
         <div className="kh-head"><h2 id="kh-title">{t('Keyboard shortcuts')}</h2><button ref={done} type="button" className="btn quiet" onClick={shut}>{t('Close')}</button></div>
         <dl className="kh-list">{ROWS().map(([what, combos]) => (

@@ -13,7 +13,7 @@ import { Av, initials } from '../../classic/av';
 import { Stage } from '../../classic/stage';
 import { ChatHead, ICONS, type MenuGroup } from '../chat/head';
 import { badgeOf } from '../../lib/chat-head';
-import { nowText } from '../../classic/rail';
+import { AGENT_TONE, nowText } from '../../classic/rail';
 import { usePanes } from '../../classic/panes';
 import { Picker } from '../picker';
 import { ErrorView } from '../views';
@@ -33,7 +33,6 @@ import { RoomAgents, RoomSide } from './side';
 // A group chat (public/chat-rooms.js roomStage) in the same markup and classes, so the classic styles draw it as before.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Reply = { id: string; name: string; text: string } | null;
-const DOT: Record<string, string> = { busy: 'working', replying: 'working', waiting: 'warn', idle: 'good', offline: 'off' };
 const REPLY_ICON = <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 4L2 8l4 4M2 8h8a4 4 0 0 1 4 4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>;
 const MIC = <svg className="vmic" viewBox="0 0 16 16" width="12" height="12" role="img"><rect x="5.5" y="1.5" width="5" height="8" rx="2.5" fill="none" stroke="currentColor" strokeWidth="1.4" /><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" /></svg>;
 const snippet = (text: string, size = 90) => { const plain = String(text || '').replace(/\s+/g, ' ').trim(); return plain.length > size ? `${plain.slice(0, size)}…` : plain; };
@@ -142,7 +141,7 @@ function Room({ snap, room }: { snap: Snapshot; room: AnyRoom }) {
     );
   };
 
-  const replying = room.members.filter((member: any) => member.state === 'replying').map((member: any) => member.name);
+  const replying = room.members.filter((member: any) => member.writing).map((member: any) => member.name);
   const working = room.members.filter((member: any) => ['replying', 'busy'].includes(member.state) && member.runId);
   const owner = new Map<string, string>(); for (const member of room.members) for (const id of runIdsOf(snap, room, member)) owner.set(id, member.name);
   const asks = (snap.interactions || []).filter(item => item.state === 'pending' && owner.has(String(item.runId)));
@@ -175,7 +174,7 @@ function Room({ snap, room }: { snap: Snapshot; room: AnyRoom }) {
     working={working.length > 0} onStop={() => { for (const member of working) void stopRun(member.runId); }} stopTitle={t('Stop every agent working in this meeting')} menu={menu} />;
   const members = sideOn ? null : (
     <div className="members">
-      {room.members.map((member: any) => <span key={member.id} className={`chip member ${member.state}`}><button type="button" className="member-open" onClick={() => openMember(member)} title={t`Open ${member.name}`}><span className={`dot ${DOT[member.state] || ''}`} /><strong>{member.name}</strong><span className="mlabel">{member.label}</span></button><button type="button" className="btn small x" onClick={() => void removeMember(member.id)} title={t('Remove from the room')}>×</button></span>)}
+      {room.members.map((member: any) => <span key={member.id} className={`chip member ${member.state}`}><button type="button" className="member-open" onClick={() => openMember(member)} title={t`Open ${member.name}`}><span className={`dot ${AGENT_TONE[member.state] || ''}`} /><strong>{member.name}</strong><span className="mlabel">{member.label}</span></button><button type="button" className="btn small x" onClick={() => void removeMember(member.id)} title={t('Remove from the room')}>×</button></span>)}
       {free.length ? <Picker id="room-add-pick" label={t('Add an agent to this meeting')} value="" placeholder={`+ ${t('Add agents')}`} searchable={free.length > 6} items={free.map(agent => ({ value: agent.id, label: agent.name, hint: `${agent.projectSlug} · ${agent.status?.label || t('Idle')}` }))} onChange={value => void addMember(value)} /> : null}
     </div>
   );
@@ -188,7 +187,7 @@ function Room({ snap, room }: { snap: Snapshot; room: AnyRoom }) {
 
   return (
     <>
-      <Stage title={room.name} float head={head} members={members} banner={banner} feedClass="room" feedRef={scroller} onScroll={onScroll} sideClass="info"
+      <Stage feature="room" title={room.name} float head={head} members={members} banner={banner} feedClass="room" feedRef={scroller} onScroll={onScroll} sideClass="info"
         side={sideOn ? <RoomSide snap={snap} room={room} events={events} close={() => togglePane('side')} onOpen={(kind, id) => { if (kind === 'task') location.hash = `#/task?id=${encodeURIComponent(id)}`; else if (kind === 'worktrees') location.hash = '#/worktrees'; else openMember({ id, runId: kind === 'run' ? id : '' }); }} onRemove={id => void removeMember(id)} onAdd={id => void addMember(id)} /> : null}
         composer={<Composer chatKey={chat} placeholder={t('Message, @ to ask one agent, hold Space to talk')} commands={[]} onSend={send} mentions={mentions} tasks={taskTags} top={top} foot={foot} onKey={onKey} />}>
         <div className="feed-flow" onClick={event => { const file = (event.target as Element).closest<HTMLElement>('[data-file-open]'); if (file) { event.preventDefault(); void openFile(file.dataset.fileOpen!); } }}>

@@ -16,10 +16,15 @@ import { Schedules } from './schedules.js';
 import { AgentNotes } from './agent-notes.js';
 import { Handover } from './handover.js';
 import { Net } from './net.js';
+import { answerHeldA2a } from './a2a.js';
 import { Toolbox } from './toolbox.js';
 import { AgentBrowser } from './agent-browser.js';
 import { AgentReach } from './agent-reach.js';
 import { Memory, STEP_SIGNAL_SET } from './memory.js';
+import { changedLines } from './notes-merge.js';
+import { ENDED_STATES } from './tool-views.js';
+// Signals that prove the work got as far as their step, so they jump a task still on an earlier step forward to it.
+const JUMP_SIGNALS = new Set(['publish']);
 import { writeWorkNotes, readWorkNotes, NOTES_RULE } from './work-notes.js';
 import { OrbitReporter } from './orbit-report.js';
 import { OrbitTriage } from './orbit-triage.js';
@@ -71,7 +76,8 @@ import { branchName, branchNameFromCli, isMostlyEnglish, sentenceCase } from './
 import { seedFlowWorktree, runtimeProfile } from './flow-runtime.js';
 import { assessRisk, automaticPrAllowed } from './risk.js';
 import { pullLiveCheckout } from './live-checkout.js';
-import { createWorktree, git, slug, freePort, shellCommand, fingerprint } from './processes.js';
+import { createWorktree, git, slug, freePort, shellCommand, fingerprint, ghCommand } from './processes.js';
+import { ghProblem } from './github.js';
 import { hideTelegramTag, TURN_FAILED } from './telegram.js';
 const RUNTIME_DELAY_MS = 60000;
 
@@ -99,6 +105,8 @@ export function limitResetFrom(text, at = Date.now()) {
 }
 const LIMIT_BACKOFF = [2, 30, 60, 120, 240].map(minutes => minutes * 60000);
 export const LIMIT_MAX_TRIES = LIMIT_BACKOFF.length;
+// The shared file a review answer is about, so the agent knows exactly which piece the person meant (L745).
+const pieceLink = item => { const urls = (item.request?.pictures || []).map(picture => picture?.url).filter(Boolean); return urls.length ? ` (${urls.join(', ')})` : ''; };
 const firstTaskReview = project => `This is the first task on ${project} whose workflow the person has not checked yet. When the work is done and verified, before your final report: write the workflow you actually followed as a short numbered list (where you branched from, how you set it up, how you tested and verified, where the pull request goes, who reviews, anything you avoided touching). Ask the person with desk_ask whether to change anything, with the options "Looks right" and "Change something" plus a text box for what to change. Save each step they confirm or correct with desk_learn_workflow (one short rule each), then call desk_confirm_workflow so every agent on ${project} follows it from now on and nobody asks again.`;
 const addTokens = (total = {}, more = {}) => Object.fromEntries(['input', 'output', 'cacheRead', 'cacheWrite'].map(key => [key, (total?.[key] || 0) + (more?.[key] || 0)]));
 // Codex on a ChatGPT plan says "The '<model>' model is not supported when using Codex with a ChatGPT account" (model_not_found).
@@ -106,7 +114,7 @@ const SESSION_LOST = /No conversation found with session ID/i;
 const MODEL_MISSING =/issue with the selected model|may not have access to it|model[^.]{0,40}(does not exist|not found|is not available|is not supported)|model_not_found/i;
 export const HANDOFF_HEADINGS = ['Done', 'Waiting on', 'In progress', 'Rules from the person', 'Next step'];
 const MEMORY_REMINDER = '(Memory: if your last work had a decision, a correction from the person, a finding or a finished task worth keeping, note it with desk_soul_memory, short, while you answer.)';
-const terminalStates = new Set(['ready_for_review', 'published', 'failed', 'stopped', 'interrupted', 'finished', 'qa_passed', 'qa_failed', 'qa_blocked']);
+const terminalStates = ENDED_STATES;
 
 export const ACTIVITY_VERBS = ['Thinking', 'Reading', 'Writing', 'Running a command', 'Waiting for a command', 'Testing', 'Checking the screen', 'Rendering', 'Opening a pull request', 'Asking another agent', 'Waiting for you'];
 const TEST_COMMAND = /\b(npm (run )?test|yarn test|pnpm test|node\s+--test|jest|vitest|pytest|go test|cargo test|mocha|playwright test|rspec|phpunit|gradle test|mvn test)\b/i;
@@ -255,7 +263,7 @@ export class Desk {
     // Until the copy is ready agents run from the app folder; it waits so the window opens on a quiet disk.
     if (!runnerFactory && ownRuntime) setTimeout(() => { if (!this.closed) void prepareRuntime(this.runtimeDirectory(), { onLowSpace: body => this.notifier.notify({ kind: 'failed', title: "Not enough space for the agents' copy of Rex Desk", body, target: { type: 'notices', id: '' } }) }).then(runtime => { if (this.closed) return; this.runtime = runtime; this.dropOldRuntime(); }, () => {}); }, RUNTIME_DELAY_MS).unref();
     this.typesafeFetcher = typesafeFetcher || fetch;
-    this.localTasks = new LocalTasks(store, { stepsOf: task => this.memory?.playbook(task.projectSlug || '', task.playbook).steps || [] });
+    this.localTasks = new LocalTasks(store, { stepsOf: task => this.memory?.playbook(task.projectSlug || '', task.playbook).steps || [], onStep: task => this.followTracker(task) });
     this.sources = new Sources(store, { fetcher, onSynced: () => { void this.fillEnglishNames(); } }); this.live = new Map(); this.activity = new Map(); this.waiters = new Map(); this.tokens = new Map();
     this.query = new TrackerQuery(store, this.sources, { apiKey: () => this.openRouterKey(), env: () => this.agents.environment(this.store.config().provider), cwd: path.join(store.directory, 'coordinator'), ...(queryModel ? { model: queryModel } : {}) });
     this.presence = { focused: false, at: 0 }; this.notifier = new Notifier(store, { focused: () => this.presence.focused && Date.now() - this.presence.at < 45000, viewing: () => this.presence.view || '', enabled: () => !process.env.NODE_TEST_CONTEXT && this.store.config().notify !== false, copyWins: copy => Boolean(this.peers?.copyWins(copy)) }); this.rooms = new Rooms(this); this.memory = new Memory(memoryDirectory); if (store.cloud?.files) store.cloud.files.memoryDirectory = this.memory.directory; this.specialists = new Specialists(this); this.draining = false; this.mcpUrl = ''; this.closed = false; this.mcpSessions = new Map();
@@ -271,7 +279,7 @@ export class Desk {
     this.schedules = new Schedules(store, this);
     this.notes = new AgentNotes(this);
     this.shadow = new ShadowClones(this);
-    this.orbitReporter = new OrbitReporter({ account: () => this.orbitAccount() });
+    this.orbitReporter = new OrbitReporter({ account: () => this.orbitAccount(), feedback: () => this.feedbackSender?.() || null });
     this.orbitTriage = new OrbitTriage({ store, account: () => this.orbitAccount(), apiKey: () => this.openRouterKey(), fetcher: this.typesafeFetcher });
     this.handover = new Handover(this);
     this.net = new Net(this, { fetcher: netFetcher, judge: netJudge });
@@ -369,8 +377,13 @@ export class Desk {
       devices: this.peers.status(this.port), phones: this.phoneRelay?.view() || null, telegramInbox: this.telegram?.inboxView() || [], mcpExpired: this.mcpSignIn.expired().map(item => ({ ...item, label: catalogItem(item.name)?.name || item.name })), chatSplits: this.chatSplits.open().map(split => ({ ...split, sides: split.sides.map(side => ({ ...side, name: this.peers.deviceName(side.node), here: side.node === this.peers.self.id })) })),
       work: this.reports.list(),
       teamTasks: this.store.list('team-task').sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 200).map(task => ({ id: task.id, managerId: task.managerId, managerName: task.managerName || '', workerId: task.workerId, workerName: task.workerName, deskTaskId: task.deskTaskId || '', title: task.title, state: task.state, startedAt: task.startedAt || '', limitAt: task.limitAt || '', limitResumeAt: task.limitResumeAt || '', question: task.question || '', answer: String(task.answer || '').slice(0, 1500), remote: Boolean(task.remote), createdAt: task.createdAt, endedAt: task.endedAt || '' })),
-      artifacts: this.store.list('artifact'), pins: this.pins.list(), sync: this.store.list('sync').filter(item => this.store.config().sources.some(source => source.id === item.sourceId)), statuses: this.store.list('statuses'),
+      artifacts: this.sharedArtifacts(), pins: this.pins.list(), sync: this.store.list('sync').filter(item => this.store.config().sources.some(source => source.id === item.sourceId)), statuses: this.store.list('statuses'),
       directories: this.store.list('directory'), catalog: this.store.list('repository').map(item => ({ id: item.id, name: item.name, path: item.path, configuredId: item.configuredId, branches: item.branches.length, scannedAt: item.scannedAt })), database: this.store.cloud.status(), syncing: this.sources.syncing, schedule: this.store.get('schedule', 'last') || null, projectRules: this.projectRules.list(), agentBrowser: this.agentBrowser.status(), agentReach: this.agentReach.status(), choices: { models: modelList(this.store, this.store.config().provider), efforts: effortsFor(this.store.config().provider), modes: modesFor(this.store.config().provider), providers: Object.fromEntries(AI_PROVIDERS.map(provider => [provider, { models: pickerModels(this.store, provider), efforts: effortsFor(provider), modes: modesFor(provider) }])) }, mainAgent: (m => m && { ...m, status: this.specialists.status(m) })(this.store.get('specialist', 'main')), specialists: this.specialists.list().map(agent => ({ ...agent, status: this.specialists.status(agent), device: this.peers.deviceName(agent.node), remote: this.peers.isRemote(agent) })), shadow: { available: this.shadow.available(), ...this.shadow.limits() }, memory: { directory: this.memory.directory, projects: this.memory.list().length, scannedAt: this.memory.state().scannedAt || null, secondBrain: Boolean(this.memory.secondBrain()), brainCandidates: this.memory.secondBrain() ? [] : this.memory.secondBrainCandidates() }, ...this.rooms.snapshot() };
+  }
+  // Files shared in chats here, then those of chats on another computer that this one has not got a record of (L765).
+  sharedArtifacts() {
+    const local = this.store.list('artifact'), known = new Set(local.map(item => `${item.runId}/${item.file}`));
+    return [...local, ...this.peers.copiedArtifacts().filter(item => !known.has(`${item.runId}/${item.file}`))];
   }
   scopeToken(runId) {
     const token = randomBytes(32).toString('base64url');
@@ -749,7 +762,7 @@ export class Desk {
       const repository = this.store.config().repositories.find(entry => entry.id === item.repositoryId);
       if (!repository?.path) continue;
       try {
-        const { stdout } = await run('gh', ['pr', 'list', '--head', item.branch, '--state', 'all', '--json', 'url,number,state,baseRefName', '--limit', '1'], { cwd: repository.path, windowsHide: true, timeout: 20000 });
+        const { stdout } = await run(ghCommand(), ['pr', 'list', '--head', item.branch, '--state', 'all', '--json', 'url,number,state,baseRefName', '--limit', '1'], { cwd: repository.path, windowsHide: true, timeout: 20000 });
         const [pr] = JSON.parse(String(stdout || '[]'));
         if (!pr?.url) continue;
         const current = this.run(item.id), settled = terminalStates.has(current.state) || current.state === 'needs_evidence';
@@ -1069,16 +1082,17 @@ export class Desk {
       const chat = run.role === 'specialist' || (run.role === 'coordinator' && (run.main || run.roomAgent)) || this.personalRun(run);
       const owner = run.roomAgent || run.specialistId || (run.role === 'coordinator' && run.main ? 'main' : '');
       const told = reopened ? (this.store.get('blocksent', runId) || {}) : {}, toldNow = {};
-      const once = (name, text, label = value => value) => {
+      const once = (name, text, title, label = value => value) => {
         const key = text ? createHash('sha256').update(text).digest('hex').slice(0, 16) : '';
-        if (key) toldNow[name] = key;
-        return reopened && key && told[name] !== key ? label(text) : '';
+        if (key) { toldNow[name] = key; toldNow.texts = { ...toldNow.texts, [name]: text }; }
+        if (!reopened || !key || told[name] === key) return '';
+        return changedLines(told.texts?.[name], text, title) || label(text);
       };
       const project = owner ? this.projectOf(run) : '';
-      const personUpdate = once('person', owner ? this.memory.personBrief() : '', text => `(Updated) ${text}`);
-      const workflowUpdate = once('workflow', project ? this.memory.workflowText(project) : '', text => text.replace(':\n', ' (updated):\n'));
-      const lessonsUpdate = once('lessons', owner ? this.specialists.lessonsText(owner) : '');
-      const notesUpdate = once('notes', owner ? this.notes.contextText(owner) : '', text => text.replace(/^Your soul/, 'Your soul (updated)'));
+      const personUpdate = once('person', owner ? this.memory.personBrief() : '', 'What you know about the person', text => `(Updated) ${text}`);
+      const workflowUpdate = once('workflow', project ? this.memory.workflowText(project) : '', `How the person wants work done on ${project}`, text => text.replace(':\n', ' (updated):\n'));
+      const lessonsUpdate = once('lessons', owner ? this.specialists.lessonsText(owner) : '', 'Your lessons from the person');
+      const notesUpdate = once('notes', owner ? this.notes.contextText(owner) : '', 'Your soul and memory', text => text.replace(/^Your soul/, 'Your soul (updated)'));
       if (JSON.stringify(toldNow) !== JSON.stringify(this.store.get('blocksent', runId) ? Object.fromEntries(Object.entries(this.store.get('blocksent', runId)).filter(([name]) => name !== 'id')) : null)) this.store.put('blocksent', runId, { id: runId, ...toldNow });
       const styleReminder = reopened && chat ? '(Reply like a teammate in a chat: short, plain, answer first; no code or long lists unless asked. When corrected, save the lesson with desk_learn.)' : '';
       const memoryDue = reopened && chat && this.store.get('run', runId)?.memoryDue;
@@ -1360,17 +1374,19 @@ Rex Desk keeps notes about the projects on this computer (what each is for, how 
     this.answer(interactionId, { action: 'accept', content: { keys: filledKeys(content), bytes: written.bytes } });
     return { saved: true };
   }
-  answer(interactionId, answer) {
+  answer(interactionId, answer, { quiet = false } = {}) {
     const interaction = this.store.get('interaction', interactionId);
     if (!interaction || interaction.state !== 'pending') throw new Error('This question is no longer waiting for an answer.');
     const waiter = this.waiters.get(interactionId);
     if (!waiter && !interaction.parked) throw new Error('Agent disconnected. Resume the run to ask again.');
     validateAnswer(interaction, answer);
     this.store.put('interaction', interactionId, { ...interaction, state: 'answered', answer, answeredAt: now() });
+    // A risky A2A message held for the person (L759): the answer goes to the A2A task, never to the agent, which never saw the message.
+    if (interaction.a2aTask) { void answerHeldA2a(this, interaction, answer).catch(error => this.store.event(interaction.runId, 'error', { message: `A2A: ${error.message}` }, true)); return { answered: true, delivered: false }; }
     const change = String(answer.content?.change || '').trim();
     if (interaction.cloneOk && answer.action === 'accept') void this.shadow.approved(interaction).catch(error => this.store.event(interaction.runId, 'error', { message: `Shadow Clone: ${error.message}` }, true));
-    if (answer.action === 'accept' && !change && interaction.kind !== 'question' && !interaction.cloneOk) this.applyStepSignal(interaction.runId, 'answered', { who: 'the person' });
-    if (!waiter) { this.deliverAnswer(interaction, answer); return { answered: true, delivered: true }; }
+    if (answer.action === 'accept' && !change && interaction.kind !== 'question' && !interaction.cloneOk && this.reviewsAllOk(interaction)) this.applyStepSignal(interaction.runId, 'answered', { who: 'the person', taskId: interaction.kind === 'review' ? interaction.taskId || '' : '' });
+    if (!waiter) { if (!quiet) this.deliverAnswer(interaction, answer); return { answered: true, delivered: !quiet }; }
     this.waiters.delete(interactionId); waiter.resolve(answer);
     // Runners whose answer has no room for words (Codex and Antigravity approvals) get the person's feedback as their next message.
     if (feedbackText(answer) && ['codex-permission', 'antigravity-permission'].includes(interaction.method)) { const run = this.store.get('run', interaction.runId); if (run) this.store.put('run', run.id, { ...run, queued: [...(run.queued || []), `About "${String(interaction.title || '').slice(0, 200)}": ${answer.action === 'accept' ? `They approved it and wrote:
@@ -1378,11 +1394,37 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     if (!this.store.list('interaction').some(item => item.runId === interaction.runId && item.state === 'pending' && !item.parked)) this.patchRun(interaction.runId, { state: interaction.resumeState === 'waiting' ? 'running' : interaction.resumeState });
     return { answered: true };
   }
+  // An OK on one shared piece moves the task on only when it was the last one waiting from that chat and task and no piece of it is waiting
+  // on changes (L745): the newest question per piece title counts, so a corrected piece that got its OK clears the earlier change.
+  reviewsAllOk(interaction) {
+    if (interaction.kind !== 'review') return true;
+    const same = this.store.list('interaction').filter(item => item.kind === 'review' && item.runId === interaction.runId && (item.taskId || '') === (interaction.taskId || ''));
+    if (same.some(item => item.id !== interaction.id && item.state === 'pending')) return false;
+    const newest = new Map(), later = (item, than) => !than || item.id === interaction.id || (than.id !== interaction.id && String(item.createdAt) > String(than.createdAt));
+    for (const item of same) { const key = String(item.title || '').trim().toLowerCase(); if (later(item, newest.get(key))) newest.set(key, item); }
+    return [...newest.values()].every(item => item.id === interaction.id || (item.state === 'answered' && item.answer?.action === 'accept' && !String(item.answer?.content?.change || '').trim()));
+  }
+  // "OK all" for one agent's waiting pieces (L745): each gets its own OK, and the agent hears once, with every piece named.
+  okAll(ids = []) {
+    const items = [...new Set(ids)].map(entry => this.store.get('interaction', entry)).filter(item => item?.kind === 'review' && item.state === 'pending');
+    if (!items.length) throw new Error('Nothing is waiting for your OK there any more.');
+    const answer = { action: 'accept', content: {} }, runs = new Map();
+    let failed = '';
+    for (const item of items) { try { this.answer(item.id, answer, { quiet: true }); runs.set(item.runId, [...(runs.get(item.runId) || []), item]); } catch (error) { failed ||= error.message; } }
+    if (!runs.size) throw new Error(failed || 'Nothing is waiting for your OK there any more.');
+    for (const [runId, list] of runs) {
+      const run = this.store.get('run', runId); if (!run || run.external) continue;
+      const prompt = `The person checked these and said OK to each:\n${list.map(item => `- "${String(item.title || '').slice(0, 300)}"${pieceLink(item)}`).join('\n')}\nCarry on with the step that was waiting for them.`;
+      if (this.live.has(run.id) || this.closed) { this.store.put('run', run.id, { ...run, queued: [...(run.queued || []), prompt] }); continue; }
+      void this.resume(run.id, { prompt, silent: true }).catch(error => this.store.event(run.id, 'error', { message: error.message }, true));
+    }
+    return { answered: [...runs.values()].flat().length, ...(failed ? { failed } : {}) };
+  }
   deliverAnswer(interaction, answer) {
     const run = this.store.get('run', interaction.runId); if (!run || run.external) return;
     const change = String(answer.content?.change || '').trim(), asked = String(interaction.title || '').slice(0, 300);
     const said = interaction.kind !== 'review' ? `The person answered your earlier question "${asked}": ${answerText(answer)}`
-      : answer.action === 'accept' && !change ? `The person checked "${asked}" and said OK.` : `The person checked "${asked}" and wants changes: ${change || answerText(answer)}`;
+      : answer.action === 'accept' && !change ? `The person checked "${asked}"${pieceLink(interaction)} and said OK to that one.` : `The person checked "${asked}"${pieceLink(interaction)} and wants changes to that one: ${change || answerText(answer)}`;
     const prompt = `${said}\nCarry on with the step that was waiting for it.`;
     if (this.live.has(run.id) || this.closed) { this.store.put('run', run.id, { ...run, queued: [...(run.queued || []), prompt] }); return; }
     void this.resume(run.id, { prompt, silent: true }).catch(error => this.store.event(run.id, 'error', { message: error.message }, true));
@@ -1407,6 +1449,13 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const updated = { ...task, deskStatus: value, deskNote: String(note || '').trim().slice(0, 300), deskStatusAt: now(), deskStatusBy: String(by || '').slice(0, 80) };
     this.store.put('task', taskId, updated);
     return { taskId, deskStatus: updated.deskStatus, deskNote: updated.deskNote, at: updated.deskStatusAt, by: updated.deskStatusBy };
+  }
+  // An agent that tells the person something waits in Needs you must have put it there: an empty claim left Rex waiting hours on a card that did not exist.
+  checkNeedsYouClaim(runId, text) {
+    if (!/\b(sent|put|added|posted|asked|waiting|is|are)\b[^.\n]{0,40}\b(in|to|into)\s+needs\s+you\b/i.test(String(text || ''))) return;
+    const run = this.run(runId), agentId = this.runAgentId(runId), runs = new Set(this.store.list('run').filter(item => item.id === runId || (agentId && (item.specialistId === agentId || item.roomAgent === agentId))).map(item => item.id));
+    if (this.store.list('interaction').some(item => item.state === 'pending' && runs.has(item.runId))) return;
+    throw new Error(`Nothing from ${run.specialistId || run.roomAgent ? 'you' : 'this chat'} is open in Needs you, so the message was not sent. Put it there first (desk_ask, or desk_show_page with needsOk true), then tell the person.`);
   }
   message(runId, text) {
     const run = this.run(runId), personal = run.teamOf ? (run.teamOf === 'main' ? latestLocalMain(this.store.list('run')) : this.store.get('run', this.store.get('specialist', run.teamOf)?.runId || '')) : null;
@@ -1645,7 +1694,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     this.store.emit('change', { kind: 'file' });
     return { done: true, action, place: place || undefined, note: 'Carried out in the Rex Desk window the person has open.' };
   }
-  shareEvidence(runId, { file, title, taskId = '', result = 'info', note = '', page = false, needsOk = false }) {
+  shareEvidence(runId, { file, title, taskId = '', result = 'info', note = '', page = false, needsOk = false, group = '' }) {
     const run = this.run(runId), source = path.resolve(String(file || ''));
     if (!existsSync(source) || !statSync(source).isFile()) throw new Error(`No file at ${source}. Give the full path of a file on this computer.`);
     if (statSync(source).size > 200 * 1024 * 1024) throw new Error('That file is over 200 MB. Share a shorter recording or a screenshot.');
@@ -1653,9 +1702,9 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     if (!type) throw new Error(`Share a picture, a video, a PDF or a text, HTML, JSON or ZIP file, not ${extension || 'a file without an extension'}.`);
     if (page && type !== 'text/html') throw new Error('An explanation page is an .html file.');
     const agentId = run.roomAgent || run.specialistId || '';
-    const work = item => run.roomOf ? (item.roomWork?.agentId === agentId && item.roomWork.roomId === run.roomOf ? item.roomWork.at : '') : (item.chatWork?.agentId === agentId ? item.chatWork.at : '');
-    const guess = agentId ? this.store.list('task').filter(item => item.status !== 'done' && work(item)).sort((left, right) => String(work(right)).localeCompare(String(work(left))))[0]?.id : '';
-    const owned = taskId || run.taskId || guess || '';
+    const held = this.store.get('task', this.stepTask(runId) || ''), mine = work => work?.agentId === agentId && work.pickedAt;
+    const current = held && (/^in[ _]?progress$/i.test(held.status) || mine(held.roomWork) || mine(held.chatWork)) ? held.id : '';
+    const owned = taskId || run.taskId || current || '';
     if (owned && !this.store.get('task', owned)) throw new Error('No task has that taskId. Read it from desk_tasks.');
     const directory = this.evidence.directory(runId), name = `${Date.now()}-${path.basename(source).replace(/[^\w.-]+/g, '-').slice(-80)}`;
     copyFileSync(source, path.join(directory, name));
@@ -1666,15 +1715,34 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const text = page ? [`**Explanation${task ? ` of #${task.taskNumber || task.externalId}` : ''}: ${label}**`, String(note || '').trim(), `[Open the explanation](${url})`].filter(Boolean).join('\n') : [`**Test evidence${task ? ` for #${task.taskNumber || task.externalId}` : ''}: ${label}**${mark ? ` (${mark})` : ''}`, String(note || '').trim(), media].filter(Boolean).join('\n');
     const where = this.sayInChat(runId, text, task);
     if (!needsOk) return { shared: true, url, evidenceId: artifact.id, taskId: owned || null, where };
-    const review = this.askReview(runId, { url, title: label, type, ...(page ? { page: true } : {}), note: String(note || '').slice(0, 2000) }, task);
+    const review = this.askReview(runId, { url, title: label, type, ...(page ? { page: true } : {}), note: String(note || '').slice(0, 2000) }, task, group);
     return { shared: true, url, evidenceId: artifact.id, taskId: owned || null, where, needsOk: review, note: 'Also in Needs you for the person\'s OK. Do not wait: keep working; their OK or what to change comes to your chat as a new message.' };
   }
-  askReview(runId, picture, task = null) {
-    const taskId = task?.id || '';
-    const open = this.store.list('interaction').find(item => item.runId === runId && item.kind === 'review' && item.state === 'pending' && (item.taskId || '') === taskId);
-    if (open) { this.store.put('interaction', open.id, { ...open, request: { ...open.request, pictures: [...(open.request.pictures || []), picture].slice(-12) } }); return open.id; }
-    const title = `Is this OK? ${task ? `#${task.taskNumber || task.externalId} ${task.title || ''}`.trim() : picture.title}`.slice(0, 300);
-    return this.beginAsk(runId, { kind: 'review', title, ...(taskId ? { taskId } : {}), method: 'desk', request: { pictures: [picture], requestedSchema: { type: 'object', properties: { change: { type: 'string', title: 'What to change' } }, required: [] } } }, { parked: true }).id;
+  // Each shared piece is its own question with its own OK (L745). Pictures join one question only when the agent names the same group
+  // (before and after of one change); a piece shared again under the same title replaces the one still waiting, never adds a second.
+  askReview(runId, picture, task = null, group = '') {
+    const taskId = task?.id || '', tag = task ? `#${task.taskNumber || task.externalId} ` : '', named = String(group || '').trim().slice(0, 120);
+    const open = this.store.list('interaction').filter(item => item.runId === runId && item.kind === 'review' && item.state === 'pending' && (item.taskId || '') === taskId);
+    const same = text => String(text || '').trim().toLowerCase();
+    const corrected = open.find(item => (item.request?.pictures || []).some(entry => same(entry.title) === same(picture.title)) && (!named || same(item.request?.group) === same(named) || !item.request?.group));
+    if (corrected) {
+      const pictures = (corrected.request.pictures || []).map(entry => same(entry.title) === same(picture.title) ? picture : entry);
+      this.store.put('interaction', corrected.id, { ...corrected, request: { ...corrected.request, pictures }, replacedAt: now() }); return corrected.id;
+    }
+    const joined = named && open.find(item => same(item.request?.group) === same(named));
+    if (joined) { this.store.put('interaction', joined.id, { ...joined, request: { ...joined.request, pictures: [...(joined.request.pictures || []), picture].slice(-12) } }); return joined.id; }
+    const title = `Is this OK? ${tag}${named || picture.title}`.slice(0, 300);
+    return this.beginAsk(runId, { kind: 'review', title, ...(taskId ? { taskId } : {}), method: 'desk', request: { pictures: [picture], ...(named ? { group: named } : {}), requestedSchema: { type: 'object', properties: { change: { type: 'string', title: 'What to change' } }, required: [] } } }, { parked: true }).id;
+  }
+  // Questions joined before L745 (every piece from one chat and task in one review) are split at start, one question per piece, so each gets its own answer.
+  splitJoinedReviews() {
+    for (const item of this.store.list('interaction')) {
+      const pictures = item.request?.pictures || [];
+      if (item.kind !== 'review' || item.state !== 'pending' || item.request?.group || pictures.length < 2) continue;
+      const task = item.taskId ? this.store.get('task', item.taskId) : null, tag = task ? `#${task.taskNumber || task.externalId} ` : '';
+      const piece = (picture, index) => ({ ...item, ...(index ? { id: id(), splitFrom: item.id } : {}), title: `Is this OK? ${tag}${picture.title || ''}`.slice(0, 300), request: { ...item.request, pictures: [picture] } });
+      pictures.forEach((picture, index) => { const split = piece(picture, index); this.store.put('interaction', split.id, split); });
+    }
   }
   sayInChat(runId, text, task = null) {
     const run = this.run(runId), agentId = run.roomAgent || run.specialistId || '', roomId = this.chatRoom(runId, task);
@@ -1683,7 +1751,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
   }
   chatRoom(runId, task = null) {
     const run = this.run(runId), agentId = run.roomAgent || run.specialistId || '';
-    const roomId = run.roomTurn?.roomId || (task?.roomWork?.agentId === agentId ? task.roomWork.roomId : '') || (run.role === 'worker' ? run.roomId : '');
+    const roomId = run.roomTurn?.roomId || (task?.roomWork?.agentId === agentId ? task.roomWork.roomId : '') || run.roomOf || (run.role === 'worker' ? run.roomId : '');
     return run.roomAgent && roomId ? roomId : '';
   }
   async worktreeAction(runId, { worktree, action = 'show', taskId = '', note = '' }) {
@@ -1841,7 +1909,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
   async loopTick(at = Date.now(), { memory = true } = {}) {
     if (memory && this.store.config().autoFree !== false && os.freemem() / os.totalmem() < 0.15) return;
     for (const listed of this.store.list('specialist').filter(item => item.id !== 'main' && this.peers.owns(item.id))) {
-      const agent = this.loopSettle(listed, at), loop = this.specialists.loopOf(agent), idle = this.specialists.status(agent).state === 'idle';
+      const agent = this.loopSettle(listed, at), loop = this.specialists.loopOf(agent), idle = this.specialists.status(agent, { questions: false }).state === 'idle';
       if (loop.on && !inHours(loop.hours, new Date(at))) { if (!idle && loop.runId) this.endShift(agent, loop, at); continue; }
       if (!loop.on || at < this.loopNextAt(loop)) continue;
       if (!idle) continue;
@@ -1856,7 +1924,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     return Math.max((Date.parse(loop.lastAt || 0) || 0) + every, (Date.parse(loop.doneAt || 0) || 0) + LOOP_REST);
   }
   loopSettle(agent, at) {
-    const loop = this.specialists.loopOf(agent); if (!loop.runId || this.specialists.status(agent).state !== 'idle') return agent;
+    const loop = this.specialists.loopOf(agent); if (!loop.runId || this.specialists.status(agent, { questions: false }).state !== 'idle') return agent;
     const last = this.store.events(loop.runId, { limit: 40 }).filter(event => ['agent-text', 'agent-result'].includes(event.kind)).at(-1);
     const nothing = /^\s*nothing new\.?\s*$/i.test(String(last?.text || last?.result || ''));
     const updated = { ...agent, loop: { ...(agent.loop || {}), runId: '', doneAt: new Date(at).toISOString(), quiet: nothing ? (Number(loop.quiet) || 0) + 1 : 0 } };
@@ -1961,7 +2029,11 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const steps = this.memory.playbook(task.projectSlug || '', task.playbook).steps;
     if (steps.length) this.localTasks.moveStep(taskId, steps[0].id, { by, steps });
   }
-  applyStepSignal(runId, signal, { who = signal, toOwnerId = '', taskId = '' } = {}) {
+  // A signal moves the task from the step it completes. A push or pull request is proof the work got that far, so it jumps
+  // forward to the matching step even when the task still sits on an earlier one (L488); the other signals move only the step they match.
+  // The step also sets the status: a review step is In review, a step before it is In progress again, and the last step's signal is Done.
+  // A pull request is not merged yet and may go out with no OK from the person, so it never closes a task (closes: false): it is In review.
+  applyStepSignal(runId, signal, { who = signal, toOwnerId = '', taskId = '', closes = true } = {}) {
     if (!STEP_SIGNAL_SET.has(signal)) return { moved: false, reason: 'unknown signal' };
     const id = taskId || this.stepTask(runId);
     if (!id) return { moved: false, reason: 'no current task' };
@@ -1970,49 +2042,109 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const steps = this.memory.playbook(task.projectSlug || '', task.playbook).steps;
     const current = this.localTasks.taskStep(task, steps);
     if (!current.found) return { moved: false, reason: 'no current step' };
-    if (steps[current.index].signal !== signal) return { moved: false, reason: 'signal does not match the current step' };
-    const next = steps[current.index + 1];
-    if (!next) return { moved: false, reason: 'already on the last step' };
+    let at = current.index;
+    if (steps[at].signal !== signal && JUMP_SIGNALS.has(signal)) { const ahead = steps.findIndex((step, index) => index > at && step.signal === signal); if (ahead > at) at = ahead; }
+    if (steps[at].signal !== signal) return { moved: false, reason: 'signal does not match the current step' };
+    const next = steps[at + 1];
+    if (!next) {
+      const status = closes ? 'done' : 'in_review';
+      if (at === current.index) { this.stepStatus(id, status, `${signal}: ${who}`); return { moved: false, reason: 'already on the last step', done: closes, taskId: id }; }
+      this.localTasks.moveStep(id, steps[at].id, { by: `${signal}: ${who}`.slice(0, 60), steps });
+      this.stepStatus(id, status, `${signal}: ${who}`);
+      this.store.event(runId || '', 'step-move', { taskId: id, from: steps[current.index].name, to: steps[at].name, signal, by: who }, true);
+      return { moved: true, taskId: id, from: steps[current.index].name, to: steps[at].name, done: closes };
+    }
     if (signal === 'handoff' && !this.stepOwnerIs(next, toOwnerId)) return { moved: false, reason: 'not handed to the next step owner' };
+    if (this.explainerMissing(task, next, steps)) return { moved: false, reason: 'no code explainer page on the task yet', taskId: id };
     const moved = this.localTasks.moveStep(id, next.id, { by: `${signal}: ${who}`.slice(0, 60), steps });
     this.noteReviewEntry(id, next, this.runAgentId(runId));
+    if (closes) this.statusForStep(id, next, steps, `${signal}: ${who}`); else this.stepStatus(id, 'in_review', `${signal}: ${who}`);
     this.store.event(runId || '', 'step-move', { taskId: id, from: steps[current.index].name, to: next.name, round: moved.stepRound, signal, by: who }, true);
     return { moved: true, taskId: id, from: steps[current.index].name, to: next.name, round: moved.stepRound };
+  }
+  // The status that goes with a step: In review on a review step, In progress on a step before the first review step once it was In review.
+  statusForStep(taskId, step, steps, by) {
+    const task = this.store.get('task', taskId); if (!task || ['done', 'backlog', 'blocked'].includes(task.status)) return;
+    const index = steps.findIndex(item => item.id === step.id), firstReview = steps.findIndex(item => item.signal === 'review');
+    if (step.signal === 'review' && task.status !== 'in_review') this.stepStatus(taskId, 'in_review', by);
+    else if (task.status === 'in_review' && firstReview >= 0 && index < firstReview) this.stepStatus(taskId, 'in_progress', by);
+  }
+  // Standing yes per project (the person sets it once): the tracker task a card works on follows the card's step, In progress while
+  // the agent works and In review from the review step, so QA sees real progress. The step a card starts on counts as work begun.
+  followTracker(task) {
+    const tracked = task?.tracker && this.store.get('task', task.tracker);
+    if (!tracked || tracked.local || !task.step) return;
+    const steps = this.memory.playbook(task.projectSlug || '', task.playbook).steps, index = steps.findIndex(step => step.id === task.step), firstReview = steps.findIndex(step => step.signal === 'review');
+    if (index < 0) return;
+    if (!this.store.get('prefs', 'trackerFollow')?.projects?.[task.projectSlug || '']) return this.flagTrackerBehind(task, tracked, steps[index]);
+    const phase = firstReview >= 0 && index >= firstReview ? 'review' : 'working';
+    if (task.trackerPhase === phase) return;
+    this.store.put('task', task.id, { ...this.store.get('task', task.id), trackerPhase: phase });
+    const label = `#${tracked.taskNumber || tracked.externalId}`;
+    return Promise.resolve().then(() => this.sources.updateStatus(tracked, phase)).then(result => {
+      const said = result?.skipped ? `Tracker ${label} not moved: ${result.reason}` : `Tracker ${label} set to ${phase === 'review' ? 'review' : 'in progress'} (standing yes).`;
+      this.store.event('', result?.skipped ? 'error' : 'tracker-status', { taskId: task.id, phase, message: said }, true);
+      try { this.localTasks.comment(task.id, said, { by: 'Rex Desk' }); } catch {}
+      return result;
+    }, error => {
+      this.store.put('task', task.id, { ...this.store.get('task', task.id), trackerPhase: '' });
+      try { this.localTasks.comment(task.id, `Tracker ${label} could not be moved: ${error.message}`, { by: 'Rex Desk' }); } catch {}
+    });
+  }
+  // With no standing yes, a tracker still at Request while an agent works the card is pointed out once, so QA is not left looking at Request.
+  flagTrackerBehind(task, tracked, step) {
+    const category = String(tracked.statusCategory || '').toLowerCase(), name = String(tracked.statusName || tracked.status || '').trim().toLowerCase();
+    if (task.trackerFlagged || !(['0', 'request'].includes(category) || /^(0|request|requested|todo|to do|open|요청)$/.test(name))) return;
+    this.store.put('task', task.id, { ...this.store.get('task', task.id), trackerFlagged: true });
+    const label = `#${tracked.taskNumber || tracked.externalId}`, said = `Tracker ${label} still says ${tracked.statusName || 'Request'} while this card is at ${step.name}. Move it in the tracker, or turn on the standing yes (desk_tracker_follow) so it follows the card.`;
+    try { this.localTasks.comment(task.id, said, { by: 'Rex Desk' }); } catch {}
+    this.notifier?.notify({ kind: 'tracker', title: `Tracker ${label} still says ${tracked.statusName || 'Request'}`, body: `#${task.taskNumber} is at ${step.name}. ${said.split('. ').slice(1).join('. ')}`, target: { type: 'tasks', id: task.id }, source: `tracker:${task.id}` });
+  }
+  stepStatus(taskId, status, by) {
+    const task = this.store.get('task', taskId); if (!task || task.status === status || (status === 'in_review' && task.status === 'done')) return;
+    try { this.localTasks.update(taskId, { status }, { by: String(by).slice(0, 60) }); } catch (error) { this.store.event('', 'error', { message: `Could not set #${task.taskNumber || ''} to ${status}: ${error.message}` }); }
   }
   noteReviewEntry(taskId, step, builtBy) {
     if (String(step?.signal || '') !== 'review') return;
     const task = this.store.get('task', taskId); if (!task) return;
     this.store.put('task', taskId, { ...task, review: { builtBy: builtBy || task.review?.builtBy || '', enteredAt: now() } });
   }
-  clearReviewer(projectSlug, exceptId = '') {
-    const list = this.store.list('specialist').filter(agent => agent.id !== exceptId && agent.projectSlug === projectSlug && /review/i.test(`${agent.name} ${agent.purpose || ''}`));
-    return list.length === 1 ? list[0] : null;
-  }
-  reviewerForStep(step, task) {
+  // A code task reaches Your OK only with a code explainer page in Needs you on it, so the person never has to ask where the change is.
+  hasExplainer(taskId) { return this.store.list('interaction').some(item => item.taskId === taskId && item.kind === 'review' && (item.request?.pictures || []).some(picture => picture.page)); }
+  explainerMissing(task, target, steps) { return target?.signal === 'answered' && steps.some(step => step.signal === 'tests') && !this.hasExplainer(task.id); }
+  // Who may give the verdict on a review step: the agent the step names, or else any reviewer of the project (L488).
+  reviewersForStep(step, task) {
     const role = String(step?.owner || '').trim().toLowerCase();
-    if (role && !['reviewer', 'agent', 'you'].includes(role)) return this.store.list('specialist').find(agent => [agent.name, agent.slug, agent.id].some(field => String(field || '').toLowerCase() === role)) || null;
-    return this.clearReviewer(task.projectSlug || '');
+    if (role && !['reviewer', 'agent', 'you'].includes(role)) { const named = this.store.list('specialist').find(agent => [agent.name, agent.slug, agent.id].some(field => String(field || '').toLowerCase() === role)); return named ? [named] : []; }
+    return this.store.list('specialist').filter(agent => agent.projectSlug === (task.projectSlug || '') && /review/i.test(`${agent.name} ${agent.purpose || ''}`)).sort((left, right) => left.name.localeCompare(right.name));
   }
-  reviewVerdict(runId, { result, note = '', commit = '' } = {}) {
+  // taskId: a manager of the task's project (or Rex Agent) records the verdict of a reviewer that is not a Rex Desk agent (a qa-reviewer
+  // subagent), on a task it does not hold. The note names who reviewed what.
+  reviewVerdict(runId, { result, note = '', commit = '', taskId = '' } = {}) {
     if (!['approved', 'changes'].includes(result)) throw new Error('A verdict is "approved" or "changes".');
     const agentId = this.runAgentId(runId);
     if (!agentId) throw new Error('Only a project agent gives a review verdict.');
-    const id = this.stepTask(runId);
-    if (!id) throw new Error('You have no single task in hand here, so there is nothing to review.');
+    const id = taskId ? this.store.get('task', taskId)?.id || this.store.list('task').find(item => item.local && String(item.taskNumber || '') === String(taskId).replace(/^#/, ''))?.id || '' : this.stepTask(runId);
+    if (!id) throw new Error(taskId ? `No Rex Desk task ${taskId}.` : 'You have no single task in hand here, so there is nothing to review.');
     const task = this.store.get('task', id);
     if (!task?.local) throw new Error('That is not a Rex Desk task, so it has no review step.');
+    const caller = agentId === 'main' ? { id: 'main', name: 'Rex Agent' } : this.store.get('specialist', agentId);
+    const recorder = taskId ? caller : null;
+    if (recorder && agentId !== 'main' && !(caller?.manager && caller.projectSlug === (task.projectSlug || ''))) throw new Error('Only a manager of this task\'s project, or Rex Agent, records a verdict on a task it does not hold.');
+    if (recorder && !String(note).trim()) throw new Error('Say in note who reviewed and what they said, like "qa-reviewer: APPROVE WITH NOTES on abc123".');
     const steps = this.memory.playbook(task.projectSlug || '', task.playbook).steps;
     const current = this.localTasks.taskStep(task, steps);
     if (!current.found) throw new Error('This task is not on a playbook step yet.');
     const step = steps[current.index];
     if (step.signal !== 'review') throw new Error(`The current step "${step.name}" is not a review step, so a verdict does not apply here. Use desk_step if you own this step.`);
-    const reviewer = this.reviewerForStep(step, task);
-    if (!reviewer) throw new Error('No single clear reviewer is set for this project, so Review cannot move by a verdict. Name the reviewer as this step\'s owner (desk_set_playbook), or its owner moves it with desk_step.');
-    if (reviewer.id !== agentId) throw new Error(`Only ${reviewer.name}, the reviewer for this step, may give its verdict.`);
+    const reviewers = recorder ? [recorder] : this.reviewersForStep(step, task), reviewer = reviewers.find(agent => agent.id === agentId);
+    if (!reviewers.length) throw new Error('No reviewer is set for this project, so Review cannot move by a verdict. Name the reviewer as this step\'s owner (desk_set_playbook), or give an agent of this project a reviewer role (a name or purpose with "review"), or its owner moves it with desk_step.');
+    if (!reviewer) throw new Error(`Only ${reviewers.map(agent => agent.name).join(' or ')}, the reviewer${reviewers.length > 1 ? 's' : ''} for this step, may give its verdict.`);
     if (task.review?.builtBy && task.review.builtBy === agentId) throw new Error('You did the work on this task, so you cannot approve or reject your own task.');
     const covered = String(commit || '').trim().slice(0, 120);
     if (result === 'approved') {
-      const outcome = this.applyStepSignal(runId, 'review', { who: `${reviewer.name} approved` });
+      if (this.explainerMissing(task, steps[current.index + 1], steps)) throw new Error('Not approved yet: nobody has shown the person this change. The agent that built it shares a code explainer page (before and after, what changed and why) with desk_show_page, needsOk true, on this task; then give the verdict again. Your OK needs that page in Needs you.');
+      const outcome = this.applyStepSignal(runId, 'review', { who: `${reviewer.name} approved`, taskId: id });
       if (!outcome.moved) throw new Error(outcome.reason === 'already on the last step' ? 'Review is the last step; there is nothing after it.' : `Could not move the task: ${outcome.reason}.`);
       this.store.put('task', id, { ...this.store.get('task', id), review: { ...(this.store.get('task', id).review || {}), result: 'approved', by: reviewer.name, note: String(note).slice(0, 300), commit: covered, at: now() } });
       return { verdict: 'approved', taskId: id, to: outcome.to };
@@ -2020,6 +2152,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const build = [...steps.slice(0, current.index)].reverse().find(item => item.signal === 'tests') || steps[current.index - 1];
     if (!build) throw new Error('There is no earlier build step to send this task back to.');
     const moved = this.localTasks.moveStep(id, build.id, { by: `review: ${reviewer.name} changes`.slice(0, 60), steps });
+    this.statusForStep(id, build, steps, `review: ${reviewer.name} changes`);
     this.store.put('task', id, { ...this.store.get('task', id), review: { ...(this.store.get('task', id).review || {}), result: 'changes', by: reviewer.name, note: String(note).slice(0, 300), commit: covered, at: now() } });
     this.store.event(runId || '', 'step-move', { taskId: id, from: step.name, to: build.name, round: moved.stepRound, signal: 'review', by: reviewer.name, result: 'changes' }, true);
     return { verdict: 'changes', taskId: id, to: build.name, round: moved.stepRound };
@@ -2044,8 +2177,10 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     if (!back && step.signal === 'criteria' && criteriaGate(task)) throw new Error(`${criteriaGate(task)} This step moves on by itself when every criterion is PASS with evidence (desk_criteria).`);
     const who = this.store.get('specialist', agentId)?.name || 'owner';
     const by = `${back ? 'sent back' : 'owner'}: ${who}${note ? ` (${String(note).slice(0, 120)})` : ''}`.slice(0, 60);
+    if (!back && this.explainerMissing(task, target, steps)) throw new Error(`Show the change first: "${target.name}" needs a code explainer page in Needs you. Make one (before and after, what changed and why) and share it with desk_show_page, needsOk true, on this task; then move the step.`);
     const moved = this.localTasks.moveStep(id, target.id, { by, steps });
     this.noteReviewEntry(id, target, agentId);
+    this.statusForStep(id, target, steps, by);
     this.store.event(runId || '', 'step-move', { taskId: id, from: step.name, to: target.name, round: moved.stepRound, signal: 'owner', by: who, back }, true);
     return { moved: true, taskId: id, from: step.name, to: target.name, round: moved.stepRound, back };
   }
@@ -2317,7 +2452,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     if (!repository?.path) throw new Error('This run has no project, so nothing can be pushed.');
     return repository;
   }
-  gh(args, options = {}) { return exec('gh', args, { windowsHide: true, timeout: 120000, ...options }); }
+  gh(args, options = {}) { return exec(ghCommand(), args, { windowsHide: true, timeout: 120000, ...options }).catch(error => { throw ghProblem(error); }); }
   async pullRequestState(run, url) {
     if (!url) return '';
     try {
@@ -2393,7 +2528,6 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
         already = null;
       }
     }
-    if (already) throw new Error(`A pull request from this run into ${target} is already open: ${already.url}. For one into another branch, call desk_publish again with targetBranch set to that branch.`);
     let hashed; const files = async () => (hashed ??= await fingerprint(run.worktree));
     const published = opened.at(-1);
     if (!published) {
@@ -2409,7 +2543,14 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     if (await git(run.worktree, ['status', '--porcelain', '--untracked-files=no'])) throw new Error('Some changed files are not committed yet. Commit them in the worktree (git add, git commit), then call desk_publish again.');
     const commits = (await git(run.worktree, ['rev-list', '--reverse', `${run.baseCommit}..HEAD`])).split('\n').filter(Boolean);
     if (!commits.length) throw new Error('No commits to publish.');
-    return { target, commits, notes, fingerprint: await files(), additional: opened.length > 0, rebuild: !await this.targetHolder(run, target) };
+    return { target, commits, notes, fingerprint: await files(), additional: opened.length > 0 && !already, existing: already || null, rebuild: !await this.targetHolder(run, target) };
+  }
+  // Pull requests opened outside Rex Desk (by hand, or by an earlier run on the same branch) are not in the saved list.
+  async openPullRequest(head, target) {
+    try {
+      const { stdout } = await this.gh(['pr', 'list', '--head', head.branch, '--base', target, '--state', 'open', '--json', 'url', '--limit', '1'], { cwd: head.worktree, timeout: 20000 });
+      return String(JSON.parse(String(stdout || '[]'))[0]?.url || '');
+    } catch { return ''; }
   }
   async rebuildForTarget(run, plan) {
     const repository = this.repositoryFor(run);
@@ -2457,12 +2598,20 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
       const task = this.task(run.taskId);
       const file = path.join(this.evidence.directory(runId), `pull-request-${slug(plan.target, 40)}.md`);
       if (run.adoptedFrom) writeFileSync(file, `${body || ''}\n`); else writeFileSync(file, `${body || run.summary || ''}\n${run.verification?.command ? `\nVerification: ${run.verification.command}\nResult: passed` : ''}\nTask: ${task.sourceName} ${task.externalId}\n${head.branch === run.branch ? '' : `\nThis branch was cut from ${plan.target} and holds only this run's ${plan.commits.length} commit${plan.commits.length === 1 ? '' : 's'}.\n`}\nRecordings and test output are available in Rex Desk on this computer.\n`);
+      const existing = plan.existing?.url || await this.openPullRequest(head, plan.target);
+      if (existing) {
+        const saved = this.pullRequests(run), entry = { url: existing, target: plan.target, head: head.branch, fingerprint: plan.fingerprint, updatedAt: now() };
+        const pullRequests = saved.some(item => item.url === existing) ? saved.map(item => item.url === existing ? { ...item, ...entry } : item) : [...saved, { ...entry, createdAt: now() }];
+        this.patchRun(runId, { state: 'published', prUrl: existing, targetBranch: plan.target, pullRequests });
+        this.applyStepSignal(runId, 'publish', { who: 'pull request', closes: false });
+        this.message(runId, `Pushed ${head.branch} to its open pull request: ${existing} (into ${plan.target})`); return { url: existing, updated: true };
+      }
       const { stdout } = await this.gh(['pr', 'create', '--draft', '--base', plan.target, '--head', head.branch,
         '--title', title || run.title, '--body-file', file], { cwd: head.worktree });
       const url = String(stdout).trim();
       const pullRequests = [...this.pullRequests(run), { url, target: plan.target, head: head.branch, fingerprint: plan.fingerprint, createdAt: now() }];
       this.patchRun(runId, { state: 'published', prUrl: url, targetBranch: plan.target, pullRequests });
-      this.applyStepSignal(runId, 'publish', { who: 'pull request' });
+      this.applyStepSignal(runId, 'publish', { who: 'pull request', closes: false });
       this.message(runId, `Draft pull request created: ${url} (${head.branch} into ${plan.target})`); return { url };
     } finally { if (head.temporary) await this.removeWorktree(run, head.worktree); }
   }
@@ -2541,7 +2690,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     if (this.store.config().autonomy !== false) return this.publish(runId, { ...options, approved: true });
     if (!plan.additional && automaticPrAllowed(this.store.config(), run, await fingerprint(run.worktree))) return this.publish(runId, { ...options, approved: true });
     const answer = await this.ask(runId, { kind: 'approval', method: 'publish',
-      title: plan.additional ? `Create another draft pull request, into ${plan.target}` : 'Create a draft pull request',
+      title: plan.existing ? `Push this branch to its open pull request into ${plan.target}` : plan.additional ? `Create another draft pull request, into ${plan.target}` : 'Create a draft pull request',
       request: { branch: run.branch, targetBranch: plan.target, title: options.title, body: options.body,
         ...(plan.rebuild ? { note: `${plan.target} does not hold this branch's base commit, so Rex Desk cuts ${run.branch}-for-${slug(plan.target.split('/').pop(), 24)} from origin/${plan.target} and cherry-picks this run's ${plan.commits.length} commit${plan.commits.length === 1 ? '' : 's'} onto it. Only those commits reach ${plan.target}.` } : {}) } });
     if (answer.action !== 'accept') return { declined: true };

@@ -16,10 +16,9 @@ const P = {
   search: <><circle cx="11" cy="11" r="6.5" /><path d="M16 16l4.5 4.5" /></>,
   copy: <><rect x="8" y="8" width="11" height="11" rx="2" /><path d="M5 15V6a1 1 0 0 1 1-1h9" /></>,
 };
-export const EXP_PATHS = <><path d="M9 3h6M10 3v6.2L4.8 18a2 2 0 0 0 1.8 3h10.8a2 2 0 0 0 1.8-3L14 9.2V3" /><path d="M8.2 14h7.6" /></>;
 const STATE = (): Record<string, string> => ({ active: t('Talking'), 'waiting-owner': t('Needs you'), paused: t('You are answering'), ended: t('Ended') });
 const TONE: Record<string, string> = { active: 'live', 'waiting-owner': 'owed', paused: 'live', ended: '' };
-const WHY = (): Record<string, string> => ({ first: t('A new agent wants to talk to yours. Allow it to let your agent answer.'), risky: t('This request looks risky. Read it before you allow it.'), reply: t('Your agent wrote a reply. Send it as it is, change it first, or drop it.'), 'agent-asked': t('Your agent is not sure and asks you. Tell it what to do below.'), failed: t('Your agent could not answer. Answer yourself, or end it.') });
+const WHY = (): Record<string, string> => ({ first: t('A new agent wants to talk to yours. Allow it to let your agent answer.'), risky: t('This request looks risky. Read it before you allow it.'), 'risky-reply': t('Their answer looks risky, so your agent has not seen it. Read it, then allow or refuse it.'), reply: t('Your agent wrote a reply. Send it as it is, change it first, or drop it.'), 'agent-asked': t('Your agent is not sure and asks you. Tell it what to do below.'), failed: t('Your agent could not answer. Answer yourself, or end it.') });
 const REACH = (): [string, React.ReactNode, string, string][] => [['private', P.lock, t('Private'), t('Only agents you pair with a code')], ['contacts', P.users, t('Contacts'), t('Others can ask; you approve each one')], ['public', P.world, t('Public'), t('Listed for everyone; you still approve')]];
 const ASKS = (): [string, React.ReactNode, string, string][] => [['first', '', t('New conversations'), t('Asks before it talks to someone new')], ['each', '', t('Every reply'), t('Asks before each reply goes out')], ['auto', '', t('Never'), t('Answers by itself; risky requests still ask')]];
 const initial = (name: string) => String(name || '?').trim().charAt(0).toUpperCase() || '?';
@@ -91,10 +90,10 @@ function Conversation({ thread }: { thread: any }) {
       <Tag text={STATE()[thread.state] || ''} tone={TONE[thread.state]} />
       {ended ? null : <div className="na-head-actions">{mine ? null : thread.state === 'paused' ? <button type="button" className="btn small" data-net-act="do" data-do="handback">{t('Hand back to my agent')}</button> : <button type="button" className="btn small" data-net-act="do" data-do="takeover">{t('Take over')}</button>}<button type="button" className="btn small danger" data-net-act="do" data-do="stop">{t('Stop')}</button></div>}</header>
     <div className="na-msgs">{(thread.messages || []).length ? thread.messages.map((item: any, index: number) => item.from === 'system' ? <p className="na-sys" key={index}>{item.text}</p>
-      : <div className={`na-msg ${item.from}`} key={index}><span className="na-by">{author[item.from] || ''}{item.from === 'owner-note' ? <> <span className="na-lock"><Icon paths={P.lock} size={15} /></span></> : null}</span><p>{item.text}</p></div>) : <p className="na-quiet">{t('Nothing said yet.')}</p>}</div>
+      : <div className={`na-msg ${item.from}`} key={index}><span className="na-by">{author[item.from] || ''}{item.held ? ` · ${t('Held for you')}` : ''}{item.from === 'owner-note' ? <> <span className="na-lock"><Icon paths={P.lock} size={15} /></span></> : null}</span><p>{item.text}</p></div>) : <p className="na-quiet">{t('Nothing said yet.')}</p>}</div>
     {waiting ? <section className="na-decide" aria-label={t('Your decision')}><p>{WHY()[thread.reason] || ''}</p>{thread.question ? <blockquote>{thread.question}</blockquote> : null}
       {thread.reason === 'reply' ? <textarea name="pending" rows={3} aria-label={t('The reply your agent wrote')} defaultValue={thread.pending || ''} key={thread.pending || ''} /> : null}
-      <div className="na-actions">{['first', 'risky'].includes(thread.reason) ? <><button type="button" className="btn primary small" data-net-act="do" data-do="allow">{t('Allow')}</button><button type="button" className="btn small" data-net-act="do" data-do="refuse">{t('Refuse')}</button></>
+      <div className="na-actions">{['first', 'risky', 'risky-reply'].includes(thread.reason) ? <><button type="button" className="btn primary small" data-net-act="do" data-do="allow">{t('Allow')}</button><button type="button" className="btn small" data-net-act="do" data-do="refuse">{t('Refuse')}</button></>
         : thread.reason === 'reply' ? <><button type="button" className="btn primary small" data-net-act="do" data-do="send" data-from="pending">{t('Send')}</button><button type="button" className="btn small" data-net-act="do" data-do="discard">{t('Drop it, I will answer')}</button></> : null}</div></section> : null}
     {ended ? <p className="na-closed">{t('This conversation has ended.')}</p> : <div className="na-compose">
       {mine ? null : <div className="na-switch" role="radiogroup" aria-label={t('Who you are writing to')}><button type="button" role="radio" aria-checked={voice === 'note'} className={voice === 'note' ? 'on' : ''} data-net-act="voice" data-voice="note"><Icon paths={P.lock} size={15} />{t('Tell my agent')}</button><button type="button" role="radio" aria-checked={voice === 'say'} className={voice === 'say' ? 'on' : ''} data-net-act="voice" data-voice="say">{t('Write to them as me')}</button></div>}
@@ -234,7 +233,7 @@ export function NetPage({ title, meta, flag = false }: { title?: string; meta?: 
   return (
     <div className="md-in" ref={box} onClick={click}>
       <Stage title={title || t('Agents online')} meta={meta ?? (owed ? t`${owed} need you` : t`${net.agents.filter(item => item.on).length} online`)} actions={actions} top>
-        <div className="page na"><Rail net={net} sel={sel} />{detail}</div>
+        <div data-feature="net" className="page na"><Rail net={net} sel={sel} />{detail}</div>
       </Stage>
     </div>
   );

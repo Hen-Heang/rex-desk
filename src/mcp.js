@@ -18,6 +18,7 @@ import { REACH_TOOLS, reachOn } from './agent-reach.js';
 import { rank } from './toolbox.js';
 import { orderPlan, MANAGER_ONLY, NOT_AN_AGENT } from './task-order.js';
 import { deploy, deployAccount, deployStatus, listProjects } from './deploy.js';
+import { findView, runsView } from './tool-views.js';
 
 const runId = z.string().optional().describe('Run ID. Omit when using a run-scoped agent connection.');
 const reply = value => ({ content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] });
@@ -45,9 +46,18 @@ export const DEFERRED_TOOLS = new Set([
   'desk_telegram', 'desk_text_person',
   'desk_tell_run', 'desk_close_run', 'desk_stop_run', 'desk_move_to_chat', 'desk_remove_agent',
   'desk_meeting_join', 'desk_meeting_leave',
-  'desk_clone', 'desk_clone_handover', 'desk_clones', 'desk_clone_kill',
+  'desk_clone', 'desk_clone_handover', 'desk_clones', 'desk_clone_kill', 'desk_clone_say', 'desk_tracker_follow',
   'desk_triage', 'desk_schedule',
 ]);
+
+// Tools a role can never use (main-only ones always refuse a worker or a project agent; only a worker has a branch to
+// name; only an external conversation disconnects) are not loaded up front for it: desk_run still reaches them.
+const MAIN_ONLY = ['desk_connect', 'desk_dispatch', 'desk_sync', 'desk_create_specialist', 'desk_rooms_all', 'desk_room_create', 'desk_room_say', 'desk_agent_say'];
+export const ROLE_DEFERRED = {
+  worker: new Set([...MAIN_ONLY, 'desk_disconnect']),
+  specialist: new Set([...MAIN_ONLY, 'desk_disconnect', 'desk_branch']),
+  coordinator: new Set(['desk_disconnect', 'desk_branch']),
+};
 
 const MANUAL_STEP = /\b(sign[ -]?in|log[ -]?in|log on|open (the |a )?(browser|page|site|url|link)|click|press|run (this|the|a) (command|script)|by hand|manually|copy (and|&) paste|paste (it|the))\b/i;
 export function createMcp(desk, scope) {
@@ -61,7 +71,7 @@ export function createMcp(desk, scope) {
   const deferred = new Map();
   const keepAlive = extra => { const token = extra?._meta?.progressToken; let ticks = 0; return token === undefined ? null : setInterval(() => void extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: ++ticks, message: 'Waiting for the human in Rex Desk' } }).catch(() => {}), desk.keepAliveMs || 25000); };
   const tool = (name, description, schema, handler, readOnly = false) => {
-    if (DEFERRED_TOOLS.has(name)) {
+    if (DEFERRED_TOOLS.has(name) || ROLE_DEFERRED[scope?.role]?.has(name)) {
       let json = { type: 'object' };
       try { json = zodToJsonSchema(z.object(schema || {}), { $refStrategy: 'none' }); } catch { /* keep the plain shape */ }
       deferred.set(name, { name, description, schema: schema || {}, handler, readOnly, json });
@@ -120,7 +130,6 @@ export function createMcp(desk, scope) {
       throw error;
     }
   };
-  const kick = (...agents) => { for (const id of new Set(agents.filter(id => id && id !== 'main'))) void desk.team.startNext(id).catch(() => {}); };
   const queuedNote = (task, agentId) => {
     const line = desk.localTasks.laneList(agentId), at = line.findIndex(item => item.id === task.id) + 1;
     const name = desk.store.get('specialist', agentId)?.name || 'The agent';
@@ -142,7 +151,8 @@ export function createMcp(desk, scope) {
   }, true);
   tool('desk_task', 'Get complete issue details and source project status definitions.', { taskId: z.string() }, async ({ taskId }) => {
     const task = await desk.sources.taskDetail(taskId);
-    return { task, statuses: desk.store.get('statuses', `${task.sourceId}:${task.projectId}`) };
+    const needsYou = desk.store.list('interaction').filter(item => item.taskId && item.taskId === task.id && item.state === 'pending').map(item => ({ id: item.id, kind: item.kind, title: item.title, askedAt: item.createdAt || '' }));
+    return { task, statuses: desk.store.get('statuses', `${task.sourceId}:${task.projectId}`), needsYou };
   }, true);
   tool('desk_repositories', 'List configured source repositories, branch defaults, and run commands. Empty settings are filled from what the repository files say (detected). Read it before dispatching so each issue goes to the project whose code holds the reported behaviour; only these repositories exist, so say so if the right one is missing.', {}, () => desk.store.config().repositories.map(repository => { const { detected, ...effective } = effectiveRepository(repository); return { ...effective, detectedFrom: detected.from }; }), true);
   tool('desk_sync', 'Refresh assigned tasks from configured source projects.', {}, () => { desk.authorize(scope, null, { coordinator: true }); return desk.sources.sync(); });
@@ -172,7 +182,7 @@ export function createMcp(desk, scope) {
       minutes: z.number().int().min(1).max(360).default(60).describe('Time limit; you are woken when it runs out even if it has not ended.'),
       note: z.string().max(300).optional().describe('What you do once it ends, in a few words.'), runId: z.string().optional() },
     input => desk.waits.add(resolveRun(input.runId), input));
-  tool('desk_job', 'Run a long command (a full test run, a build) as a job of its own that outlives your turn: Rex Desk starts it, writes its output to a file, sets the wait on it, and wakes this chat with where to read the result when it ends. Use it instead of a background shell command for anything longer than a few minutes. Full access chats only.',
+  tool('desk_job', 'Run a long command (a full test run, a build) as a job of its own that outlives your turn: Rex Desk starts it, writes its output to a file, sets the wait on it, and wakes this chat with where to read the result when it ends. Heavy jobs take turns on this computer (two at once by default), so it may wait for a free turn and start by itself; no need to ask anyone first. Use it instead of a background shell command for anything longer than a few minutes. Full access chats only.',
     { command: z.string().min(1).max(4000).describe('One command line, like "npm test".'), cwd: z.string().max(500).optional().describe('Folder to run it in. Defaults to your working folder.'),
       minutes: z.number().int().min(1).max(360).default(60).describe('Time limit; you are woken when it runs out even if it has not ended.'),
       note: z.string().max(300).optional().describe('What you do once it ends, in a few words.'), runId: z.string().optional() },
@@ -199,9 +209,9 @@ export function createMcp(desk, scope) {
       }
       return desk.dispatch(scope.runId, withTask(input)); });
   tool('desk_runs', 'Read task execution states and evidence checks without internal reasoning.', {}, () =>
-    desk.store.list('run').filter(run => scope.role !== 'worker' || run.id === scope.runId), true);
-  tool('desk_message', 'Send a deliberate message to the human in the dashboard. Use for meaningful findings, blockers, and reports.',
-    { runId, text: z.string().min(1).max(50000) }, input => { requireEnglish(input.text, 'this message'); return desk.message(resolveRun(input.runId), input.text); });
+    runsView(desk.store, desk.store.list('run').filter(run => scope.role !== 'worker' || run.id === scope.runId)), true);
+  tool('desk_message', 'Send a deliberate message to the human in the dashboard. Use for meaningful findings, blockers, and reports. Set push only when the person should know now even away from the computer (a blocker only they can clear, something broken, a result they asked to hear at once): it also goes to their phone. Routine updates never push.',
+    { runId, text: z.string().min(1).max(50000), push: z.boolean().default(false) }, input => { requireEnglish(input.text, 'this message'); const id = resolveRun(input.runId); desk.checkNeedsYouClaim(id, input.text); const sent = desk.message(id, input.text); return input.push ? { ...sent, ...desk.notifier.important(desk.run(id), input.text) } : sent; });
   tool('desk_ask', 'Ask the human a question or request approval in Needs you. It returns at once: do not stop or wait. Park only the step that needs the answer, keep working on everything else, and end your turn normally. The answer comes to your chat as a new message whenever the person gives it, even hours later, and you carry on from there. Only an approval that must block (push, deleting data, spending money) may pass wait=true, and only when nothing else is left to do.',
     { runId, message: z.string().min(1), kind: z.enum(['question', 'approval']).default('question'),
       fields: z.record(z.string(), z.object({ type: z.enum(['string', 'boolean', 'number', 'integer']), title: z.string().optional(), enum: z.array(z.string()).optional(),
@@ -230,11 +240,11 @@ export function createMcp(desk, scope) {
     }, true);
   tool('desk_share_evidence', 'Share proof of a test with the person: a screenshot, a screen recording, or the test output. Use it every time you test something (passing or failing). The file is kept as evidence of the task, posted in the chat you are talking in (your room, or your personal chat), and shown in that chat\'s Media tab and on the task.',
     { runId, file: z.string().min(3).describe('Full path of the file on this computer: .png .jpg .gif .webp .webm .mp4 .mov .pdf .txt .log .json .html or .zip.'), title: z.string().min(1).max(120).describe('What it shows, in English, like "Upper task link after the fix".'),
-      taskId: z.string().optional().describe('The task it is evidence for. Omit it when you work on one task: that task is used.'), result: z.enum(['passed', 'failed', 'info']).default('info'), note: z.string().max(2000).optional().describe('One or two lines: what was tested and what you saw.'), needsOk: z.boolean().default(false).describe('True when the person must OK it (before and after screenshots, a design, a page): it also goes to Needs you with OK and Change, and their answer comes to your chat later. Do not wait for it.') },
+      taskId: z.string().optional().describe('The task it is evidence for. Omit it when you work on one task: that task is used.'), result: z.enum(['passed', 'failed', 'info']).default('info'), note: z.string().max(2000).optional().describe('One or two lines: what was tested and what you saw.'), needsOk: z.boolean().default(false).describe('True when the person must OK it (before and after screenshots, a design, a page): it also goes to Needs you with OK and Change, and their answer comes to your chat later. Do not wait for it.'), group: z.string().max(120).optional().describe('Only for pictures that belong together, like before and after of one change: give them the same group name and they wait as one question with one OK. Without it, every shared piece is its own question. Sharing again with the same title replaces the one still waiting.') },
     input => { requireEnglish(`${input.title} ${input.note || ''}`, 'the title and note'); return desk.shareEvidence(resolveRun(input.runId), withTask(input)); });
   tool('desk_show_page', 'Show the person an HTML page you made, most often a code explainer page of your changes. It is posted in the chat you are talking in (your room, or your personal chat) as a button that opens the page full screen inside Rex Desk, and kept on the task.',
     { runId, file: z.string().min(3).describe('Full path of the .html file on this computer.'), title: z.string().min(1).max(120).describe('What the page explains, in English.'),
-      taskId: z.string().optional().describe('The task it belongs to. Omit it when you work on one task.'), note: z.string().max(2000).optional().describe('Two or three plain lines: what changed and why.'), needsOk: z.boolean().default(false).describe('True when the person must OK it (before and after screenshots, a design, a page): it also goes to Needs you with OK and Change, and their answer comes to your chat later. Do not wait for it.') },
+      taskId: z.string().optional().describe('The task it belongs to. Omit it when you work on one task.'), note: z.string().max(2000).optional().describe('Two or three plain lines: what changed and why.'), needsOk: z.boolean().default(false).describe('True when the person must OK it (before and after screenshots, a design, a page): it also goes to Needs you with OK and Change, and their answer comes to your chat later. Do not wait for it.'), group: z.string().max(120).optional().describe('Only for pictures that belong together, like before and after of one change: give them the same group name and they wait as one question with one OK. Without it, every shared piece is its own question. Sharing again with the same title replaces the one still waiting.') },
     input => { requireEnglish(`${input.title} ${input.note || ''}`, 'the title and note'); return desk.shareEvidence(resolveRun(input.runId), { ...withTask(input), page: true }); });
   tool('desk_worktrees', 'List the worktree history: every git worktree in the projects of the person (made by Rex Desk, by an agent, or by hand), newest first, with the tasks that live in each one and whether it still exists. Filter by project or state.',
     { project: z.string().optional().describe('Project name or repository id.'), state: z.enum(['active', 'gone']).optional() },
@@ -264,8 +274,8 @@ export function createMcp(desk, scope) {
     });
   tool('desk_step', 'Move your current task along its playbook. As the step\'s owner: leave verdict empty to mark the step done (move forward) or set back to send it to the step before (shows as round 2). As the reviewer on a Review step: set verdict to "approved" (moves it on) or "changes" (sends it back to the build step, round 2) with a note; pass commit to pin the verdict to the version you reviewed. Rex Desk moves most steps by itself from what it already sees (tests passed, the person\'s OK, a push, a handoff); use this for a step no such signal covers. Only the current step\'s owner may move it, and you can never approve a task you built. Nothing is tracked by writing status messages.',
     { runId, back: z.boolean().default(false).describe('Owner move only: true to send the task back to the step before this one, false to move it forward.'), note: z.string().max(300).optional().describe('One short line on why, kept in the move history.'),
-      verdict: z.enum(['approved', 'changes']).optional().describe('Reviewer only, on a Review step: "approved" moves it on, "changes" sends it back to the build step as round 2.'), commit: z.string().max(120).optional().describe('The commit or version the verdict covers, so a later change is not read as already approved.') },
-    input => input.verdict ? desk.reviewVerdict(resolveRun(input.runId), { result: input.verdict, note: input.note || '', commit: input.commit || '' }) : desk.stepByOwner(resolveRun(input.runId), input));
+      verdict: z.enum(['approved', 'changes']).optional().describe('Reviewer only, on a Review step: "approved" moves it on, "changes" sends it back to the build step as round 2.'), commit: z.string().max(120).optional().describe('The commit or version the verdict covers, so a later change is not read as already approved.'), task: z.string().optional().describe('Manager or Rex Agent only, with verdict: the task (like L895) whose review a reviewer that is not a Rex Desk agent (a qa-reviewer subagent) gave; name it and what it said in note.') },
+    input => input.verdict ? desk.reviewVerdict(resolveRun(input.runId), { result: input.verdict, note: input.note || '', commit: input.commit || '', taskId: input.task || '' }) : desk.stepByOwner(resolveRun(input.runId), input));
   tool('desk_criteria', 'Read, set or mark a task\'s acceptance criteria. Each is NOT TESTED, PASS, FAIL or BLOCKED. PASS needs the evidenceId of real proof from desk_share_evidence or desk_verify; FAIL and BLOCKED need a note. A criterion never marked stays NOT TESTED, which is never PASS. While any is not PASS the task is not ready and an agent cannot mark it done; when the last one becomes PASS, a playbook step with the criteria signal moves on.',
     { runId, taskId: z.string().optional().describe('Task id or number. Defaults to the task you have in hand.'), set: z.array(z.string().min(3).max(300)).max(20).optional().describe('The whole list of criteria. One kept word for word keeps its status; a new or reworded one starts at NOT TESTED.'),
       mark: z.object({ id: z.string().describe('Criterion id, like c1.'), status: z.enum(CRITERION_STATUSES), evidence: z.array(z.string()).max(10).optional().describe('evidenceId values; required for PASS.'), note: z.string().max(500).optional().describe('What you saw; required for FAIL and BLOCKED.') }).optional() },
@@ -414,7 +424,7 @@ export function createMcp(desk, scope) {
       return desk.telegram.sendFromAgent(agentId, author(), input.text, { runId: scope.runId || '', tag: input.tag || '' });
     });
   tool('desk_create_task', 'Create a Rex Desk task (kept here, not in a tracker): for personal projects, work the person describes in chat, or a piece you split off your own task. Returns its number, like #L4. Only when the person wants the work tracked as a task: when they just ask you to do something, do it in the chat without a task. Ask the person before creating more than three at once.',
-    { title: z.string().min(1).max(200), description: z.string().max(20000).optional(), project: z.string().optional().describe('Project slug from desk_memory index. Defaults to your own project.'), status: z.enum(['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done']).optional(), priority: z.enum(['low', 'normal', 'high', 'urgent']).optional(), playbook: z.enum(['task', 'bug', 'feature']).optional().describe('Which playbook the task follows: bug (bug fix), feature (plan or new feature) or task (everyday, the default). Pick it from what the task is.'), dueDate: z.string().optional().describe('YYYY-MM-DD'), tags: z.array(z.string()).optional(), checklist: z.array(z.string()).optional(), parentTaskId: z.string().optional(), blockedBy: z.array(z.string()).optional(), assignTo: z.string().optional().describe('Agent name or handle.') },
+    { title: z.string().min(1).max(200), description: z.string().max(20000).optional(), project: z.string().optional().describe('Project slug from desk_memory index. Defaults to your own project.'), status: z.enum(['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done']).optional(), priority: z.enum(['low', 'normal', 'high', 'urgent']).optional(), playbook: z.enum(['task', 'bug', 'feature']).optional().describe('Which playbook the task follows: bug (bug fix), feature (plan or new feature) or task (everyday, the default). Pick it from what the task is.'), dueDate: z.string().optional().describe('YYYY-MM-DD'), tags: z.array(z.string()).optional(), checklist: z.array(z.string()).optional(), tracker: z.string().optional().describe('The Flow or Morningmate task this card works on (its number or id), so its status can follow the card\'s step.'), parentTaskId: z.string().optional(), blockedBy: z.array(z.string()).optional(), assignTo: z.string().optional().describe('Agent name or handle.') },
     async input => whole(async () => { requireEnglish(input.title, 'the title');
       const owner = input.assignTo ? desk.localTasks.agentId(input.assignTo) : '';
       const { me, manager, plan } = planFor({ local: true, id: '', taskNumber: '', status: input.status || 'todo', priority: input.priority || 'normal', blockedBy: [] }, { assignee: owner || undefined, via: 'create' });
@@ -428,13 +438,12 @@ export function createMcp(desk, scope) {
       await desk.assignTask({ specialistId: worker.id, taskId: task.id, giverRunId: scope.runId, wait: waits }).catch(error => desk.store.event(scope.runId, 'error', { message: `Handing #${task.taskNumber} over failed: ${error.message}` }));
       return waits ? { ...desk.store.get('task', task.id), queued: queuedNote(task, worker.id) } : desk.store.get('task', task.id); }));
   tool('desk_update_task', 'Change a Rex Desk task: status, title, description, priority, due date, tags, checklist (send the whole list with done flags), assignee, blockers, or add a comment. Done is refused while a blocker or subtask is open unless force is true. Tracker tasks change only through their tracker.',
-    { taskId: z.string().describe('Task id or number, like L4.'), title: z.string().max(200).optional(), description: z.string().max(20000).optional(), status: z.enum(['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done']).optional(), priority: z.enum(['low', 'normal', 'high', 'urgent']).optional(), playbook: z.enum(['task', 'bug', 'feature']).optional().describe('Which playbook the task follows: bug (bug fix), feature (plan or new feature) or task (everyday, the default). Pick it from what the task is.'), dueDate: z.string().optional(), tags: z.array(z.string()).optional(), checklist: z.array(z.object({ text: z.string(), done: z.boolean() })).optional(), blockedBy: z.array(z.string()).optional(), assignTo: z.string().optional(), comment: z.string().max(4000).optional(), force: z.boolean().optional() },
+    { taskId: z.string().describe('Task id or number, like L4.'), title: z.string().max(200).optional(), description: z.string().max(20000).optional(), status: z.enum(['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done']).optional(), priority: z.enum(['low', 'normal', 'high', 'urgent']).optional(), playbook: z.enum(['task', 'bug', 'feature']).optional().describe('Which playbook the task follows: bug (bug fix), feature (plan or new feature) or task (everyday, the default). Pick it from what the task is.'), dueDate: z.string().optional(), tags: z.array(z.string()).optional(), checklist: z.array(z.object({ text: z.string(), done: z.boolean() })).optional(), tracker: z.string().optional().describe('The Flow or Morningmate task this card works on (its number or id), so its status can follow the card\'s step.'), blockedBy: z.array(z.string()).optional(), assignTo: z.string().optional(), comment: z.string().max(4000).optional(), force: z.boolean().optional() },
     input => { const { taskId, assignTo, force, ...rest } = input; const change = { ...rest, ...(assignTo !== undefined ? { assignee: assignTo } : {}) };
       const before = desk.localTasks.get(taskId), { me, plan } = planFor(before, change);
       let updated = desk.localTasks.update(taskId, change, { by: author(), force });
       if (input.playbook && input.playbook !== (before.playbook || 'task')) { const steps = desk.memory.playbook(updated.projectSlug, updated.playbook).steps; updated = desk.localTasks.moveStep(updated.id, steps[0]?.id || '', { by: author(), steps }); }
       const done = applyPlan(updated, plan, me);
-      kick(before.assignee, done.assignee);
       return done; });
   tool('desk_set_task_sources', 'Record where a project keeps its tasks, after asking the person: "local" for Rex Desk tasks, and/or connected tracker names. The agent then lists only those. The main agent can set it for any agent; an agent can set its own.',
     { agent: z.string().optional().describe('Agent name or handle. Omit for yourself.'), sources: z.array(z.string()).min(1) },
@@ -473,7 +482,7 @@ export function createMcp(desk, scope) {
     });
   const myAgent = () => { const run = scope.runId && desk.run(scope.runId), id = run?.roomAgent || run?.specialistId || (run?.role === 'coordinator' && run?.main ? 'main' : ''); if (id === 'main') desk.specialists.ensureMain(); const agent = id && desk.store.get('specialist', id); if (!agent) throw new Error('Only a specialist agent has group chats.'); return agent; };
   tool('desk_rooms', 'List the group chats you are in, with their members and what each member is doing.', {}, () => desk.rooms.roomsOf(myAgent().id).filter(room => { const own = desk.store.get('run', scope.runId)?.roomOf; return !own || room.id === own; }).map(room => ({ roomId: room.id, name: room.name, members: room.members.map(id => { const member = desk.rooms.member(id); return { name: member.name, project: member.project, doing: member.label }; }) })), true);
-  tool('desk_learn', 'Save one short, general lesson after the person corrects you or tells you how they want something done. It is kept on your card and given to you in every later turn, in all your sessions. No secrets.', { lesson: z.string().min(3).max(300) }, input => { requireEnglish(input.lesson, 'the lesson'); return desk.specialists.learn(myAgent().id, input.lesson, 'agent'); });
+  tool('desk_learn', 'Save one short, general lesson after the person corrects you or tells you how they want something done. It is kept on your card and given to you in every later turn, in all your sessions. No secrets.', { lesson: z.string().min(3).max(300), replaces: z.string().max(240).optional().describe('Words from an older lesson this one replaces or merges into; that lesson is removed. Needed once your card holds 30 lessons.') }, input => { requireEnglish(input.lesson, 'the lesson'); return desk.specialists.learn(myAgent().id, input.lesson, 'agent', { replaces: input.replaces }); });
   tool('desk_learn_person', 'Save one lasting thing you learned about the person from how they react, so no agent makes the same mistake with them again. explain: how they want things explained (format, length, level of detail, examples or not, what to always explain, what to skip, language). personality: how they think and work as a person. likes, dislikes, works (how they work), about (facts). Every agent reads it. Short, general, no secrets.', { kind: z.enum(['explain', 'personality', 'likes', 'dislikes', 'works', 'about']), note: z.string().min(3).max(240), lasting: z.boolean().default(false).describe('True only for something that clearly will not change.'), replaces: z.string().max(240).optional().describe('Words from an older note this one replaces; that note is removed.') }, input => { requireEnglish(input.note, 'the note'); return desk.memory.personNote(input.kind, input.note, { lasting: input.lasting, replaces: input.replaces }); });
   tool('desk_report_to_orbit', 'File a Rex Desk bug report or feature request into Orbit (goal RexDesk QA/VOC), the standard format of the rex-report-to-orbit skill. Use it when the person reports a Rex Desk problem or asks for a Rex Desk feature, or when you hit a Rex Desk bug yourself. One problem per call. It searches first: when similar tasks come back, call again with commentOn (same problem) or confirmedNew: true. When Orbit is not connected it returns the steps to guide the person through, one at a time. Never put keys, tokens or passwords in the text or screenshots.',
     { kind: z.enum(['bug', 'feature']), title: z.string().min(3).max(160).describe('Short and specific, without the "Bug:" or "Feature:" prefix, like "Send button does nothing in group chat on phone".'),
@@ -518,12 +527,10 @@ export function createMcp(desk, scope) {
     const target = findAgent(input.agent);
     let giving = findTask(input.task);
     const { me, manager, plan } = planFor(giving, { handTo: [target.id], via: 'assign' });
-    const from = desk.localTasks.laneOf(giving);
     if (giving.local) giving = applyPlan(giving, plan, me);
     const roomId = input.roomId || caller?.roomTurn?.roomId || caller?.roomOf || '';
     const waits = Boolean(giving.local) && mustWait(plan, manager, target.id, giving.id);
     const run = await desk.assignTask({ specialistId: target.id, taskId: giving.id, roomId, instructions: input.instructions || '', giverRunId: caller ? scope.runId : '', wait: waits });
-    if (giving.local) kick(from);
     if (waits) return { state: 'queued', inChat: false, inRoom: false, note: queuedNote(giving, target.id) };
     return { runId: run.runId || run.id, state: run.state || 'working', inChat: Boolean(run.inChat), inRoom: Boolean(run.inRoom), ...(run.note ? { note: run.note } : {}) }; }));
   const laneBy = () => { const id = orderCaller(); return id === 'main' ? 'Rex Agent' : (desk.store.get('specialist', id)?.name || 'a manager'); };
@@ -550,6 +557,12 @@ export function createMcp(desk, scope) {
   tool('desk_clone_kill', 'Shadow Clone: kill one of your clones (or, as a manager, one of an agent of your project). It stops at once and is removed with its chat; what it learned stays. The agent then takes that task over from the step and folder the clone reached, nothing restarted.',
     { task: z.string().min(1).describe('Task number the clone is on.') },
     async input => { const caller = desk.shadow.chatCaller(scope.runId || ''), task = findTask(input.task); const clone = desk.store.list('specialist').find(item => item.shadowOf && item.shadowTask === task.id); if (!clone) throw new Error(`No clone is on #${task.taskNumber}.`); return desk.shadow.kill(clone.id, { by: caller.name, caller }); });
+  tool('desk_tracker_follow', 'Manager agents and Rex Agent only, and only when the person said so (their standing yes): turn on or off, for one project, that the tracker task a card works on (set with tracker on desk_create_task or desk_update_task) follows the card\'s step: In progress while the agent works, In review from the review step. Uses the statuses mapped for the tracker connection.',
+    { project: z.string().min(1).describe('Project slug.'), on: z.boolean() },
+    async input => { const agent = agentOf(); const run = scope.runId ? desk.store.get('run', scope.runId) : null; const main = run?.role === 'coordinator'; if (!main && !(agent?.manager && agent.projectSlug === input.project)) throw new Error('Only a manager of this project or Rex Agent sets this, and only when the person said so.'); const saved = desk.store.get('prefs', 'trackerFollow') || { id: 'trackerFollow', projects: {} }; desk.store.put('prefs', 'trackerFollow', { ...saved, projects: { ...saved.projects, [input.project]: input.on } }); const cards = input.on ? desk.store.list('task').filter(task => task.local && task.tracker && task.step && task.status !== 'done' && task.projectSlug === input.project) : []; for (const card of cards) desk.followTracker(card); return { project: input.project, follows: input.on, cardsNow: cards.map(card => card.taskNumber) }; });
+  tool('desk_clone_say', 'Shadow Clone: send a message to the clone working on a task (yours, or as a manager one of an agent of your project), like the person\'s info it needs. A working clone gets it at its next turn without a restart; a finished one is reopened with it. Says whether it was delivered.',
+    { task: z.string().min(1).describe('Task number the clone is on.'), message: z.string().min(1).max(4000) },
+    async input => { const caller = desk.shadow.chatCaller(scope.runId || ''), task = findTask(input.task); const clone = desk.store.list('specialist').find(item => item.shadowOf && item.shadowTask === task.id); if (!clone) throw new Error(`No clone is on #${task.taskNumber}.`); return desk.shadow.tell(clone.id, input.message, { by: caller.name, caller }); });
   tool('desk_clone_handover', 'Shadow Clone: hand a task to another clone of the same agent (the original or another clone), from the step it reached or from a step you name. Nothing starts again from zero. A manager or Rex Agent only.',
     { task: z.string().min(1), to: z.string().min(1).describe('Agent name, handle or clone id.'), step: z.string().optional().describe('Step id to carry on from; leave out for the step it reached.'), newClone: z.boolean().optional().describe('Hand it to a new clone of that agent (to is the agent), also a task the agent itself holds; it works in the folder and branch of the task.') },
     async input => {
@@ -693,7 +706,7 @@ export function createMcp(desk, scope) {
         const hits = rank(reach.map(item => ({ ...item, server: 'agent-reach' })), input.query, Math.min(4, input.limit || 8));
         if (hits.length) { result.found = [...hits.map(item => ({ use: `agent-reach/${item.name}`, kind: 'tool', description: item.description, input: item.inputSchema })), ...(result.found || [])]; result.searched = `${result.searched}; plus Agent Reach (${reach.length} read-only tools, downloaded on first use after the person says yes)`; }
       }
-      return result;
+      return findView(result);
     }, true);
   tool('desk_run', 'Use one tool or skill found with desk_find. For an MCP tool or a built-in Rex Desk tool, Rex Desk calls it with your input and gives back its answer. For a skill (use "skill:name"), it gives back the skill\'s instructions: follow them.',
     { use: z.string().min(3).max(200).describe('The "use" value from desk_find, like "orbit/tasks.next", "desk_computer" or "skill:brag".'), input: z.record(z.any()).default({}).describe('The tool\'s input, shaped as desk_find showed. Leave empty for a skill.') },
@@ -735,12 +748,11 @@ export function createMcp(desk, scope) {
       const linked = input.taskId ? findTask(input.taskId) : null, worker = findAgent(input.agent);
       if (!linked?.local) return desk.team.delegate(scope.runId, { ...input, deskTaskId: linked ? linked.id : '' });
       const { me, manager, plan } = planFor(linked, { handTo: [worker.id], via: 'team' });
-      const from = desk.localTasks.laneOf(linked), giverId = desk.team.agentOf(scope.runId);
+      const giverId = desk.team.agentOf(scope.runId);
       if (giverId) desk.team.precheck(giverId, worker);
       applyPlan(linked, plan, me);
       const waits = mustWait(plan, manager, worker.id, linked.id);
       const given = await desk.team.delegate(scope.runId, { ...input, deskTaskId: linked.id, waitTurn: waits });
-      kick(from);
       return waits ? { ...given, state: 'queued', note: queuedNote(desk.store.get('task', linked.id), worker.id) } : given;
     }));
   tool('desk_team_answer', 'Answer the question of an agent whose task is in state needs-manager, so it carries on. If only the person can decide, ask them first, then pass their answer on.',

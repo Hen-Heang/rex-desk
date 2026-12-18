@@ -263,3 +263,32 @@ test('a copied agent whose record has no unsure list can still change its model'
   assert.match(updated.model, /sonnet/);
   assert.match(readFileSync(desk.specialists.cardFile(updated), 'utf8'), /Nothing open\./);
 });
+
+test('a lesson saved twice in other words reaches the prompt once, the newer wording kept', () => {
+  const { desk } = setup();
+  const agent = desk.specialists.create({ name: 'Shopkeeper', projectSlug: 'shop' });
+  desk.specialists.learn(agent.id, 'Page clones: do not put page plans or small choices in Needs you; decide yourself or ask the Manager.');
+  desk.specialists.learn(agent.id, 'Page clones: do not put page plans or small choices in Needs you; decide yourself or ask the Manager. Shared changes go as a note.');
+  desk.specialists.learn(agent.id, 'Use pnpm, never npm.');
+  const text = desk.specialists.lessonsText(agent.id);
+  assert.equal((text.match(/Page clones/g) || []).length, 1);
+  assert.match(text, /Shared changes go as a note/);
+  assert.match(text, /Use pnpm/);
+  assert.equal(desk.specialists.get(agent.id).lessons.length, 3, 'the saved lessons are untouched');
+});
+
+test('at 30 lessons a new one is refused with the list, nothing is dropped, and replaces merges it into an older one', () => {
+  const { desk } = setup();
+  const agent = desk.specialists.create({ name: 'Shopkeeper', projectSlug: 'shop' });
+  desk.specialists.learn(agent.id, 'Give times in KST.', 'agent');
+  for (let index = 1; index < 30; index++) desk.specialists.learn(agent.id, `Rule number ${index} from the person.`);
+  assert.throws(() => desk.specialists.learn(agent.id, 'Check GitHub for an open PR first.'), error => /30 lessons/.test(error.message) && /1\. Give times in KST/.test(error.message) && /replaces/.test(error.message));
+  const kept = desk.specialists.get(agent.id).lessons;
+  assert.equal(kept.length, 30); assert.equal(kept[0].text, 'Give times in KST.', 'the oldest rule from the person is still there');
+  assert.throws(() => desk.specialists.learn(agent.id, 'Merged rule.', 'agent', { replaces: 'Rule number' }), /More than one/);
+  assert.throws(() => desk.specialists.learn(agent.id, 'Merged rule.', 'agent', { replaces: 'not in any lesson' }), /No saved lesson/);
+  desk.specialists.learn(agent.id, 'Rules 7: check GitHub for an open PR first.', 'agent', { replaces: 'Rule number 7 ' });
+  const after = desk.specialists.get(agent.id).lessons.map(item => item.text);
+  assert.equal(after.length, 30); assert.ok(after.includes('Give times in KST.')); assert.ok(!after.includes('Rule number 7 from the person.'));
+  assert.ok(after.includes('Rules 7: check GitHub for an open PR first.'));
+});

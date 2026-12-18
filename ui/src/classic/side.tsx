@@ -4,7 +4,7 @@ import { openProfile } from '../features/agents/store';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { create } from 'zustand';
-import { SharedList, collectShared } from '../components/files/shared';
+import { SharedList, collectShared, withChatLinks, type ChatLink } from '../components/files/shared';
 import { Crew, SideEmpty, SideTabs, SubAgents, jumpToSub, saveSideTab, subagentsFromEvents } from '../components/chat/sidebits';
 import { Terminal } from '../components/chat/activity';
 import { api } from '../lib/api';
@@ -19,7 +19,7 @@ import { PinnedList, chatPinsOf, pinClick } from '../components/chat/pins';
 import { WorktreeSide, chatWorktrees } from '../features/pages/worktrees';
 import { Av, RexCore, avatarHtml } from './av';
 import { esc } from '../../../public/html.js';
-import { guardStopped, stateLabel, stateTone } from './rail';
+import { agentTone, guardStopped, stateLabel, stateTone } from './rail';
 import { useClassicOpen } from './open';
 
 // The classic side panel of a chat (public/chat.js personalSide): Profile, Connectors, Team, Worktrees and Terminal tabs,
@@ -190,7 +190,8 @@ export function ClassicSide({ snap, run, agent, events, shells, close }: { snap:
     empty={<SideEmpty icon={<TeamIcon />}>{t`No team work yet. When ${agent.name} hands work to another agent or runs a sub-agent, it shows here.`}</SideEmpty>} /> : null;
 
   const pinChat = `agent:${agent.id}`;
-  const shared = tab === 'profile' ? collectShared(events, agent.name, (snap.artifacts || []).filter((item: any) => item.runId === run.id).map((item: any) => ({ ...item, from: agent.name }))) : null;
+  const chatLinks = useQuery({ queryKey: ['chat-links', run.id, events.length], queryFn: () => api<ChatLink[]>(`/runs/${encodeURIComponent(run.id)}/links`), enabled: tab === 'profile', staleTime: 30_000, placeholderData: (previous, last) => last?.queryKey[1] === run.id ? previous : undefined });
+  const shared = tab === 'profile' ? withChatLinks(collectShared(events, agent.name, (snap.artifacts || []).filter((item: any) => item.runId === run.id).map((item: any) => ({ ...item, from: agent.name }))), chatLinks.data, agent.name) : null;
   const sources = (agent.taskSources || []).map((id: string) => id === 'local' ? t('Rex Desk tasks') : (snap.config?.sources || []).find((source: any) => source.id === id)?.name).filter(Boolean);
   const rooms = (snap.rooms || []).filter((room: any) => (room.members || []).some((member: any) => (member.id || member) === agent.id));
   const ai = aiKey(agent.provider);
@@ -224,13 +225,13 @@ export function ClassicSide({ snap, run, agent, events, shells, close }: { snap:
     {agent.main ? null : <EarlierChats snap={snap} agent={agent} />}
   </span> : null;
   return (
-    <div ref={box} className="md-in">
+    <div ref={box} data-feature="side-panel" className="md-in">
       <SideTabs tabs={tabs} current={tab} onPick={useSideTab.getState().set} close={closeButton} />
       {tab === 'profile' ? (
         <div className="side-body aps">
           <header className="aps-head">
             {agent.main ? <RexCore size="sm" agents={(snap.specialists || []).filter((item: any) => item.kind !== 'main').length} /> : agent.remote ? <Av name={agent.name} agent={agent} size="sm" /> : <button type="button" className="av-edit" onClick={() => void import('../components/avatar-picker').then(module => module.openAvatarPicker(agent))} title={t`Change ${agent.name}'s avatar`} aria-label={t`Change ${agent.name}'s avatar`}><Av name={agent.name} agent={agent} size="sm" /></button>}
-            <div className="aps-who"><h2><button type="button" className="head-name" onClick={() => openProfile(agent.id)} title={t`Open ${agent.name}'s profile`}>{agent.name}</button></h2><p><span className={`dot ${stopped ? 'warn' : stateTone(run) === 'working' ? 'working' : 'good'}`} />{stopped ? t('Stopped') : statusText(agent.status?.label) || stateLabel(run)}{agent.main || !agent.projectSlug ? null : <> · <a href="#" data-open="project" data-id={agent.projectSlug}>{agent.projectSlug}</a></>}</p></div>
+            <div className="aps-who"><h2><button type="button" className="head-name" onClick={() => openProfile(agent.id)} title={t`Open ${agent.name}'s profile`}>{agent.name}</button></h2><p><span className={`dot ${stopped ? 'warn' : agent.status?.state ? agentTone(agent) : stateTone(run) === 'working' ? 'working' : ''}`} />{stopped ? t('Stopped') : statusText(agent.status?.label) || stateLabel(run)}{agent.main || !agent.projectSlug ? null : <> · <a href="#" data-open="project" data-id={agent.projectSlug}>{agent.projectSlug}</a></>}</p></div>
             <button type="button" className="aps-open" data-open="specialist" data-id={agent.id} data-profile="1" title={t('Open the full profile')} aria-label={t('Open the full profile')}>{OPEN_FULL}</button>
           </header>
           {profile}
