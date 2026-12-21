@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useEffect, useRef, useState } from 'react';
+import { GettingBetter } from '../../components/better';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../../lib/api';
 import { t, locale, statusText } from '../../lib/i18n';
@@ -15,6 +16,7 @@ const connectorName = (type: string) => TRACKER_NAMES[type] || type;
 import { loopFindsNothing } from '../../../../public/agent-loop.js';
 import { answerQuestion, duplicateAgent, followAgent, moveAgent, openAgentChat, refresh, removeAgent, toast } from './actions';
 import { NotesSection } from './notes';
+import { ScheduleForm, ruleOfItem, ruleText } from './schedule-form';
 import { useAgentUi, useProfilePop } from './store';
 
 const providerName = (name: string) => name === 'gemini' ? t('Gemini (Antigravity)') : aiName(name);
@@ -29,7 +31,6 @@ function onShift(hours: any, date = new Date()) {
   return at >= start ? days.includes(date.getDay()) : at < end && days.includes((date.getDay() + 6) % 7);
 }
 const dayName = (day: number) => new Date(2024, 0, 7 + day).toLocaleDateString(locale(), { weekday: 'short' });
-const repeatLabel = (item: any) => ({ once: t('Once'), daily: t('Every day'), weekdays: t('Weekdays'), weekly: t`Every ${new Date(2024, 0, 7 + Number(item.day || 0)).toLocaleDateString(locale(), { weekday: 'long' })}` } as Record<string, string>)[item.repeat] || '';
 
 const Row = ({ label, sub = '', extra = '', children }: { label: React.ReactNode; sub?: React.ReactNode; extra?: string; children?: React.ReactNode }) => (
   <div className={`agp-r${extra}`}><div className="agp-rl"><span>{label}</span>{sub ? <small>{sub}</small> : null}</div><div className="agp-rc">{children}</div></div>
@@ -44,6 +45,7 @@ const Toggle = ({ on, label, change, disabled = false }: { on: boolean; label: s
 );
 const X = <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" /></svg>;
 const BIN = <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" /></svg>;
+const PEN = <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4" /></svg>;
 const CHECK = <svg className="wh-check" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>;
 
 const run = async (job: () => Promise<unknown>) => { try { await job(); } catch (error) { toast((error as Error).message, true); } };
@@ -73,23 +75,39 @@ function WhereRows({ agent, snap }: { agent: any; snap: any }) {
   </>;
 }
 
+// What reaches the agent next, what it watches and what waits for the person: refreshed while open, so it reads as live.
+function AlwaysOn({ agent }: { agent: any }) {
+  const view = useQuery({ queryKey: ['always-on', agent.id], queryFn: () => api<any>(`/specialists/${agent.id}/always-on`), refetchInterval: 15_000 });
+  const data = view.data, inbox: any[] = data?.inbox || [], waits: any[] = data?.waits || [], approvals: any[] = data?.approvals || [];
+  const until = (at: string) => new Date(at).toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit' });
+  const idle = data?.idle, mins = idle ? Math.max(0, Math.round((Date.parse(idle.nextAt) - Date.now()) / 60000)) : 0;
+  const idleSub = !idle ? '' : !idle.on ? t('Off') : idle.offDuty ? t`Off duty until ${agent.loop?.hours?.start || '08:00'}` : [mins <= 0 ? t('Checking soon') : t`Next check in ${mins >= 60 ? `${Math.round(mins / 60)} h` : t`${mins} min`}`, idle.pick ? t`Will pick up: ${idle.pick}` : idle.waitingOnYou ? t('Waits on you in Needs you') : t('Nothing open')].join(' · ');
+  return (
+    <Group title={t('Always on')} note={t`What arrives while ${agent.name} is busy or away waits here and reaches it next, in the order it came.`}>
+      {idle ? <Row label={t('Pick up unfinished work')} sub={<span className="agp-wrap">{idleSub}</span>}><Toggle on={idle.on} label={t('Pick up unfinished work')} change={on => run(async () => { await put(agent, { loop: { idle: on } }); await view.refetch(); })} /></Row> : null}
+      {view.isError ? <Row label={t('Could not load this.')} /> : !data ? <Row label={t('Loading…')} /> : !inbox.length && !waits.length && !approvals.length ? <Row label={t('Nothing waiting')} sub={t`Everything that came in has reached ${agent.name}.`} /> : null}
+      {inbox.map((item, index) => <Row key={`in-${item.runId}-${index}`} label={<span className="agp-wrap">{item.text}</span>} sub={t('Reaches it next')} />)}
+      {waits.map(item => <Row key={`wait-${item.runId}-${item.on}`} label={t`Watching ${item.on}`} sub={item.note ? `${item.note} · ${t`Until ${until(item.until)}`}` : t`Until ${until(item.until)}`} />)}
+      {approvals.map(item => <Row key={item.id} label={<span className="agp-wrap">{item.title}</span>} sub={t('Waiting for your answer in Needs you')} />)}
+    </Group>
+  );
+}
+
+const HELD: Record<string, () => string> = { hours: () => t('Waiting for work hours'), limit: () => t('Waiting for the usage limit to reset'), busy: () => t('Waiting until the agent is free') };
+
 function Schedules({ agent, snap }: { agent: any; snap: any }) {
-  const items = (snap.schedules || []).filter((item: any) => item.agentId === agent.id);
+  const items = (snap.schedules || []).filter((item: any) => item.agentId === agent.id), [editing, setEditing] = useState('');
   const when = (item: any) => item.on && item.nextAt ? t`Next ${new Date(item.nextAt).toLocaleString(locale(), { weekday: 'short', hour: '2-digit', minute: '2-digit' })}` : item.lastAt ? t('Sent') : t('Paused');
-  const add = (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault(); const form = event.currentTarget, data = Object.fromEntries(new FormData(form));
-    void run(async () => { await api(`/specialists/${agent.id}/schedules`, { method: 'POST', data }); form.reset(); toast(t('Scheduled.')); await refresh(); });
-  };
   return (
     <Group title={t('Scheduled messages')} note={t`Rex Desk sends these to ${agent.name} at the time you set, as if you typed them.`}>
-      {items.map((item: any) => (
-        <Row key={item.id} extra={item.on ? ' agp-sched' : ' agp-sched off'} label={<span className="agp-wrap">{item.text}</span>} sub={`${item.time} · ${repeatLabel(item)} · ${when(item)}${item.error ? ` · ${item.error}` : ''}`}>
+      {items.map((item: any) => editing === item.id ? <Block key={item.id}><ScheduleForm agent={agent} item={item} done={() => setEditing('')} /></Block> : (
+        <Row key={item.id} extra={item.on ? ' agp-sched' : ' agp-sched off'} label={<span className="agp-wrap">{item.text}</span>} sub={`${ruleText(ruleOfItem(item))} · ${when(item)}${item.setBy ? ` · ${t`Set by ${item.setBy.name || t('another agent')}`}` : ''}${item.on && item.held ? ` · ${HELD[item.held]?.() || ''}` : ''}${item.missed ? ` · ${t`Rex Desk was closed at ${new Date(item.missed).toLocaleString(locale(), { weekday: 'short', hour: '2-digit', minute: '2-digit' })}; sent when it opened`}` : ''}${item.error ? ` · ${item.error}` : ''}`}>
           {item.repeat === 'once' && !item.on ? null : <Toggle on={item.on} label={t('On')} change={on => run(async () => { await api(`/schedules/${item.id}`, { method: 'PUT', data: { on } }); await refresh(); })} />}
+          <button type="button" className="icon-btn agp-x" title={t('Edit')} aria-label={t('Edit')} onClick={() => setEditing(item.id)}>{PEN}</button>
           <button type="button" className="icon-btn agp-x" title={t('Delete')} aria-label={t('Delete')} onClick={() => void run(async () => { await api(`/schedules/${item.id}`, { method: 'DELETE' }); toast(t('Deleted.')); await refresh(); })}>{BIN}</button>
         </Row>
       ))}
-      <Block><form className="agp-form" onSubmit={add}><textarea className="agp-text" name="text" rows={2} maxLength={4000} required aria-label={t('Message')} placeholder={t('For example: check new tasks and tell me what needs me.')} />
-        <div className="agp-formrow"><input type="time" name="time" defaultValue="09:00" required aria-label={t('Time')} /><select name="repeat" aria-label={t('How often')} defaultValue="weekdays"><option value="once">{t('Once')}</option><option value="daily">{t('Every day')}</option><option value="weekdays">{t('Weekdays')}</option><option value="weekly">{t('Every week')}</option></select><span className="agp-grow" /><button className="btn small primary">{t('Add')}</button></div></form></Block>
+      {editing ? null : <Block><ScheduleForm agent={agent} /></Block>}
     </Group>
   );
 }
@@ -202,6 +220,7 @@ function Work({ agent, snap, loop, options, chosen }: { agent: any; snap: any; l
         <Row label={t('Days')}><div className="agp-seg agp-days" role="group" aria-label={t('Work days')}>{[1, 2, 3, 4, 5, 6, 0].map(day => <label key={day}><input type="checkbox" checked={hours.days.includes(day)} onChange={event => void saveHours({ days: event.target.checked ? [...hours.days, day] : hours.days.filter((item: number) => item !== day) })} /><span>{dayName(day)}</span></label>)}</div></Row>
       </> : null}
     </Group>
+    <AlwaysOn agent={agent} />
     <Schedules agent={agent} snap={snap} />
   </>;
 }
@@ -272,17 +291,17 @@ function AgentProfile({ agent, snap }: { agent: any; snap: any }) {
   const { tab, setTab } = useAgentUi();
   const loop = { on: true, every: 60, prompt: '', ...(agent.loop || {}) };
   const chosen = new Set<string>(agent.taskSources || []), options: string[][] = [['local', t('Rex Desk tasks'), t('Kept here, made by you or the agents')], ...(snap.config?.sources || []).map((source: any) => [source.id, source.name, t`${connectorName(source.type)} tasks`])];
-  const tabId = ['about', 'notes', 'work', 'setup'].includes(tab) ? tab : 'about';
+  const tabId = ['about', 'notes', 'work', 'better', 'setup'].includes(tab) ? tab : 'about';
   const fact = (label: string, value: React.ReactNode) => <div className="agp-fact" key={label}><span>{label}</span><b>{value}</b></div>;
   return (
       <div data-feature="agent-page" className="page ag agp" data-agent={agent.id}>
         <Head agent={agent} loop={loop} />
-        <nav className="agp-tabs" role="tablist" aria-label={t('Profile sections')}>{[['about', t('Profile')], ['notes', t('Soul and memory')], ['work', t('Work')], ['setup', t('Setup')]].map(([key, label]) => (
+        <nav className="agp-tabs" role="tablist" aria-label={t('Profile sections')}>{[['about', t('Profile')], ['notes', t('Soul and memory')], ['work', t('Work')], ['better', t('Getting better')], ['setup', t('Setup')]].map(([key, label]) => (
           <button key={key} type="button" role="tab" aria-selected={tabId === key} className={tabId === key ? 'on' : ''} onClick={() => setTab(key)}>{label}{key === 'work' && loop.on ? <span className="agp-live" title={t('Own loop is on')} /> : null}</button>
         ))}</nav>
         <div className="agp-cols">
           <div className="agp-body" role="tabpanel">
-            {tabId === 'notes' ? <NotesSection agent={agent} /> : tabId === 'work' ? <Work agent={agent} snap={snap} loop={loop} options={options} chosen={chosen} /> : tabId === 'setup' ? <Setup agent={agent} snap={snap} /> : <About agent={agent} />}
+            {tabId === 'notes' ? <NotesSection agent={agent} /> : tabId === 'work' ? <Work agent={agent} snap={snap} loop={loop} options={options} chosen={chosen} /> : tabId === 'setup' ? <Setup agent={agent} snap={snap} /> : tabId === 'better' ? <GettingBetter agent={agent.id} /> : <About agent={agent} />}
           </div>
           <aside className="agp-aside"><section className="agp-grp"><h2 className="agp-gh">{t('Where and how it works')}</h2><div className="agp-list agp-facts">
             {fact(t('Where it works'), agent.pinned || agent.follows === false ? t('Stays here') : t('Follows you'))}

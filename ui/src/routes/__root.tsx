@@ -10,6 +10,7 @@ import { t } from '../lib/i18n';
 import { useSnapshot } from '../lib/query';
 import { bootMarkup } from '../lib/boot';
 import { useUi } from '../lib/ui-store';
+import { useTaskUi } from '../lib/task-store';
 import '../lib/downloads';
 import { Rail } from '../classic/rail';
 import { usePaneKeys, usePanes } from '../classic/panes';
@@ -25,7 +26,7 @@ import { SyncNote, UpdateCard } from '../components/update';
 import { NoticesHost, toggleNotices } from '../components/notices';
 import { TopPin } from '../components/chat/head';
 import { SolidSlider } from '../components/solid-slider';
-import { bringBack, chatKey, chatName, detach, detachedHere, mainRunOf, seeThroughWorks, solidKey, useDetached } from '../lib/detach';
+import { bringBack, chatKey, chatName, detach, detachedHere, homePath, leavesChat, mainRunOf, openInMain, seeThroughWorks, solidKey, useDetached } from '../lib/detach';
 import { dragOnMove } from '../lib/drag';
 
 export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()({
@@ -84,6 +85,12 @@ function SignedIn({ children, path }: { path: string; children?: React.ReactNode
   const first = useRef(true);
   useEffect(() => { if (first.current) { first.current = false; return; } document.querySelector('.chat-shell')?.classList.remove('show-rail'); }, [path]);
   const away = !detachedHere && chat && detached.has(chat);
+  // Anything that still navigates this chat window away (a key, the palette, code) goes to the main window, and this one stays on its chat.
+  useEffect(() => {
+    if (!leavesChat(path)) return;
+    const ask = useTaskUi.getState();
+    openInMain(path === '/inbox' && ask.nyOpen && ask.picked ? `${path}?id=${encodeURIComponent(ask.picked)}` : path); location.replace(`#${homePath}`);
+  }, [path]);
   return (
     <>
       {detachedHere ? <DetachedFrame chat={chat} /> : <><WinBar /><RailEdge /></>}

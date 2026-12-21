@@ -4,6 +4,7 @@ import { modelName, thisComputer } from './store.js';
 import { modelList, effortsFor } from './choices.js';
 import { redactText } from './memory.js';
 import { brainOf } from './shadow-clone.js';
+import { loosensSafety, SAFETY_REFUSED } from './improve.js';
 import { mkdirSync, renameSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { findProjectLogo } from './project-logo.js';
@@ -13,7 +14,7 @@ export const SKILLS = path.join(path.dirname(fileURLToPath(import.meta.url)), '.
 const skillFile = name => path.join(SKILLS, name, 'SKILL.md');
 export const EXPLAIN_RENDER = `"${process.execPath}" "${path.join(SKILLS, 'rex-code-explainer', 'scripts', 'render.mjs')}"`;
 export const LOOP_EVERY = [15, 30, 60, 120, 240, 1440];
-const LOOP_DEFAULT = { on: true, every: 60, prompt: '', hours: { on: false, start: '08:00', end: '17:00', days: [1, 2, 3, 4, 5] } };
+const LOOP_DEFAULT = { on: true, idle: true, every: 60, prompt: '', hours: { on: false, start: '08:00', end: '17:00', days: [1, 2, 3, 4, 5] } };
 const clock = (value, fallback) => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(value || '')) ? String(value) : fallback;
 export const cleanHours = (hours = {}) => ({ on: Boolean(hours.on), start: clock(hours.start, '08:00'), end: clock(hours.end, '17:00'),
   days: [...new Set((Array.isArray(hours.days) ? hours.days : [1, 2, 3, 4, 5]).map(Number).filter(day => Number.isInteger(day) && day >= 0 && day <= 6))].sort() });
@@ -25,7 +26,7 @@ export function inHours(hours, date = new Date()) {
   if (start < end) return hours.days.includes(date.getDay()) && at >= start && at < end;
   return at >= start ? hours.days.includes(date.getDay()) : at < end && hours.days.includes((date.getDay() + 6) % 7);
 }
-const cleanLoop = loop => ({ ...(loop.hours !== undefined ? { hours: cleanHours(loop.hours) } : {}), ...(loop.on !== undefined ? { on: Boolean(loop.on) } : {}), ...(loop.every !== undefined ? { every: LOOP_EVERY.includes(Number(loop.every)) ? Number(loop.every) : 60 } : {}), ...(loop.prompt !== undefined ? { prompt: String(loop.prompt || '').slice(0, 2000) } : {}) });
+const cleanLoop = loop => ({ ...(loop.hours !== undefined ? { hours: cleanHours(loop.hours) } : {}), ...(loop.on !== undefined ? { on: Boolean(loop.on) } : {}), ...(loop.idle !== undefined ? { idle: Boolean(loop.idle) } : {}), ...(loop.every !== undefined ? { every: LOOP_EVERY.includes(Number(loop.every)) ? Number(loop.every) : 60 } : {}), ...(loop.prompt !== undefined ? { prompt: String(loop.prompt || '').slice(0, 2000) } : {}) });
 export const LEAN_RULE = 'Work lean: do only what was asked, no extra features. Prove a fix with a programmatic test and run only the tests it affects; no long manual click-through (one visual check at the end, only for a UI change). Keep the task status and step up to date. Report in 2 or 3 plain lines.';
 export const HANDOFF_RULE = 'Every task you hand to another agent states: the one goal, what done looks like (the test that proves it), what is out of scope, and a report back in 2 or 3 plain lines.';
 export const REPORT_RULE = `When the person reports a problem with Rex Desk or asks for a Rex Desk feature, or you hit a Rex Desk bug yourself, file it in Orbit with desk_report_to_orbit, in the format of the rex-report-to-orbit skill (${skillFile('rex-report-to-orbit')}). If Orbit is not connected, it tells you the steps to guide the person through, one at a time.`;
@@ -90,6 +91,11 @@ export class Specialists {
     if (provider !== 'claude' && !list.length) return text;
     if (strict) throw new Error('Choose a model from the list.');
     return '';
+  }
+  // The model the person asked for that the account does not offer yet; null forgets it, undefined leaves it.
+  want(id, wanted) {
+    if (wanted === undefined) return; const item = this.get(id), { wantModel, ...rest } = item;
+    this.store.put('specialist', id, wanted ? { ...rest, wantModel: { provider: wanted.provider, name: String(wanted.name).slice(0, 80) } } : rest);
   }
   normalizeModels() {
     for (const agent of this.store.list('specialist')) {
@@ -169,6 +175,7 @@ export class Specialists {
     const selectedProvider = aiProvider(provider || item.provider || 'claude');
     const updated = { ...item, provider: selectedProvider, ...(selectedProvider !== item.provider ? { model: '', profile: '' } : {}), ...(rules !== undefined ? { rules: String(rules).slice(0, 4000) } : {}), ...(unsure !== undefined ? { unsure: [].concat(unsure).map(text => String(text).trim().slice(0, 300)).filter(Boolean).slice(0, 12) } : {}),
       ...(model !== undefined ? { model: this.cleanModel(model, { strict: true, provider: selectedProvider }) } : {}), ...(effort !== undefined ? { effort: this.cleanEffort(effort, selectedProvider) } : {}), ...(taskSources !== undefined ? { taskSources: this.cleanSources(taskSources) } : {}), ...(profile !== undefined ? { profile: String(profile || '').slice(0, 500) } : {}), ...(loop !== undefined ? { loop: { ...this.loopOf(item), ...cleanLoop(loop) } } : {}), ...(cover !== undefined ? { cover: this.cleanCover(cover) } : {}), ...(avatar !== undefined ? { avatar: this.cleanAvatar(avatar) || this.nextAvatar(id) } : {}), updatedAt: now() };
+    if (model !== undefined) delete updated.wantModel;
     this.store.put('specialist', id, updated); this.writeCard(updated);
     if ((updated.model || '') !== (item.model || '') || updated.provider !== item.provider) this.syncRuns(updated);
     for (const clone of this.store.list('specialist').filter(other => other.shadowOf === id)) {
@@ -189,7 +196,18 @@ export class Specialists {
     const item = this.get(id), { name: clean, slug } = this.checkName(name, id);
     if (slug !== item.slug) rmSync(this.cardFile(item), { force: true });
     const updated = { ...item, name: clean, slug, updatedAt: now() };
-    this.store.put('specialist', id, updated); this.writeCard(updated); return updated;
+    this.store.put('specialist', id, updated); this.writeCard(updated);
+    if (clean !== item.name) this.renameInQuestions(item.name, clean, item.createdAt);
+    return updated;
+  }
+  // A question still waiting in Needs you that names the agent by its old name reads with the new one (only questions asked since the agent was made).
+  // Approvals stay as they are: what the person approves must be exactly what was asked.
+  renameInQuestions(before, after, since = '') {
+    const old = new RegExp(`\\b${before.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g'), swap = value => typeof value === 'string' ? value.replace(old, after) : Array.isArray(value) ? value.map(swap) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, swap(inner)])) : value;
+    for (const item of this.store.list('interaction').filter(entry => entry.state === 'pending' && entry.kind === 'question' && String(entry.createdAt || '') >= String(since || ''))) {
+      const renamed = { title: swap(item.title), request: swap(item.request) };
+      if (JSON.stringify(renamed) !== JSON.stringify({ title: item.title, request: item.request })) this.store.put('interaction', item.id, { ...item, ...renamed });
+    }
   }
   duplicate(id, name) {
     const item = this.get(id);
@@ -223,7 +241,7 @@ export class Specialists {
   status(agent, { questions = true } = {}) {
     if (this.desk.peers?.isRemote(agent)) return this.desk.peers.statusOf(agent);
     const main = agent.kind === 'main', runs = this.store.list('run').filter(run => main ? run.role === 'coordinator' && (run.main ? run.computer === thisComputer() : run.roomAgent === 'main') : run.specialistId === agent.id || run.roomAgent === agent.id);
-    const asking = questions ? new Set(this.store.list('interaction').filter(item => item.state === 'pending').map(item => item.runId)) : null;
+    const asking = questions ? new Set(this.store.list('interaction').filter(item => item.state === 'pending' && !item.heldBy).map(item => item.runId)) : null;
     const waits = run => asking ? asking.has(run.id) : run.state === 'waiting';
     const asked = asking && runs.filter(waits).sort((left, right) => String(right.updatedAt || right.createdAt).localeCompare(String(left.updatedAt || left.createdAt)))[0];
     if (asked) return { state: 'waiting', label: 'Needs you', runId: asked.id, ...(asked.role === 'worker' && asked.taskId ? { taskId: asked.taskId } : {}) };
@@ -253,6 +271,7 @@ export class Specialists {
     if (agentId === 'main') this.ensureMain();
     const agent = this.get(agentId), lesson = redactText(String(text || '').replace(/\s+/g, ' ').trim()).slice(0, 300);
     if (!lesson) throw new Error('Write the lesson first.');
+    if (/^(trial|review|self)\b/.test(String(by)) && loosensSafety(lesson)) throw new Error(SAFETY_REFUSED);
     let lessons = (agent.lessons || []).filter(item => item.text.toLowerCase() !== lesson.toLowerCase());
     const old = String(replaces || '').replace(/\s+/g, ' ').trim().toLowerCase();
     if (old) {
@@ -312,10 +331,10 @@ export class Specialists {
       : `an agent the person made for this: ${agent.purpose}. You are not tied to a code project${folder ? `; you work in the folder ${folder}` : '; you work in your own folder'}. Do what you are for, whatever kind of work it is (writing, research, study, planning, numbers, anything), with the tools you have`;
     return [`You are ${agent.name}, ${who}. You keep one conversation of your own, and you take part in the person's group chats when you are mentioned. Your name is ${agent.name} and nothing else: other names you read in notes, memory, workflow rules or handoffs (like "(2026-11-12, SomeName)") belong to other agents, never to you.`,
       agent.purpose && agent.projectSlug ? `What the project is for: ${agent.purpose}` : '', agent.rules ? `Rules from the person:\n${agent.rules}` : '', agent.unsure?.length ? `Still unsure about: ${agent.unsure.join('; ')}` : '', this.tasksText(agent),
-      this.memory.chatStyle(), this.memory.personBrief(), this.lessonsText(agent.id), this.desk.notes?.contextText(agent.id) || '', NOTICE_RULE, this.memory.secondBrainPointer(),
+      this.memory.chatStyle(), this.memory.personBrief(), ...(this.desk.linkedOn?.() ? [this.desk.memoryStart(agent.id)] : [this.lessonsText(agent.id), this.desk.notes?.contextText(agent.id) || '']), NOTICE_RULE, this.memory.secondBrainPointer(),
       LEARN_RULE,
       EVIDENCE_RULE, this.explainText(agent),
-      this.memory.workflowText(agent.projectSlug), WORKFLOW_RULE,
+      this.desk.linkedOn?.() ? '' : this.memory.workflowText(agent.projectSlug), WORKFLOW_RULE,
       `${agent.projectSlug ? `Read your project's memory first: desk_memory("${agent.projectSlug}"). You work in this project the way the person asks: read it, answer, change it, test it and send it out.` : 'You work the way the person asks.'} Always call a task by its English name. Do what the person asks; when widening the scope (sub-tasks, related tasks, other projects) is not clearly what they want, ask first. Use desk_rooms and desk_room_history to read any group chat you are in.`].filter(Boolean).join('\n');
   }
   writeCard(item) {

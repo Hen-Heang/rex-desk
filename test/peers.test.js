@@ -593,7 +593,9 @@ test('messages from the other computer while the agent is mid-turn all reach it,
   a.desk.store.put('run', runId, { ...a.desk.store.get('run', runId), state: 'finished' });
   const copy = b.desk.peers.chatCopy(runId);
   for (const text of ['first late message', 'second late message', 'third late message']) await b.desk.peers.chatAction(copy, 'resume', { prompt: text });
-  // They arrive together, as after a sync that was cut off (ids are random, so arrival order is not send order).
+  // They arrive together, as after a sync that was cut off (ids are random, so arrival order is not send order), and were sent within one millisecond.
+  const sameMoment = new Date().toISOString();
+  for (const item of b.desk.store.list('peercmd')) b.desk.store.put('peercmd', item.id, { ...item, at: sameMoment });
   carry(b, a, ['peercmd']);
   await waitFor(() => a.desk.store.list('peercmd').every(item => item.done));
   assert.deepEqual(a.desk.store.list('peercmd').map(item => item.error).filter(Boolean), [], 'no message failed to deliver');
@@ -623,4 +625,59 @@ test('a message whose shared row was uploaded late, behind the read cursor, is s
   await waitFor(() => a.desk.store.list('peercmd').every(item => item.done));
   assert.equal(await a.desk.peers.sweepCommands(), 0, 'a delivered message is not delivered twice');
   assert.ok(asked[1] > asked[0], 'after the first look, later looks reach back only a few hours');
+});
+
+test('a computer that does not hold an agent sends its message home instead of making a chat there, and a home that got pointed at a missing chat finds the agent\'s real chat (manager unreachable, 12-18)', async () => {
+  const { a, b } = computers();
+  const dara = a.desk.specialists.create({ name: 'Dara', projectSlug: 'shop' });
+  await a.desk.specialistTurn(dara.id, { prompt: 'Introduce yourself.' });
+  const runId = a.desk.store.get('specialist', dara.id).runId;
+  await waitFor(() => !['starting', 'running'].includes(a.desk.store.get('run', runId).state));
+  const carry = (from, to, kinds) => to.desk.peers.applyAll(kinds.flatMap(kind => from.desk.store.list(kind).map(value => ({ kind, id: value.id, value }))));
+  carry(a, b, ['specialist']);
+  const sent = await b.desk.specialistTurn(dara.id, { prompt: 'From the other computer.' });
+  assert.equal(sent.queued, true, 'sent home');
+  assert.equal(b.desk.store.get('specialist', dara.id).runId, runId, 'no chat made where the agent does not live');
+  assert.equal(b.desk.store.list('run').filter(run => run.specialistId === dara.id).length, 0);
+  // What happened on 12-18: the agent's record came back pointing at a chat its home never had, and messages bounced.
+  a.desk.store.put('specialist', dara.id, { ...a.desk.store.get('specialist', dara.id), runId: 'made-elsewhere' });
+  b.desk.store.put('peercmd', 'lost-1', { id: 'lost-1', target: a.desk.peers.self.id, node: b.desk.peers.self.id, action: 'chat-say', runId: '', agentId: dara.id, input: { text: 'hey' }, at: new Date().toISOString(), done: false });
+  carry(b, a, ['peercmd']);
+  await waitFor(() => a.desk.store.get('peercmd', 'lost-1')?.done);
+  assert.ok(!a.desk.store.get('peercmd', 'lost-1').error, 'delivered, not refused');
+  await waitFor(() => a.turns.some(turn => /hey/.test(turn.prompt)));
+  assert.equal(a.desk.store.get('specialist', dara.id).runId, runId, 'pointed back at its real chat');
+});
+
+test('a message to an agent by hand from the other computer (desk_agent_say) or over A2A joins its open chat: same chat, one more message, still the chat in the list (Orbit 1e4449f4)', async () => {
+  const { createMcp } = await import('../src/mcp.js');
+  const { handleA2aRpc } = await import('../src/a2a.js');
+  const { a, b } = computers();
+  const dara = a.desk.specialists.create({ name: 'Dara', projectSlug: 'shop' });
+  await a.desk.specialistTurn(dara.id, { prompt: 'Introduce yourself.' });
+  const runId = a.desk.store.get('specialist', dara.id).runId;
+  await waitFor(() => !['starting', 'running', 'queued'].includes(a.desk.store.get('run', runId).state));
+  const carry = (from, to, kinds) => to.desk.peers.applyAll(kinds.flatMap(kind => from.desk.store.list(kind).map(value => ({ kind, id: value.id, value }))));
+  const heard = () => a.turns.filter(turn => turn.run.id === runId).length;
+  carry(a, b, ['specialist']);
+  const before = heard();
+  const say = createMcp(b.desk, { role: 'coordinator', runId: '' })._registeredTools.desk_agent_say.handler;
+  await say({ agent: 'Dara', text: 'Rex Agent here: how is the shop?' }, {});
+  assert.equal(b.desk.store.list('run').filter(run => run.specialistId === dara.id).length, 0, 'the other computer made no chat for her');
+  carry(b, a, ['peercmd', 'specialist']);
+  await waitFor(() => a.desk.store.list('peercmd').every(item => item.done));
+  await waitFor(() => a.turns.some(turn => /how is the shop/.test(turn.prompt)));
+  await waitFor(() => !a.desk.live.has(runId));
+  assert.equal(a.desk.store.get('specialist', dara.id).runId, runId, 'the same chat');
+  assert.equal(heard(), before + 1, 'one more message in it');
+  assert.equal(a.desk.store.list('run').filter(run => run.specialistId === dara.id && !run.roomAgent).length, 1, 'no second chat');
+
+  a.desk.net.judge = async () => ({ verdict: 'safe' });
+  const next = heard();
+  const reply = await handleA2aRpc(a.desk, { jsonrpc: '2.0', id: 1, method: 'message/send', params: { message: { kind: 'message', role: 'user', messageId: 'm1', parts: [{ kind: 'text', text: 'Is the cart fixed?' }] }, metadata: { skillId: dara.id, from: 'Shop bot' }, configuration: { blocking: false } } });
+  assert.ok(!reply.error, JSON.stringify(reply.error));
+  await waitFor(() => a.turns.some(turn => /Is the cart fixed\?/.test(turn.prompt)));
+  await waitFor(() => !a.desk.live.has(runId));
+  assert.equal(a.desk.store.get('specialist', dara.id).runId, runId, 'A2A kept the same chat');
+  assert.equal(heard(), next + 1);
 });

@@ -109,7 +109,7 @@ import { scanRoots } from './placement.js';
 import { tursoSignIn, provisionDatabase } from './turso-setup.js';
 import { followDataMove, followMemoryMove, planDataMove, moveMedia, folderStatus, memoryFolder } from './folders.js';
 import { readdirSync } from 'node:fs';
-import { knowledgeGraph } from './knowledge.js';
+import { knowledgeGraph, memoryGraph } from './knowledge.js';
 import { BackoffPoll } from './poll-backoff.js';
 import { FeatureFlags } from './feature-flags.js';
 import { officialBuild } from './build-info.js';
@@ -389,9 +389,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     desk.mcpUrl = `${address}/mcp`; desk.reattachHosts(); desk.projectRules.watch(); void desk.findPullRequests();
     try { desk.splitJoinedReviews(); } catch (error) { store.event('', 'error', { message: `Splitting joined reviews: ${error.message}` }); }
     void desk.resumeInterrupted(); desk.reports.start(); desk.notifier.start(); void desk.fillEnglishNames(); desk.memory.ensure(); desk.rooms.cleanup(); desk.specialists.normalizeModels(); desk.specialists.ensureMain();
-    if (!process.env.NODE_TEST_CONTEXT) void desk.refreshModels().catch(error => store.event('', 'models-error', { message: error.message }));
-    if (!process.env.NODE_TEST_CONTEXT && store.config().provider !== 'gemini') void desk.refreshModels({ provider: 'gemini' }).catch(() => {});
-    if (!process.env.NODE_TEST_CONTEXT && store.config().provider !== 'openrouter' && desk.agents.openrouterKey()) void desk.refreshModels({ provider: 'openrouter' }).catch(() => {});
+    if (!process.env.NODE_TEST_CONTEXT) void desk.refreshAllModels().catch(error => store.event('', 'models-error', { message: error.message }));
     if (!process.env.NODE_TEST_CONTEXT) void desk.localAi.status().catch(() => {});
   }
   async function closeSession({ forget = false } = {}) {
@@ -1329,6 +1327,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
           if (action === 'stop') { const stopped = await desk.stop(runId); const agentId = store.get('run', runId)?.specialistId; if (agentId && !desk.shadow.isClone(agentId) && desk.shadow.clonesOf(agentId).length) await desk.shadow.stopAll({ agentId, by: 'you' }); return json(response, 200, stopped); }
           // /clone typed by the person in an agent's chat is their own command: it runs here, never as text for the agent.
           const typed = String(action === 'say' ? input.text || '' : action === 'resume' ? input.prompt || '' : '').trim();
+          if (typed && ['say', 'resume'].includes(action)) desk.babysit?.personTyped(runId);
           if (/^\/clone(\s|$)/i.test(typed)) { store.event(runId, 'human-message', { text: typed, via: 'rex' }, true); let said; try { said = (await desk.shadow.command(runId, typed)).said; } catch (error) { said = error.message; } store.event(runId, 'message', { message: said }, true); return json(response, 200, { command: true, said }); }
           if (action === 'app') return json(response, 200, await desk.continueInApp(runId, input.on !== false));
           if (action === 'voice') {
@@ -1410,12 +1409,14 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       }
       const scheduleMatch = url.pathname.match(/^\/api\/schedules\/([^/]+)$/);
       if (scheduleMatch && request.method === 'DELETE') return json(response, 200, desk.schedules.remove(scheduleMatch[1]));
-      if (scheduleMatch && request.method === 'PUT') return json(response, 200, desk.schedules.toggle(scheduleMatch[1], (await body(request)).on));
-      const specialistMatch = url.pathname.match(/^\/api\/specialists\/([^/]+)(?:\/(rename|duplicate|assign|say|loop|move|follow|chat-pick|take-run|schedules|manager))?$/);
+      if (scheduleMatch && request.method === 'PUT') { const input = await body(request); return json(response, 200, 'on' in input && Object.keys(input).every(key => key === 'on' || key === 'by') ? desk.schedules.toggle(scheduleMatch[1], input.on, input.by) : desk.schedules.update(scheduleMatch[1], input)); }
+      const specialistMatch = url.pathname.match(/^\/api\/specialists\/([^/]+)(?:\/(rename|duplicate|assign|say|loop|move|follow|chat-pick|take-run|schedules|manager|always-on))?$/);
       if (specialistMatch) {
         const [, specialistId, part] = specialistMatch;
         let remoteAgent = store.get('specialist', specialistId);
-        if (request.method === 'POST' && part === 'schedules') return json(response, 200, desk.schedules.create(specialistId, await body(request)));
+        if (request.method === 'GET' && part === 'schedules') return json(response, 200, desk.schedules.list(specialistId));
+        if (request.method === 'POST' && part === 'schedules') return json(response, 200, desk.schedules.createHere(specialistId, await body(request)));
+        if (request.method === 'GET' && part === 'always-on') return json(response, 200, desk.alwaysOn(specialistId));
         if (request.method === 'POST' && part === 'take-run') return json(response, 200, desk.specialists.moveToChat(String((await body(request)).runId || ''), specialistId));
         if (request.method === 'POST' && part === 'chat-pick') { const input = await body(request); return json(response, 200, desk.chatSplits.pick(specialistId, String(input.node || ''))); }
         // A dashboard route needing the window's sign-in; no agent tool calls it.
@@ -1510,6 +1511,16 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       if (url.pathname === '/api/workflow' && request.method === 'GET') return json(response, 200, { text: desk.memory.workflow(url.searchParams.get('project') || '') });
       // Only the person's dashboard reaches this; no agent tool does.
       if (url.pathname === '/api/shadow/clone' && request.method === 'POST') { const input = await body(request); return json(response, 200, await desk.shadow.startMany(String(input.agent || ''), [].concat(input.tasks || []).map(String).slice(0, 10), { by: 'you' })); }
+      if (url.pathname === '/api/improve' && request.method === 'GET') return json(response, 200, desk.improve.view(String(url.searchParams.get('agent') || '')));
+      if (url.pathname === '/api/babysit/dashboard' && request.method === 'GET') return json(response, 200, desk.babysit.dashboard());
+      if (url.pathname === '/api/babysit' && request.method === 'GET') { const sitter = String(url.searchParams.get('sitter') || ''); return json(response, 200, url.searchParams.has('candidates') ? desk.babysit.candidates(sitter) : desk.babysit.view(sitter)); }
+      if (url.pathname === '/api/babysit' && request.method === 'POST') {
+        const input = await body(request), sitter = String(input.sitter || ''), sitting = desk.babysit;
+        if (input.action === 'tip') return json(response, 200, sitting.tipSeen(sitter));
+        if (input.action === 'wrong') return json(response, 200, sitting.wrong(sitter, String(input.entry || ''), input.what));
+        if (input.action === 'clear') return json(response, 200, sitting.clear(sitter, String(input.entry || '')));
+        return json(response, 200, sitting.set(sitter, { on: input.on !== false, agents: Array.isArray(input.agents) ? input.agents : [], projects: Array.isArray(input.projects) ? input.projects : [], runId: String(input.runId || '') }));
+      }
       if (url.pathname === '/api/shadow/view' && request.method === 'GET') return json(response, 200, await desk.shadow.view(String(url.searchParams.get('agent') || '')));
       if (url.pathname === '/api/shadow/kill' && request.method === 'POST') { const input = await body(request); return json(response, 200, await desk.shadow.kill(String(input.clone || ''), { by: 'you' })); }
       if (url.pathname === '/api/shadow/stop-all' && request.method === 'POST') { const input = await body(request); return json(response, 200, await desk.shadow.stopAll({ agentId: String(input.agent || ''), by: 'you' })); }
@@ -1522,7 +1533,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       if (url.pathname === '/api/knowledge' && request.method === 'GET') {
         const brainPath = /Where:\s*`([^`]+)`/.exec(desk.memory.secondBrain())?.[1] || '';
         const agents = desk.specialists.list().map(agent => ({ id: agent.id, name: agent.name, purpose: agent.purpose || '', project: agent.kind === 'main' ? '' : agent.projectSlug, lessons: (agent.lessons || []).map(lesson => lesson.text) }));
-        return json(response, 200, await knowledgeGraph({ profile: desk.memory.profile(), name: store.config().name || '', agents, brainPath }));
+        return json(response, 200, await knowledgeGraph({ profile: desk.memory.profile(), name: store.config().name || '', agents, brainPath, memory: desk.linkedOn() ? memoryGraph(desk.linked) : null }));
       }
       if (url.pathname === '/api/profile/notes' && request.method === 'POST') { const input = await body(request); const result = desk.memory.personNote(String(input.kind || ''), input.text, { lasting: true, replaces: input.replaces || '' }); notify(); return json(response, 200, result); }
       if (url.pathname === '/api/profile/notes' && request.method === 'DELETE') { const input = await body(request); const result = desk.memory.forgetPersonNote(String(input.kind || ''), input.text); notify(); return json(response, 200, result); }
@@ -1605,7 +1616,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
         return serveFile(request, response, location, { sandbox: artifact.type === 'text/html' ? (artifact.page ? 'scripts' : true) : false, download: url.searchParams.has('download') });
       }
       if (url.pathname.startsWith('/api/')) return json(response, 404, { error: 'API route not found.' });
-      const publicFiles = { '/html.js': 'html.js', '/presence.js': 'presence.js', '/chat.css': 'chat.css', '/glass.css': 'glass.css', '/install-guide.js': 'install-guide.js', '/install-guide.css': 'install-guide.css', '/rex-core.js': 'rex-core.js', '/themes.css': 'themes.css', '/ai-logos.js': 'ai-logos.js', '/win-bar.js': 'win-bar.js', '/graph-worker.js': 'graph-worker.js', '/playbook.css': 'playbook.css', '/theme.js': 'theme.js', '/login-scene.js': 'login-scene.js', '/favicon.svg': 'favicon.svg', '/favicon.ico': 'favicon.ico', '/recorder.js': 'recorder.js', '/pwa.js': 'pwa.js', '/sw.js': 'sw.js', '/offline.html': 'offline.html', '/manifest.webmanifest': 'manifest.webmanifest', '/icon-180.png': 'icon-180.png', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png' };
+      const publicFiles = { '/html.js': 'html.js', '/presence.js': 'presence.js', '/chat.css': 'chat.css', '/glass.css': 'glass.css', '/install-guide.js': 'install-guide.js', '/install-guide.css': 'install-guide.css', '/rex-core.js': 'rex-core.js', '/themes.css': 'themes.css', '/xmas.css': 'xmas.css', '/ai-logos.js': 'ai-logos.js', '/win-bar.js': 'win-bar.js', '/graph-worker.js': 'graph-worker.js', '/playbook.css': 'playbook.css', '/theme.js': 'theme.js', '/login-scene.js': 'login-scene.js', '/favicon.svg': 'favicon.svg', '/favicon.ico': 'favicon.ico', '/recorder.js': 'recorder.js', '/pwa.js': 'pwa.js', '/sw.js': 'sw.js', '/offline.html': 'offline.html', '/manifest.webmanifest': 'manifest.webmanifest', '/icon-180.png': 'icon-180.png', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png' };
       // three.js ships from the installed package; the page loads no remote scripts.
       const vendorFiles = { '/vendor/three/three.module.js': 'three/build/three.module.js', '/vendor/three/three.core.js': 'three/build/three.core.js', '/vendor/driver/driver.js.mjs': 'driver.js/dist/driver.js.mjs', '/vendor/driver/driver.css': 'driver.js/dist/driver.css' };
       if (vendorFiles[url.pathname]) return serveFile(request, response, path.join(root, 'node_modules', vendorFiles[url.pathname]), { cache: 'public, max-age=604800' });
@@ -1705,6 +1716,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     try { desk.storage.hiddenTick(); } catch (error) { store.event('', 'hidden-clean-error', { message: error.message }, true); }
     try { desk.storage.historyTick(); } catch (error) { store.event('', 'history-clean-error', { message: error.message }, true); }
     void desk.schedules.tick().catch(error => store.event('', 'schedule-message-error', { message: error.message }, true));
+    if (!process.env.NODE_TEST_CONTEXT && Date.now() - (desk.modelsAt || Date.now()) > 24 * 3600000) { desk.modelsAt = Date.now(); void desk.refreshAllModels().catch(() => {}); }
     if (++ticks % 8 === 0) void desk.findPullRequests();
     if (ticks % 4 === 0) remoteOpen(); // Tailscale may start after Rex Desk
     if (ticks % 4 === 0) void desk.worktrees.scan().catch(() => {});

@@ -170,6 +170,34 @@ test('a reviewer verdict: approved moves Review on, changes sends it back to Bui
   assert.equal(new Set(store.get('task', bad.id).stepHistory.map(move => move.to)).size, 2);
 });
 
+test('a teammate review teaches like the person: a note on changes or on an approval becomes a lesson for the agent that built it; a bare approval adds none (Orbit 8065cb1e)', async () => {
+  const { desk, store } = setup();
+  const reviewer = desk.specialists.create({ name: 'Code Reviewer', projectSlug: 'shop' });
+  const dev = desk.specialists.create({ name: 'Dev', projectSlug: 'shop' });
+  const steps = desk.memory.playbook('shop').steps, chat = chatRun(store, reviewer.id);
+  const lessons = () => (store.get('specialist', dev.id).lessons || []).map(item => item.text);
+
+  const plain = await desk.localTasks.create({ title: 'Login', project: 'shop' });
+  onStepFor(desk, store, plain, steps[3].id, reviewer.id, dev.id); explained(store, plain);
+  desk.reviewVerdict(chat, { result: 'approved', note: 'LGTM' });
+  assert.deepEqual(lessons(), [], 'a bare approval adds no lesson');
+
+  const noted = await desk.localTasks.create({ title: 'Cart', project: 'shop' });
+  onStepFor(desk, store, noted, steps[3].id, reviewer.id, dev.id); explained(store, noted);
+  const approved = desk.reviewVerdict(chat, { result: 'approved', note: 'Fine, but name tests after the behaviour, not the function' });
+  assert.match(approved.lesson, /lesson for Dev/);
+  assert.match(lessons().at(-1), /^Approved with a note by Code Reviewer on #L?\d+: Fine, but name tests after the behaviour/);
+
+  const sent = await desk.localTasks.create({ title: 'Signup', project: 'shop' });
+  desk.localTasks.moveStep(sent.id, steps[2].id, { steps });
+  onStepFor(desk, store, sent, steps[3].id, reviewer.id, dev.id);
+  desk.reviewVerdict(chat, { result: 'changes', note: 'The empty email field still submits; validate before saving' });
+  assert.match(lessons().at(-1), /^Sent back by Code Reviewer on #L?\d+: The empty email field still submits/);
+  assert.equal(store.get('specialist', dev.id).lessons.at(-1).by, 'trial: review: Code Reviewer', 'the lesson says it came from a teammate review');
+  assert.ok(store.get('specialist', dev.id).lessons.at(-1).trial, 'and it is on trial: kept only if later scores hold');
+  assert.deepEqual(store.get('specialist', reviewer.id).lessons || [], [], 'the reviewer itself learns nothing from its own note');
+});
+
 test('a verdict is refused for the wrong agent, a self-approval, no clear reviewer, a non-review step and no current task', async () => {
   const { desk, store } = setup();
   const reviewer = desk.specialists.create({ name: 'Code Reviewer', projectSlug: 'shop' });
@@ -183,6 +211,7 @@ test('a verdict is refused for the wrong agent, a self-approval, no clear review
   const t2 = await desk.localTasks.create({ title: 'B', project: 'shop' });
   onStepFor(desk, store, t2, steps[3].id, reviewer.id, reviewer.id);
   assert.throws(() => desk.reviewVerdict(chatRun(store, reviewer.id), { result: 'approved' }), /your own task/);
+  store.put('task', t2.id, { ...store.get('task', t2.id), status: 'done' });
 
   const t3 = await desk.localTasks.create({ title: 'C', project: 'shop' });
   onStepFor(desk, store, t3, steps[2].id, reviewer.id, dev.id);

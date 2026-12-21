@@ -100,6 +100,7 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/agent-host.js`: that separate process
 - `src/line-rpc.js`: JSON-RPC client over a program's stdin and stdout
 - `src/models.js`: models the signed-in Claude Code offers
+- `src/model-match.js`: finds the AI and model a person names in plain words ("Astra 6.3") across every AI
 - `src/choices.js`: model, effort, and mode lists
 - `src/agents.js`: sign-in, status, and sign-out of AI accounts
 - `src/typesafe.js`: typed AI questions through OpenRouter
@@ -114,12 +115,20 @@ Find the job in the first table, open that file, and search for the name given. 
 - `src/rooms.js`: group chats, mentions, meetings; `writing` marks a member only while its run writes in that room
 - `src/waits.js`: waits on CI, processes, and files; background jobs
 - `src/schedules.js`: scheduled messages
+- `src/idle-check.js`: always on, an idle agent picks up its own unfinished work
 - `src/shadow-clone.js`: clones: one copy of an agent per task
+- `src/babysit.js`: Babysit for me: a manager or Rex Agent watches picked agents, answers from saved rules, asks real gaps once, keeps hard limits with the person, checks proof
+- `src/improve.js`: Getting better: scores each finished task from real signals, trial lessons kept or reverted by later scores, skill drafts after 3 similar tasks (eval plus the person's OK), cheaper-model suggestions, never loosens safety rules
 - `src/handoff.js`: text to paste into another AI
 - `src/handover.js`: moves an agent to another computer
 - `src/work-notes.js`: live notes per task
 - `src/memory.js`: project pages, notes about the person, playbooks
 - `src/knowledge.js`: knowledge graph data
+- `src/linked-memory.js`: linked memory notes in four layers (user, project, manager, agent): save with secret and size checks, versions, links, backlinks and wanted notes; rules, lessons and safety notes are retired only by the person; the agent tools' index, open, search and write within each viewer's layers, and the read-only markdown copy (.rexdesk/memory/START.md)
+- `src/memory-copy.js`: the one-time copy of today's memory (soul, memory, lessons, user.md, project pages, workflow rules, task notes, second brain vault) into linked notes; each source is fingerprinted so it runs again safely, and only a clean count check switches agents over; old files stay as the backup
+- `src/rule-check.js`: the rule check before an agent acts: rules and lessons matching the message or task, safety rules and the person's rules from the last 14 days always in, the rest named so none is silent; plus the safety block for a chat start
+- `src/project-restore.js`: on a computer that received the memory, each agent's project comes back: cloned from the address in its project note when missing, pulled when there and clean, once per computer
+- `src/memory-checkin.js`: the daily "is this right?" card for all agents together: merges, agents' suggestions about the person, teammate and trial lessons, ranked, 3 to 5 at most; Yes confirms, Fix it saves the person's text, No archives the note and keeps the opposite as a lesson
 - `src/project-rules.js`: per-project rules, moving agents between computers
 - `src/a2a.js`: A2A server for outside agents
 - `src/net.js`: messages between two people's agents
@@ -277,6 +286,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `ui/src/classic/panes.ts`: the list and side panel shown or hidden; on a phone the side panel is a sheet that starts closed (Side panel in the chat head's More menu opens it); a hidden list comes back from a thin edge on the left (`RailEdge` in `ui/src/routes/__root.tsx`) or a swipe in from the left on a phone
 - `public/agent-loop.js`: loop with no task source
 - `public/ai-names.js`: AI names
+- `public/schedule-rule.js`: repeat rule for scheduled messages, shared by the server and the form preview
 - `public/ai-logos.js`: AI logos
 - `ui/src/features/pages/knowledge.tsx` and `ui/src/lib/graph.ts`: Knowledge page and its graph
 - `public/graph-worker.js`: its physics
@@ -333,6 +343,8 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `scripts/browser-test.js`: the recorded end-to-end test (`npm run test:browser`)
 - `scripts/verify.js`: syntax check of every file
 - `scripts/design-check.mjs`: new code in ui/src that breaks docs/DESIGN-RULES.md, or a centered page column that breaks docs/LAYOUT-RULES.md
+- `scripts/black-screen-heal-test.ps1`: freezes a test desk's WebView2 GPU process (port 4337, never 4317) and checks the window draws again by itself (`desktop/src-tauri/src/heal.rs`)
+- `scripts/webview2-watch.ps1`: read-only log of which WebView2 process is replaced while the window heals
 - `scripts/review-check.mjs`: CI check that a ui/src change carries its Design review (and Layout review) answers in the commit message or pull request description
 - `scripts/i18n-keys.mjs`: texts with no Khmer yet
 - `scripts/release-desktop.mjs`: publishes the installers

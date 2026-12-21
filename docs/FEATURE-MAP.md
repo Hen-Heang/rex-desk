@@ -69,6 +69,24 @@ From a screenshot to the feature and its code, without searching.
 - **Tests:** `test/shadow-clone.test.js`, `test/shadow-clone-slots.test.js`, `test/clone-slash.test.js`.
 - **Shots:** ![desktop](feature-map/clones-desktop.png)
 
+### Babysit (`babysit`)
+- **Words on screen:** "Babysit for me", "Babysitting", "Babysit is learning first", "Learning first", "Left for you", "Watching", "Decisions", "That was wrong".
+- **UI:** `ui/src/components/chat/babysit.tsx` (picker, panel in the chat head float slot), menu item in `ui/src/components/chat/page.tsx`.
+- **Server:** `src/babysit.js`, `/api/babysit`, MCP `desk_babysit`; store `babysit`, `babysit-log`, `babysit-pause`; `heldBy` on interactions.
+- **Tests:** `test/babysit.test.js`, `test/babysit-browser.test.js`.
+
+### Babysit dashboard (`babysit-dashboard`)
+- **Words on screen:** "Babysit", "Nothing being babysat.", "Blockers and retries", "Agents", "Proof", "working", "waiting", "done today".
+- **UI:** `ui/src/features/pages/babysit.tsx` (route `#/babysit`, opened from the Babysit panel "Dashboard" button).
+- **Server:** `src/babysit.js` `dashboard()` and `post()`, `/api/babysit/dashboard`, MCP `desk_babysit` action `post`; skill `skills/rex-babysit-dashboard`.
+- **Tests:** `test/babysit.test.js`, `test/babysit-browser.test.js`.
+
+### Getting better (`getting-better`)
+- **Words on screen:** "Getting better", "Score from real results", "Lessons on trial", "Skill drafts", "What changed and why", "Kept", "Reverted", "Blocked".
+- **UI:** `ui/src/components/better.tsx`, a tab on the agent page (`ui/src/features/agents/page.tsx`) and a card on the Babysit dashboard.
+- **Server:** `src/improve.js` (scores on tasks, trial lessons, skill drafts, model hints, safety lock), `/api/improve`, MCP `desk_getting_better`.
+- **Tests:** `test/improve.test.js`, `test/improve-browser.test.js`.
+
 ### Pins (`pins`)
 - **Words on screen:** "Nothing pinned yet", "Show in chat".
 - **UI:** `ui/src/components/chat/pins.tsx` (a tab of the side panel).
@@ -231,7 +249,7 @@ From a screenshot to the feature and its code, without searching.
 
 ### Agent page (`agent-page`)
 - **Words on screen:** "Where and how it works", "Soul and memory", "Soul", "Memory", "Export", "Moves to the computer you write from.", "Once a day", "Weekdays", "New agent", "What is it for?".
-- **UI:** `ui/src/features/agents/page.tsx` (page and `ProfilePop`), `ui/src/features/agents/notes.tsx` (soul and memory), `ui/src/features/agents/actions.tsx` (new, duplicate, export), `ui/src/features/agents/pop-host.tsx`, `ui/src/features/agents/store.ts`.
+- **UI:** `ui/src/features/agents/page.tsx` (page and `ProfilePop`), `ui/src/features/agents/notes.tsx` (soul and memory), `ui/src/features/agents/actions.tsx` (new, duplicate, export), `ui/src/features/agents/schedule-form.tsx` (scheduled message repeat form and preview), `ui/src/features/agents/pop-host.tsx`, `ui/src/features/agents/store.ts`.
 - **Server:** `src/specialists.js`, `src/agent-notes.js`, `src/schedules.js`; store `specialist`.
 - **Tests:** `test/agent-profile-popup.test.js`, `test/agent-notes.test.js`, `test/specialists.test.js`, `test/remove-agent.test.js`, `test/schedules.test.js`.
 - **Shots:** ![desktop](feature-map/agent-page-desktop.png) ![phone](feature-map/agent-page-phone.png)

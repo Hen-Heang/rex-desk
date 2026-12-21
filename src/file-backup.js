@@ -22,7 +22,9 @@ export class FileBackup {
     const file = path.resolve(root.directory, ...key.slice(root.prefix.length).split('/'));
     return file.startsWith(path.resolve(root.directory) + path.sep) ? file : '';
   }
+  // memory/memory/ is the read-only markdown copy of linked memory: the notes sync by themselves, and private agents' notes never upload.
   kept(key) {
+    if (key === 'memory/memory/') return true;
     const store = this.sync.store, agent = /^memory\/agents\/home\/([^/]+)\/$/.exec(key), run = /^data\/artifacts\/([^/]+)\/$/.exec(key);
     if (agent) return store.privateAgent(agent[1]);
     if (run) return store.privateRun(run[1]);

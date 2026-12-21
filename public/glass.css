@@ -124,6 +124,7 @@ select option,select optgroup{background:var(--solid);color:var(--ink)}
 .kg-legend:empty{display:none}
 .kg-legend span{display:inline-flex;align-items:center;gap:6px}
 .kg-legend i,.kg-links i{width:9px;height:9px;border-radius:50%;background:hsl(var(--h) 80% 60%);box-shadow:0 0 8px hsl(var(--h) 90% 60% / .7);flex:none}
+.kg-time{position:absolute;left:50%;transform:translateX(-50%);bottom:64px;display:flex;flex-direction:column;gap:4px;width:min(320px,calc(100% - 28px));padding:8px 12px;border:1px solid var(--line);border-radius:12px;background:color-mix(in srgb,var(--solid) 90%,transparent);font-size:12px;color:var(--muted)}.kg-time input{width:100%;accent-color:var(--accent)}
 .kg-hint{position:absolute;right:16px;bottom:16px;font-size:11.5px;color:var(--muted);opacity:.8;pointer-events:none}
 .kg-card{position:absolute;right:14px;top:62px;width:min(330px,calc(100% - 28px));max-height:calc(100% - 110px);overflow:auto;padding:16px;border:1px solid var(--line);border-radius:16px;background:var(--glass);-webkit-backdrop-filter:blur(26px) saturate(150%);backdrop-filter:blur(26px) saturate(150%);box-shadow:var(--glass-shadow),inset 0 1px 0 var(--glass-edge);animation:kg-card-in .22s cubic-bezier(.22,1,.36,1)}
 .kg-card[hidden]{display:none}
@@ -137,7 +138,7 @@ html:not([data-theme=dark]) .kg-kind{color:hsl(var(--h) 75% 34%)}
 .kg-links{display:flex;flex-direction:column;gap:2px;margin-bottom:12px}
 .kg-links button{display:flex;align-items:center;gap:8px;padding:5px 8px;border:0;border-radius:8px;background:none;text-align:left;font-size:13px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .kg-links button:hover{background:var(--raised)}
-@media (max-width:760px){.kg-hint,.kg-count{display:none}.kg-card{top:auto;bottom:10px;right:10px;left:10px;width:auto;max-height:50%}}
+@media (max-width:760px){.kg-hint,.kg-count{display:none}.kg-time{left:10px;right:10px;width:auto;transform:none;bottom:auto;top:56px}.kg-card{top:auto;bottom:10px;right:10px;left:10px;width:auto;max-height:50%}}
 @media (prefers-reduced-motion:reduce){.kg-card{animation:none}}
 .kg-search,.kg-legend,.kg-card{-webkit-backdrop-filter:none;backdrop-filter:none;background:color-mix(in srgb,var(--solid) 90%,transparent)}
 .kg-top>*{pointer-events:auto}.kg-grow{flex:1;pointer-events:none}
@@ -580,7 +581,7 @@ html.has-win-bar .fw:not(.big){max-height:calc(100vh - 60px)}
 .sec-tool{display:grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:6px;background:none;color:var(--muted);cursor:pointer}
 .sec-tool:hover,.sec-tool.open{background:color-mix(in srgb,var(--ink) 8%,transparent);color:var(--ink)}
 .sec-tool.on{color:var(--accent)}
-@media (min-width:761px){.sec-add{display:grid;place-items:center;width:22px;height:22px;margin-left:2px;padding:0 0 1px;border-radius:6px;background:var(--accent);color:var(--accent-ink,#fff);font-size:16px;font-weight:500}.sec-add:hover{background:color-mix(in srgb,var(--accent) 85%,#fff);color:var(--accent-ink,#fff)}}
+@media (min-width:761px){.sec-add{display:grid;place-items:center;width:24px;height:24px;margin-left:2px;padding:0 0 1px;border:0;border-radius:6px;background:none;color:var(--muted);font-size:18px;font-weight:400}.sec-add:hover{background:color-mix(in srgb,var(--ink) 8%,transparent);color:var(--ink)}}
 /* A meeting room head on a phone: the two room buttons stay short so the name and Info always fit. */
 @media (max-width:760px){.head-actions [data-action="room-end"],.head-actions [data-action^="away-"]{padding:0 10px;font-size:13px}.head-title{min-width:64px}}
 /* Badges, pills and chips: coloured text on its own tint is mixed toward the text colour, so it reads at 4.5:1 or more in every skin, light and dark. */
@@ -637,3 +638,13 @@ html.detached .composer .foot .pick2-label{min-width:0;overflow:hidden;text-over
 html.embed .head-detach{display:none!important}
 html.detached:not(.kept-on-top) .island-dock,html.detached.kept-on-top .island-dock:not(:has(> .island.asking.open)){display:none!important}
 html.detached.kept-on-top .island-dock:has(> .island.open){top:58px}
+/* Left sidebar: its small buttons reach the 32px target on screen; icons keep their size, only the hit area grows. Compact text zooms to .9, so its target is 36px. */
+:root{--hit:32px}html[data-size=compact]{--hit:36px}
+@media (min-width:761px){
+  .places .place:not(.tile),.rail-tools .tool,.rail .sec-tool,.rail .sec-add{min-width:var(--hit);min-height:var(--hit)}
+  .rail .sec-toggle,.rail .group-new,.rail .sub-sec{min-height:var(--hit)}
+}
+/* The top icon row and the bottom tool row both spread their icons with equal space between them and on each side. */
+@media (min-width:761px){.rail .places,.rail-tools{flex-wrap:nowrap;justify-content:space-evenly;gap:0;padding-left:0;padding-right:0}}
+/* Quiet + buttons stay findable from the keyboard. */
+.sec-add:focus-visible{outline:2px solid var(--accent);outline-offset:1px}

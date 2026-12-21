@@ -15,7 +15,10 @@ import { chatLinks } from './chat-links.js';
 
 const now = () => new Date().toISOString();
 const STALE_CHAT_MS = 24 * 3600000, SWEEP_MS = 5 * 60000, SWEEP_BACK_MS = 3 * 3600000;
-const byTime = commands => commands.filter(Boolean).sort((left, right) => String(left.at || '').localeCompare(String(right.at || '')));
+// Messages sent within one millisecond keep their send order through n, which only grows on the computer that sent them.
+let sent = 0;
+const sendOrder = () => (sent = Math.max(sent + 1, Date.now() * 1000));
+const byTime = commands => commands.filter(Boolean).sort((left, right) => String(left.at || '').localeCompare(String(right.at || '')) || (Number(left.n) || 0) - (Number(right.n) || 0));
 const CHAT_DEEP_MS = 6 * 3600000, CHAT_DEEP_SPAN = 24 * 3600000;
 const SAFETY_MS = 5 * 60000, SETTLE_MS = 60000, MORE_MS = 2000, FALLBACK_MS = 20000, BEAT_MS = 60000, CLOUD_BEAT_MS = 5 * 60000, NOTE_BYTES = 16000;
 const LOOK_MS = FALLBACK_MS;
@@ -231,6 +234,15 @@ export class Peers {
       if (after !== before) writeFileSync(file, after);
     }
   }
+  // The agent's personal chat here, for a message whose chat id is missing or points to a chat another computer made but never had.
+  chatOf(agentId) {
+    const agent = agentId && this.owns(agentId) ? this.store.get('specialist', agentId) : null; if (!agent) return null;
+    const current = agent.runId && this.store.get('run', agent.runId); if (current) return current;
+    const latest = this.store.list('run').filter(run => run.specialistId === agent.id && run.role === 'specialist' && !run.roomAgent && !run.roomOf && !run.teamOf && !run.taskIds?.length)
+      .sort((left, right) => String(right.updatedAt || right.createdAt || '').localeCompare(String(left.updatedAt || left.createdAt || '')))[0];
+    if (latest) this.store.put('specialist', agent.id, { ...agent, runId: latest.id, updatedAt: now() });
+    return latest || null;
+  }
   owns(agentId, message = {}) {
     if (agentId === 'main') return (message.node || this.self.id) === this.self.id;
     const agent = this.store.get('specialist', agentId);
@@ -258,7 +270,7 @@ export class Peers {
       return this.forward(agent.node, 'POST', route, input);
     }
     const id = randomUUID(), packed = action === 'say' ? { ...input, ...this.packFiles(String(input?.text || ''), agent.node, agent.id) } : input;
-    this.store.put('peercmd', id, { id, target: agent.node, action, agentId: agent.id, input: packed, at: now(), done: false });
+    this.store.put('peercmd', id, { id, target: agent.node, action, agentId: agent.id, input: packed, at: now(), n: sendOrder(), done: false });
     return { queued: true, message: this.seen(agent.node) ? `Sent to ${agent.name} on ${this.deviceName(agent.node)} through the shared database. It starts in a few seconds.` : `${agent.name} is offline: ${this.deviceName(agent.node)} is off. It gets this when it is back.` };
   }
   async runCommand(command) {
@@ -276,7 +288,7 @@ export class Peers {
       else if (command.action === 'answer') result = this.desk.answer(command.input?.interactionId, command.input?.answer || {});
       else if (command.action === 'chat-say') {
         if (Date.now() - Date.parse(command.at || 0) > STALE_CHAT_MS) throw new Error('it waited more than a day while this computer was off, so it was not passed to the agent. Send it again if it still matters.');
-        const run = this.store.get('run', command.runId), text = await this.unpackFiles(command.input);
+        const run = this.store.get('run', command.runId) || this.chatOf(command.agentId), text = await this.unpackFiles(command.input);
         if (!run) throw new Error('That chat is no longer on this computer.');
         if (/^\/clone(\s|$)/i.test(String(text).trim())) {
           let said; try { said = (await this.desk.shadow.command(run.id, String(text).trim())).said; } catch (failure) { said = failure.message; }
@@ -636,7 +648,7 @@ export class Peers {
       const row = shown?.uid ? shown : this.store.db.prepare('SELECT uid, kind, visible, value, created_at FROM events WHERE run_id=? ORDER BY sequence DESC LIMIT 1').get(copy.id);
       if (row?.uid) { packed.uid = row.uid; packed.echo = { ...row }; }
     }
-    this.store.put('peercmd', id, { id, target: copy.node, action: `chat-${action === 'stop' ? 'stop' : 'say'}`, runId: copy.id, agentId: copy.agentId, input: packed, at: now(), done: false });
+    this.store.put('peercmd', id, { id, target: copy.node, action: `chat-${action === 'stop' ? 'stop' : 'say'}`, runId: copy.id, agentId: copy.agentId, input: packed, at: now(), n: sendOrder(), done: false });
     const name = this.store.get('specialist', copy.agentId)?.name || 'The agent';
     return { queued: true, message: this.online(copy.node) ? `Sent to ${name} on ${this.deviceName(copy.node)}. The reply shows here in a few seconds.` : `${this.deviceName(copy.node)} is off. ${name} gets this when it is back on.` };
   }

@@ -17,11 +17,11 @@ const WAITING = new Set(['agents', 'rooms', 'files']);
 const PAGES: Record<string, LazyExoticComponent<ComponentType>> = {
   devices: lazy(() => import('../features/pages/devices')), monitor: lazy(() => import('../features/pages/monitor')),
   net: lazy(() => import('../features/pages/net')), exp: lazy(() => import('../features/pages/exp')),
-  playbooks: lazy(() => import('../features/pages/playbooks')), worktrees: lazy(() => import('../features/pages/worktrees')),
+  playbooks: lazy(() => import('../features/pages/playbooks')), babysit: lazy(() => import('../features/pages/babysit')), worktrees: lazy(() => import('../features/pages/worktrees')),
 };
 
 export const Route = createFileRoute('/$section')({
-  validateSearch: (search: Record<string, unknown>): { id?: string; tab?: string } => ({ id: typeof search.id === 'string' ? search.id : undefined, tab: typeof search.tab === 'string' ? search.tab : undefined }),
+  validateSearch: (search: Record<string, unknown>): { id?: string; tab?: string } => ({ id: typeof search.id === 'string' || typeof search.id === 'number' ? String(search.id) : undefined, tab: typeof search.tab === 'string' ? search.tab : undefined }),
   beforeLoad: ({ params }) => { if (WAITING.has(params.section)) throw redirect({ to: '/chats' }); if (!WAITING.has(params.section) && !classicPages.has(params.section) && params.section !== 'settings') throw notFound(); },
   component: Section,
 });
