@@ -1,3 +1,4 @@
+import type { MemoryCheckItem } from './chat';
 import type { Agent as BaseAgent, Run as BaseRun, Snapshot as BaseSnapshot } from './types';
 
 // The /api/state fields the Tasks and Needs you pages read, kept here so the shared types stay small.
@@ -41,6 +42,7 @@ export type Task = {
   updatedAt?: string;
   step?: string;
   stepRound?: number;
+  stepHistory?: { to: string; at?: string; by?: string }[];
   playbook?: string;
   url?: string;
   waitingOn?: { kind?: string; label?: string };
@@ -57,6 +59,7 @@ export type Interaction = {
   state?: string;
   title?: string;
   createdAt?: string;
+  memoryCheck?: { items: MemoryCheckItem[] };
   answer?: { action?: string; content?: Record<string, unknown> };
   request?: { command?: unknown; input?: unknown; allowAlways?: boolean; questions?: unknown[]; pictures?: Picture[]; requestedSchema?: { properties?: Record<string, Field>; required?: string[] } };
 };
@@ -64,6 +67,8 @@ export type Wake = { id: string; runId?: string; roomId?: string; from?: string;
 export type PhoneAsk = { id: string; name: string; code?: string; createdAt?: string };
 export type Expired = { id: string; name: string; label?: string; at?: string; elsewhere?: boolean };
 export type TelegramRow = { id: string; chatName?: string; text?: string; at?: string; read?: boolean; roomId?: string; agentId?: string; runId?: string };
+/** Someone online who waits for the person: a talk of one of our agents, or an agent that asks to link. */
+export type NetWaiting = { id: string; kind: 'talk' | 'link'; link?: string; agentId: string; agent: string; peer: { name: string; handle: string; owner?: string }; reason: 'first' | 'risky' | 'risky-reply' | 'reply' | 'agent-asked' | 'failed' | 'link'; about: string; text: string; question: string; at: string };
 export type TeamTask = { deskTaskId?: string; workerName?: string; managerName?: string; createdAt?: string; startedAt?: string; limitAt?: string; limitResumeAt?: string; endedAt?: string; state?: string };
 export type Artifact = { id?: string; runId: string; taskId?: string; file: string; title?: string; note?: string; type?: string; result?: string; page?: boolean; from?: string; createdAt?: string };
 export type Source = { id: string; type: string; name: string };
@@ -85,6 +90,9 @@ export type Snapshot = Omit<BaseSnapshot, 'tasks' | 'interactions' | 'specialist
   phones?: { pending?: PhoneAsk[] } | null;
   telegramInbox?: TelegramRow[];
   mcpExpired?: Expired[];
+  netWaiting?: NetWaiting[];
+  /** Our agents that other people can reach now. */
+  netOnline?: string[];
 };
 
 export type PlaybookStep = { id?: string; name: string; owner?: string; doneWhen?: string; signal?: string };

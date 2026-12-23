@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { watchStalls, stopStallWatch, doing, step, waitStep, watchAnswers, openRequests } from '../src/stall-watch.js';
+import { watchStalls, stopStallWatch, doing, step, waitStep, watchAnswers, openRequests, requestName } from '../src/stall-watch.js';
 
 test('a stuck server writes to the log how long it was stuck and what it was doing', async () => {
   const logFile = path.join(mkdtempSync(path.join(os.tmpdir(), 'rex-desk-stall-')), 'server-error.log');
@@ -17,6 +17,21 @@ test('a stuck server writes to the log how long it was stuck and what it was doi
     for (let i = 0; i < 150 && !(existsSync(logFile) && /was stuck/.test(readFileSync(logFile, 'utf8'))); i++) await new Promise(resolve => setTimeout(resolve, 100));
     const log = readFileSync(logFile, 'utf8');
     assert.match(log, /Rex Desk server was stuck for \d+\.\ds while: cloud sync: uploading everything/);
+  } finally { stopStallWatch(); }
+});
+
+test('by default every freeze over 2 seconds is logged with what was running, a shorter pause is not', async () => {
+  const logFile = path.join(mkdtempSync(path.join(os.tmpdir(), 'rex-desk-stall-')), 'server-error.log');
+  watchStalls({ logFile });
+  const block = ms => { const until = Date.now() + ms; while (Date.now() < until) { /* busy */ } }, rest = ms => new Promise(resolve => setTimeout(resolve, ms));
+  try {
+    await rest(600);
+    doing('a short job'); block(1200); doing(''); await rest(600);
+    doing('sync shared: applyAll (2 rows)'); block(2050); doing('');
+    for (let i = 0; i < 60 && !(existsSync(logFile) && /was stuck/.test(readFileSync(logFile, 'utf8'))); i++) await rest(100);
+    const log = readFileSync(logFile, 'utf8');
+    assert.match(log, /was stuck for 2\.\ds while: sync shared: applyAll \(2 rows\)/);
+    assert.doesNotMatch(log, /a short job/);
   } finally { stopStallWatch(); }
 });
 
@@ -85,4 +100,14 @@ test('when the whole process is held (the watch thread wakes late too), the log 
     assert.match(log, /Rex Desk server process was paused for [12]\.\ds \(its watch thread too\)/);
     assert.doesNotMatch(log, /was stuck/);
   } finally { stopStallWatch(); }
+});
+
+test('a request in the log never carries an id, a file name or a person\'s words from its address', () => {
+  const name = (method, url) => requestName({ method, url });
+  assert.equal(name('GET', '/api/state?q=secret'), 'GET /api/state');
+  assert.equal(name('POST', '/api/agents/068a6251-1941/pause'), 'POST /api/agents/…/pause');
+  assert.equal(name('GET', '/api/memory/page/visa-trip-seoul'), 'GET /api/memory/…/…');
+  assert.equal(name('GET', '/api/memory/payroll'), 'GET /api/memory/…');
+  assert.equal(name('GET', '/artifacts/068a/Payroll%20December.pdf'), 'GET /artifacts/…');
+  assert.equal(name('GET', '/'), 'GET /');
 });

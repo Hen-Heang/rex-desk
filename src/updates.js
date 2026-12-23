@@ -5,7 +5,7 @@ import os from 'node:os';
 
 const INSTALL_ROOM = 500 * 1024 * 1024;
 export const freeSpace = folder => { try { const disk = statfsSync(folder); return Number(disk.bavail) * Number(disk.bsize); } catch { return Infinity; } };
-export const driveOf = folder => { const resolved = path.resolve(String(folder || '.')); return /^[a-z]:/i.test(resolved) ? resolved.slice(0, 2).toUpperCase() : resolved; };
+const driveOf = folder => { const resolved = path.resolve(String(folder || '.')); return /^[a-z]:/i.test(resolved) ? resolved.slice(0, 2).toUpperCase() : resolved; };
 const mb = bytes => Math.max(0, Math.round(bytes / 1048576));
 export function plainProblem(error, folder, free = freeSpace) {
   const message = String(error?.message || error || '');
@@ -24,7 +24,9 @@ export const ownKeys = ['MCowBQYDK2VwAyEAbHzX8L+Ep0Bh7opyOTDy5PggZS6SiLz+hTDcbsT
 ${key}
 -----END PUBLIC KEY-----`));
 export const ownManifestUrl = 'https://github.com/Hen-Heang/rex-desk/releases/download/desktop-updates/latest.json';
-const manifestUrl = () => process.env.REX_UPDATE_MANIFEST || `${downloadsUrl}/${process.env.REX_UPDATE_CHANNEL || 'stable'}/latest.json`;
+// Each system has its own file, so it gets a version as soon as that system's build is out. latest.json is for older apps.
+export const updateFiles = { 'win32-x64': 'latest-windows.json', 'darwin-arm64': 'latest-macos.json', 'linux-x64': 'latest-linux.json' };
+const manifestUrls = platform => process.env.REX_UPDATE_MANIFEST ? [process.env.REX_UPDATE_MANIFEST] : [updateFiles[platform], 'latest.json'].map(name => `${downloadsUrl}/${process.env.REX_UPDATE_CHANNEL || 'stable'}/${name}`);
 
 export function newer(candidate, current) {
   const parts = value => String(value || '').replace(/^v/, '').split('.').map(part => Number.parseInt(part, 10) || 0);
@@ -39,12 +41,12 @@ export function verifyInstaller(bytes, manifest, key = releaseKeys) {
   if (![key].flat().some(trusted => verify(null, bytes, trusted, Buffer.from(manifest.signature || '', 'base64')))) throw new Error('The downloaded update is not signed by the Rex Desk release key.');
 }
 
-// Keys are Node's platform and processor names, as in latest.json "platforms"; suffixes are lower case.
-export const manualDownloads = { 'darwin-arm64': '.dmg', 'linux-x64': '.appimage' };
+// Keys are Node's platform and processor names, as in "platforms" of an update file; suffixes are lower case.
+const manualDownloads = { 'darwin-arm64': '.dmg', 'linux-x64': '.appimage' };
 // A Mac app run from a disk image or App Translocation cannot replace itself: it must be moved into Applications first.
 export const macAppNeedsMove = app => /^\/Volumes\//.test(String(app || '')) || /\/AppTranslocation\//.test(String(app || ''));
 export const updaters = { 'win32-x64': '-setup.exe', 'darwin-arm64': '.app.tar.gz', 'linux-x64': '.appimage' };
-export const appImageOf = (env = process.env) => String(env.APPIMAGE || '');
+const appImageOf = (env = process.env) => String(env.APPIMAGE || '');
 export const fromMsi = (executable, env = process.env) => {
   const file = path.win32.resolve(String(executable || '')).toLowerCase();
   return [env.ProgramFiles, env.ProgramW6432, env['ProgramFiles(x86)']].filter(Boolean).some(folder => file.startsWith(path.win32.resolve(folder).toLowerCase() + path.win32.sep));
@@ -83,8 +85,8 @@ export class Updates {
     // On Linux only an AppImage updates itself, and the file to swap is the AppImage, not the program inside its mount.
     if (platform.startsWith('linux')) { executable = appImage || ''; if (!appImage) platform = `${platform}-deb`; }
     if (platform.startsWith('win32') && executable && msi(executable)) platform = `${platform}-msi`;
-    Object.assign(this, { fetcher, version, executable, key, platform, manifestUrl: ownBuild ? () => ownManifestUrl : manifestUrl, directory: path.join(dataDirectory, 'updates') });
-    this.state = { supported: Boolean(version && executable && updaters[platform]), current: version || '', stage: 'Beta', checkedAt: '', available: null, ready: false, error: '', installFailed: null };
+    Object.assign(this, { fetcher, version, executable, key, platform, manifestUrls: ownBuild ? () => [ownManifestUrl] : () => manifestUrls(this.platform), directory: path.join(dataDirectory, 'updates') });
+    this.state = { supported: Boolean(version && executable && updaters[platform]), current: version || '', checkedAt: '', available: null, ready: false, error: '', installFailed: null };
     this.state.installFailed = this.lastInstall();
   }
   lastInstall() {
@@ -118,10 +120,15 @@ export class Updates {
     this.checking = true;
     try {
       // Asked with the last answer's ETag: while nothing is new the bucket answers 304 with no body, so checking often is cheap.
-      const headers = this.etag && this.state.checkedAt ? { 'If-None-Match': this.etag } : {};
-      const response = await this.fetcher(this.manifestUrl(), { redirect: 'follow', signal: AbortSignal.timeout(20000), headers });
+      let response, address;
+      for (address of this.manifestUrls()) {
+        const headers = this.etag && this.etagOf === address && this.state.checkedAt ? { 'If-None-Match': this.etag } : {};
+        response = await this.fetcher(address, { redirect: 'follow', signal: AbortSignal.timeout(20000), headers });
+        // S3 says 403 for a missing file in a bucket that may not be listed.
+        if (![403, 404].includes(response.status)) break;
+      }
       if (response.status === 304) { Object.assign(this.state, { checkedAt: new Date().toISOString(), error: '' }); return this.status(); }
-      const etag = response.headers?.get?.('etag') || ''; this.etag = '';
+      const etag = response.headers?.get?.('etag') || ''; this.etag = ''; this.etagOf = address;
       if (response.status === 404) { Object.assign(this.state, { checkedAt: new Date().toISOString(), available: null, error: '' }); return this.status(); }
       if (!response.ok) throw new Error(`Update check failed (${response.status}).`);
       const manifest = await response.json();

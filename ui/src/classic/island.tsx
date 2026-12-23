@@ -3,11 +3,13 @@
 // The classic Needs you island (public/chat-island.js), copied as it was: the React app draws it outside its own tree and calls syncIsland on every state change.
 import { Composer } from '../components/chat/composer';
 import { answerWithFeedback } from '../lib/answer';
-import { t } from '../lib/i18n';
+import { statusText, t } from '../lib/i18n';
 import { nowText } from './rail';
 import { readAloudOn, toggleReadAloud, speakingNow, stopSpeaking } from '../lib/speak';
 import { openImage } from '../components/chat/viewer';
 import { useTaskUi } from '../lib/task-store';
+import { useHeld } from '../lib/held';
+import { inboxEntries, netEntries } from '../lib/inbox';
 import { trackView } from '../lib/playbook';
 import { Fragment, useRef, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -29,14 +31,19 @@ let ctxRef = null, island = null, leaving = 0, view = null, workRoot = null;
 const face = person => <Av name={person.name} agent={person.agent} size="sm" />;
 
 function who(ctx, item) {
+  if (item.net) return { name: item.who.name, agent: item.who.agent };
   const snap = ctx.ui.snap, run = ctx.runById(item.runId), agents = snap.specialists || [];
   if (run?.role === 'coordinator' && run.main) return { name: t('Rex Agent'), agent: agents.find(agent => agent.id === 'main') || null };
   const agent = agents.find(entry => entry.id === (run?.roomAgent || run?.specialistId)) || null;
   return { name: agent?.name || run?.title || t('Agent'), agent };
 }
 
-const asks = ctx => ctx.pending().slice().sort((left, right) => String(left.createdAt).localeCompare(String(right.createdAt)));
+const online = ctx => netEntries(ctx.ui.snap).map(entry => ({ ...entry, title: entry.text, createdAt: entry.at }));
+const asks = ctx => [...ctx.pending(), ...online(ctx)].sort((left, right) => String(left.createdAt).localeCompare(String(right.createdAt)));
+// The number the Needs you page shows: phones, sign-ins and wake-ups wait there too.
+const inLine = ctx => inboxEntries(ctx.ui.snap).filter(entry => !useHeld.getState().hidden.includes(entry.id)).length;
 const kindOf = item => {
+  if (item.net) return 'net';
   if (item.kind === 'review') return 'review';
   const properties = Object.keys(item.request?.requestedSchema?.properties || {});
   return item.kind === 'approval' && !properties.length && !item.request?.questions?.length ? 'approval' : 'other';
@@ -69,6 +76,7 @@ function IslandReply({ item }) {
 }
 function actions(ctx, item) {
   const kind = kindOf(item), openButton = <button type="button" className="isl-btn" data-island-open={item.id}>{t`Open`}</button>;
+  if (kind === 'net') return <div className="isl-act"><button type="button" className="isl-btn primary" data-island-net={item.net.kind === 'talk' ? item.net.id : ''}>{t`Open`}</button></div>;
   if (state.change === item.id) return <IslandReply item={item} />;
   const reply = label => <button type="button" className="isl-btn" data-island-change-open>{label}</button>;
   if (kind === 'approval') return <form className="isl-act" data-interaction={item.id} data-island-form noValidate><button className="isl-btn" name="decision" value="decline" formNoValidate>{t`Deny`}</button>{reply(t('Reply'))}{openButton}<button className="isl-btn primary" name="decision" value="accept">{t`Approve`}</button></form>;
@@ -127,10 +135,10 @@ function html(ctx, list, prog) {
     return <div className="isl-pill only-voice">{speaker(ctx)}<span className="isl-label">{t`Reading replies aloud`}</span></div>;
   }
   state.index = Math.min(state.index, list.length - 1);
-  const item = list[state.index], asker = who(ctx, item), many = list.length > 1;
+  const item = list[state.index], asker = who(ctx, item), many = list.length > 1, line = inLine(ctx);
   state.shownId = item.id;
-  if (!state.open) return <div className="isl-pill">{face(asker)}<span className="isl-label"><b>{asker.name}</b> {t`needs you`}</span>{many ? <span className="isl-count">{list.length}</span> : <span className="isl-count isl-one" aria-hidden="true">1</span>}{speaker(ctx)}</div>;
-  const step = many ? <span className="isl-step"><button type="button" className="isl-nav" data-island-step="-1" aria-label={t`Previous`} disabled={!state.index}>{CHEV(-1)}</button><span>{t`${state.index + 1} of ${list.length}`}</span><button type="button" className="isl-nav" data-island-step="1" aria-label={t`Next`} disabled={state.index >= list.length - 1}>{CHEV(1)}</button></span> : null;
+  if (!state.open) return <div className="isl-pill">{face(asker)}<span className="isl-label"><b>{asker.name}</b> {t`needs you`}</span>{line > 1 ? <span className="isl-count">{line}</span> : <span className="isl-count isl-one" aria-hidden="true">1</span>}{speaker(ctx)}</div>;
+  const step = many ? <span className="isl-step"><button type="button" className="isl-nav" data-island-step="-1" aria-label={t`Previous`} disabled={!state.index}>{CHEV(-1)}</button><span>{line === list.length ? t`${state.index + 1} of ${line}` : t`${line} in line`}</span><button type="button" className="isl-nav" data-island-step="1" aria-label={t`Next`} disabled={state.index >= list.length - 1}>{CHEV(1)}</button></span> : null;
   return <div className="isl-body"><div className="isl-head">{face(asker)}{asker.agent ? <button type="button" className="isl-name head-name" onClick={() => openProfile(asker.agent.id)} title={t`Open ${asker.name}'s profile`}>{asker.name}</button> : <b className="isl-name">{asker.name}</b>}{step}{speaker(ctx)}</div><p className="isl-q">{plain(item.title)}</p>{shots(ctx, item)}{actions(ctx, item)}</div>;
 }
 
@@ -157,8 +165,9 @@ function expand() {
 function clampTitle(tries = 8) {
   // A page opened straight from its address draws its title a moment after the pill.
   const title = document.querySelector('.stage-head .head-title'); if (!title) { if (tries > 0) setTimeout(() => clampTitle(tries - 1), 250); return; }
-  const shown = island && !island.hidden && island.getBoundingClientRect().width > 0;
-  title.style.maxWidth = shown ? `${Math.max(120, Math.floor(island.getBoundingClientRect().left - title.getBoundingClientRect().left - 16))}px` : '';
+  // A pill that ends above the words (the thin line on a phone) covers nothing.
+  const pill = island?.getBoundingClientRect(), row = title.getBoundingClientRect(), covers = island && !island.hidden && pill.width > 0 && pill.bottom > (row.top + row.bottom) / 2 - 10;
+  title.style.maxWidth = covers ? `${Math.max(120, Math.floor(pill.left - row.left - 16))}px` : '';
 }
 function fit() {
   const inner = island.firstElementChild; if (!inner) return;
@@ -173,18 +182,23 @@ function centerCurrent() {
   }
 }
 
+// The Agents online page shows its own new cards, so the pill only counts them there.
+const onNet = () => /^#\/(?:net|exp)\b/.test(location.hash);
 export function syncIsland(ctx = ctxRef) {
   if (!ctx?.ui?.snap || !island) return;
   drawWorking();
   const list = asks(ctx), ids = list.map(item => item.id), prog = progress(ctx);
-  if (state.seen) { const fresh = ids.findIndex(id => !state.seen.has(id)); if (fresh >= 0) { state.open = true; state.folded = false; state.userOpen = false; state.index = fresh; } }
+  // The Needs you page says it all itself: nothing shows over it, and a new question joins the line there.
+  const { atDesk } = useTaskUi.getState();
+  if (atDesk) { state.open = false; state.userOpen = false; state.hover = false; }
+  if (state.seen && !atDesk) { const fresh = list.findIndex(item => !state.seen.has(item.id) && !(item.net && onNet())); if (fresh >= 0) { state.open = true; state.folded = false; state.userOpen = false; state.index = fresh; } }
   state.seen = new Set([...(state.seen || []), ...ids]);
   if (!list.length) { state.change = ''; if (!state.userOpen) state.open = false; }
   if (!prog.length && !list.length) state.open = false;
-  const show = Boolean(state.done || list.length || prog.length || aloudHere(ctx));
+  const show = !atDesk && Boolean(state.done || list.length || prog.length || aloudHere(ctx));
   const working = Boolean(prog.length) && !list.length;
   const progSig = !working ? prog.map(entry => `${entry.taskId}:${entry.agentId}`).join('|') : prog.map(entry => `${entry.taskId}:${entry.stepId}:${entry.round}:${entry.activity?.verb || ''}:${progMinutes(entry)}:${entry.changedAt}`).join('|');
-  const sig = JSON.stringify([show, state.open, state.index, state.done, state.change, ids, list[state.index]?.title, (list[state.index]?.request?.pictures || []).map(picture => picture?.url).join(), progSig, aloudHere(ctx), speakingNow(), (ctx.ui.snap.specialists || []).map(agent => agent.id + agent.name).join()]);
+  const sig = JSON.stringify([inLine(ctx), show, state.open, state.index, state.done, state.change, ids, list[state.index]?.title, (list[state.index]?.request?.pictures || []).map(picture => picture?.url).join(), progSig, aloudHere(ctx), speakingNow(), (ctx.ui.snap.specialists || []).map(agent => agent.id + agent.name).join()]);
   if (sig === state.sig) return;
   if (state.open && island.contains(document.activeElement) && document.activeElement.tagName === 'TEXTAREA') return;
   state.sig = sig;
@@ -219,7 +233,6 @@ const fold = () => { state.hover = false; state.folded = true; state.userOpen = 
 function openInNeedsYou(ctx, id) {
   if (!id) return;
   fold(); useTaskUi.getState().set({ picked: id, nyOpen: true }); ctx.open('inbox');
-  requestAnimationFrame(() => document.querySelector(`.ny-item[data-ny-pick="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' }));
 }
 
 function workingList(ctx) {
@@ -228,7 +241,7 @@ function workingList(ctx) {
   if (main) { const agent = (snap.specialists || []).find(agent => agent.id === 'main') || null; rows.push({ key: 'main', name: t('Rex Agent'), agent, line: nowText(agent?.status?.now) || plain(main.title) || t('Working'), open: ['main', ''] }); }
   for (const agent of snap.specialists || []) {
     if (agent.id === 'main' || !['busy', 'replying'].includes(agent.status?.state)) continue;
-    const label = agent.status.label === 'Replying in a room…' ? t('Replying in a room') : agent.status.label === 'Replying…' ? t('Replying in its chat') : agent.status.label;
+    const label = agent.status.label === 'Replying in a room…' ? t('Replying in a room') : agent.status.label === 'Replying…' ? t('Replying in its chat') : statusText(agent.status.label);
     rows.push({ key: agent.id, name: agent.name, agent, line: [nowText(agent.status.now), label].filter(Boolean).join(' · '), open: agent.status.state === 'busy' && agent.status.runId ? ['run', agent.status.runId] : ['specialist', agent.id] });
   }
   if (!rows.length) return <p className="wk-empty">{t`No agent is working right now.`}</p>;
@@ -262,6 +275,7 @@ function tagIslandPhone() {
 
 export function wireIsland(ctx) {
   ctxRef = ctx;
+  useHeld.subscribe((now, was) => { if (now.hidden !== was.hidden) queueMicrotask(() => syncIsland()); });
   tagIslandPhone(); requestAnimationFrame(tagIslandPhone);
   addEventListener('load', tagIslandPhone); addEventListener('pageshow', tagIslandPhone); addEventListener('resize', tagIslandPhone); addEventListener('orientationchange', tagIslandPhone);
   matchMedia('(display-mode: standalone)').addEventListener?.('change', tagIslandPhone);
@@ -299,6 +313,8 @@ export function wireIsland(ctx) {
     if (stepBy) { state.index = Math.max(0, state.index + Number(stepBy.dataset.islandStep)); state.change = ''; state.hover = false; state.sig = ''; syncIsland(); return; }
     if (event.target.closest('[data-island-change-open]')) { state.change = asks(ctx)[state.index]?.id || ''; state.hover = false; state.sig = ''; syncIsland(); setTimeout(() => island.querySelector('textarea')?.focus()); return; }
     if (event.target.closest('[data-island-cancel]')) { delete state.drafts[state.change]; state.change = ''; state.sig = ''; syncIsland(); return; }
+    const online = event.target.closest('[data-island-net]');
+    if (online) { fold(); ctx.open('net', online.dataset.islandNet); return; }
     const go = event.target.closest('[data-island-open]');
     if (go) { openInNeedsYou(ctx, go.dataset.islandOpen); return; }
     const progOpen = event.target.closest('[data-prog-open]');

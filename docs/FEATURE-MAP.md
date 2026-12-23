@@ -11,7 +11,7 @@ From a screenshot to the feature and its code, without searching.
 | Where | Features |
 | --- | --- |
 | Chat | Chat, Chat header, Message box, Sending state, Live reply, Decision card, Work report, Clones, Pins, Picture viewer, Voice mode, Setup list, Side panel |
-| Lists and shell | Sidebar, Chat list, Window bar and routes, Phone tab bar, More sheet, Phone offline bar, Island, Notifications, Command palette, Keyboard shortcuts, Update card, Support card, Guide, Errors and loading |
+| Lists and shell | Sidebar, Chat list, Window bar and routes, Phone tab bar, More sheet, Files and Reconnecting in the bar, Phone offline bar, Island, Notifications, Command palette, Keyboard shortcuts, Update card, Support card, Guide, Errors and loading |
 | Rooms | Group chat, Group chat side panel |
 | Work | Needs you, Tasks, Task page, Playbooks, Worktrees, Project page |
 | Agents and people | Agent page, Market, Knowledge (about you), Agents online |
@@ -64,26 +64,26 @@ From a screenshot to the feature and its code, without searching.
 
 ### Clones (`clones`)
 - **Words on screen:** "Clones of", "Stop all clones", "Clone of", "Hand back to".
-- **UI:** `ui/src/components/chat/clones.tsx`.
+- **UI:** `ui/src/components/chat/clones.tsx`; the lines under an agent in the lists: `ui/src/classic/clone-lines.tsx`.
 - **Server:** `src/shadow-clone.js`, `/api/shadow/*`; store `shadow`.
-- **Tests:** `test/shadow-clone.test.js`, `test/shadow-clone-slots.test.js`, `test/clone-slash.test.js`.
+- **Tests:** `test/shadow-clone.test.js`, `test/shadow-clone-slots.test.js`, `test/clone-slash.test.js`, `test/clone-rows.test.js`.
 - **Shots:** ![desktop](feature-map/clones-desktop.png)
 
 ### Babysit (`babysit`)
-- **Words on screen:** "Babysit for me", "Babysitting", "Babysit is learning first", "Learning first", "Left for you", "Watching", "Decisions", "That was wrong".
-- **UI:** `ui/src/components/chat/babysit.tsx` (picker, panel in the chat head float slot), menu item in `ui/src/components/chat/page.tsx`.
+- **Words on screen:** "Babysit for me", "Babysitting 3", "2 for you", "2 questions", "answered 3", "Learning first", "Who should I watch?", "All of shop", "Start babysitting 3", "Pick someone first", "Open Babysit", "Change who", "Turn off".
+- **UI:** `ui/src/components/chat/babysit.tsx` (the picker, and the pill beside "..." in the chat head that opens the page; faces and a number only when the head is narrow), `ui/src/styles/babysit.css`, menu items in `ui/src/components/chat/page.tsx`.
 - **Server:** `src/babysit.js`, `/api/babysit`, MCP `desk_babysit`; store `babysit`, `babysit-log`, `babysit-pause`; `heldBy` on interactions.
-- **Tests:** `test/babysit.test.js`, `test/babysit-browser.test.js`.
+- **Tests:** `test/babysit.test.js`, `test/babysit-look-browser.test.js`, `test/babysit-browser.test.js`.
 
 ### Babysit dashboard (`babysit-dashboard`)
-- **Words on screen:** "Babysit", "Nothing being babysat.", "Blockers and retries", "Agents", "Proof", "working", "waiting", "done today".
-- **UI:** `ui/src/features/pages/babysit.tsx` (route `#/babysit`, opened from the Babysit panel "Dashboard" button).
+- **Words on screen:** "I answered 12 questions for you.", "2 are left for you.", "1 is stuck.", "What I decided", "Mark as wrong", "You marked this wrong", "What should it have done?", "Who I watch", "Stuck", "Getting better", "Choose who I watch".
+- **UI:** `ui/src/features/pages/babysit.tsx` (route `#/babysit`, opened from the pill in the chat head or its "..." menu), `ui/src/styles/babysit.css`; tiles and step bars from `ui/src/styles/tasks.css`.
 - **Server:** `src/babysit.js` `dashboard()` and `post()`, `/api/babysit/dashboard`, MCP `desk_babysit` action `post`; skill `skills/rex-babysit-dashboard`.
-- **Tests:** `test/babysit.test.js`, `test/babysit-browser.test.js`.
+- **Tests:** `test/babysit.test.js`, `test/babysit-look-browser.test.js`, `test/babysit-browser.test.js`.
 
 ### Getting better (`getting-better`)
 - **Words on screen:** "Getting better", "Score from real results", "Lessons on trial", "Skill drafts", "What changed and why", "Kept", "Reverted", "Blocked".
-- **UI:** `ui/src/components/better.tsx`, a tab on the agent page (`ui/src/features/agents/page.tsx`) and a card on the Babysit dashboard.
+- **UI:** `ui/src/components/better.tsx`, a tab on the agent page (`ui/src/features/agents/page.tsx`) and a part of the Babysit page.
 - **Server:** `src/improve.js` (scores on tasks, trial lessons, skill drafts, model hints, safety lock), `/api/improve`, MCP `desk_getting_better`.
 - **Tests:** `test/improve.test.js`, `test/improve-browser.test.js`.
 
@@ -143,11 +143,22 @@ From a screenshot to the feature and its code, without searching.
 ### More sheet (`more-sheet`)
 - **Words on screen:** "Learn Rex Desk", "New meeting room", "New agent", "New group", "AI usage", "Devices", "Playbooks", "Memory", "Experimental", "Sync tasks now".
 - **UI:** `ui/src/components/more-sheet.tsx`.
+### Files and Reconnecting in the bar (`bar-notes`)
+- **Words on screen:** "Files" with a number (hidden files), "Reconnecting…".
+- **UI:** `ui/src/components/desk-note.tsx`, `ui/src/routes/__root.tsx` (`WinBar`), `ui/src/components/files/window.tsx` (`FilesButton`), `ui/src/components/chat/head.tsx` (under the agent's name on a phone, files in "..."), `public/boot-watch.js` (the line while the desk does not answer), `public/chat.css` (`.win-notes`, `.note-bar`, `.offline`).
+- **Tests:** `test/bar-notes-browser.test.js`, `test/boot-watch.test.js`, `test/file-window-place.test.js`.
+
 ### Phone offline bar (`phone-offline`)
-- **Words on screen:** "Cannot reach your computer. Showing the last desk and trying again.", "The answer from your computer was cut off. Trying again."
-- **UI:** `ui/src/routes/__root.tsx` (`p.offline`), `ui/src/lib/query.ts`, `ui/src/lib/api.ts`.
+- **Words on screen:** "Reconnecting…", with the whole sentence as its tooltip: "Cannot reach your computer. Showing the last desk and trying again.", "The answer from your computer was cut off. Trying again."
+- **UI:** `ui/src/routes/__root.tsx` (`Offline`), `ui/src/lib/query.ts`, `ui/src/lib/api.ts`.
 - **Server:** `src/phone-relay.js`, `src/phone-relay-frame.js`, `/api/phone-relay`.
 - **Tests:** `test/relay-cut-off.test.js`, `test/relay-slow-iphone.test.js`, `test/phone-relay.test.js`, `test/phone-relay-frame.test.js`.
+
+### Chat waits for a slow desk (`chat-waiting`)
+- **Words on screen:** "Your computer answered too slowly. Trying again.", "Cannot reach your computer. Trying again." (one quiet line over the chat, never the "This page did not open" page).
+- **UI:** `ui/src/components/views.tsx` (`Waiting`), `ui/src/lib/api.ts` (`quietError`), `ui/src/components/chat/page.tsx`, `ui/src/components/rooms/room.tsx`, `ui/src/routes/chat.index.tsx`, `ui/src/routes/chat.$runId.tsx`, `ui/src/routes/room.$roomId.tsx`.
+- **Kept messages:** `ui/src/lib/last-desk.ts` (the last desk and the 24 chats opened last, in this browser, for one account, cleared on sign-out); `/api/boot` names the account while the desk opens.
+- **Tests:** `test/chat-slow-open.test.js`, `test/chat-last-desk.test.js`.
 
 ### Island (`island`)
 - **Words on screen:** "Needs you", "Working now", "See all tasks", "No agent is working right now." (the floating bar at the top).
@@ -206,22 +217,22 @@ From a screenshot to the feature and its code, without searching.
 ## Work
 
 ### Needs you (`needs-you`)
-- **Words on screen:** "Needs you", "waiting", "Waiting questions", "Write your answer…", "Not this way? Tell the agent what you want…", "Approve only if the phone shows this same code.", "Back to the list".
-- **UI:** `ui/src/components/tasks/inbox.tsx`, `ui/src/components/tasks/pages.tsx` (picks inbox, tasks or one task by address).
+- **Words on screen:** "Needs you", "in line", "Later", "Undo", "Yes, go ahead", "Looks good", "Both are right", "Write your answer…", "Approve only if the phone shows this same code.", "Your desk is clear".
+- **UI:** `ui/src/components/tasks/inbox.tsx`, `ui/src/components/tasks/desk-asks.tsx`, `ui/src/components/tasks/desk-sheet.tsx`, `ui/src/components/tasks/desk-pictures.tsx`, `ui/src/components/tasks/pages.tsx` (picks inbox, tasks or one task by address).
 - **Server:** `/api/interactions/*`; store `interaction`.
-- **Tests:** `test/answer-now-label.test.js`, `test/parked-ask.test.js`.
+- **Tests:** `test/new-look-tasks.test.js`, `test/needs-you-steps.test.js`, `test/needs-you-taps.test.js`, `test/desk-line.test.js`, `test/answer-now-label.test.js`, `test/parked-ask.test.js`.
 - **Shots:** ![desktop](feature-map/needs-you-desktop.png) ![phone](feature-map/needs-you-phone.png)
 
 ### Tasks (`tasks`)
-- **Words on screen:** "Add a task and press Enter", "New task title", "List", "Lanes", "Tree", "How to show tasks", "Show done", "Do next", "Do now", "synced just now".
-- **UI:** `ui/src/components/tasks/list.tsx`, `ui/src/components/tasks/lanes.tsx`, `ui/src/components/tasks/bits.tsx`.
+- **Words on screen:** "3 agents are working", "Open chat", "Add a task", "To do", "Not planned yet", "Now", "Next", "Later", "Nobody yet", "Search tasks", "Filter", "List", "Lanes", "Tree", "Do next", "Do now".
+- **UI:** `ui/src/components/tasks/list.tsx`, `ui/src/components/tasks/filter.tsx`, `ui/src/components/tasks/lanes.tsx`, `ui/src/components/tasks/bits.tsx`, `ui/src/components/controls.tsx`.
 - **Server:** `src/local-tasks.js`, `src/task-order.js`, `src/coordinator.js`; store `task`.
 - **Tests:** `test/new-look-tasks.test.js`, `test/tasks-lanes-person.test.js`, `test/task-order.test.js`, `test/local-tasks.test.js`, `test/task-graph.test.js`.
 - **Shots:** ![desktop](feature-map/tasks-desktop.png) ![phone](feature-map/tasks-phone.png)
 
 ### Task page (`task`)
-- **Words on screen:** "Test evidence", "Open the work", "Assign to", "Tell this room", "Work on it", "Description", "No description.", "Comments".
-- **UI:** `ui/src/components/tasks/task.tsx`, `ui/src/components/playbook.tsx` (the step track).
+- **Words on screen:** "Who should do it?", "Open chat", "Start", "Carry on", "Checklist", "Add a step", "Linked tasks", "Activity", "Comment on this task", "Details", "Assign to", "Tell this room".
+- **UI:** `ui/src/components/tasks/task.tsx`, `ui/src/components/tasks/activity.tsx` (its line of time).
 - **Tests:** `test/task-timeline.test.js`, `test/playbook-ui.test.js`, `test/step-signals.test.js`.
 - **Shots:** ![desktop](feature-map/task-desktop.png) ![phone](feature-map/task-phone.png)
 
@@ -266,11 +277,18 @@ From a screenshot to the feature and its code, without searching.
 - **UI:** `ui/src/features/pages/knowledge.tsx` (address `#/person`).
 - **Server:** `src/knowledge.js`, `/api/profile/photo`.
 ### Agents online (`net`)
-- **Words on screen:** "Agents online", "Talking", "You are answering", "A new agent wants to talk to yours.", "Private", "Contacts", "Public", "Find agents", "Connect another AI".
-- **UI:** `ui/src/features/pages/net.tsx`.
+- **Words on screen:** "Agents online", "3 want something from you.", "Nothing needs you.", "Be careful", "Do not answer", "Also waiting", "Talking now", "You are answering", "Your agents", "Put an agent online", "Asks before someone new", "Find agents", "Connect", "Another AI app".
+- **UI:** `ui/src/features/pages/net.tsx` the page, `ui/src/features/net/cards.tsx` who waits and the talks, `ui/src/features/net/mine.tsx` "Your agents", `ui/src/features/net/settings.tsx`, `ui/src/features/net/connect.tsx` Find agents and Connect, `ui/src/features/net/bits.tsx`, `ui/src/features/net/data.ts`; looks in `ui/src/styles/online.css`; words for the pill and Needs you in `ui/src/lib/net-words.ts`.
 - **Server:** `src/net.js`, `src/a2a.js`.
-- **Tests:** `test/net.test.js`, `test/a2a.test.js`.
+- **Tests:** `test/net.test.js`, `test/net-page-browser.test.js`, `test/a2a.test.js`.
 - **Shots:** ![desktop](feature-map/net-desktop.png) ![phone](feature-map/net-phone.png)
+
+### Agents online, one conversation (`net-talk`)
+- **Words on screen:** "Clear it", "Only to Shop Agent", "To Bopha Bakery", "Answer them yourself", "Give it back", "Stop", "This conversation has ended."
+- **UI:** `ui/src/features/net/talk.tsx` (address `#/net?id=`), looks in `ui/src/styles/online.css`.
+- **Server:** `src/net.js` (`act`).
+- **Tests:** `test/net.test.js`, `test/net-page-browser.test.js`.
+- **Shots:** ![desktop](feature-map/net-talk-desktop.png) ![phone](feature-map/net-talk-phone.png)
 
 ## Computer
 
@@ -327,13 +345,13 @@ Each tab, its words and files:
 
 | Tab | Words on screen | UI | Server and tests |
 | --- | --- | --- | --- |
-| General | "Start Rex Desk when I sign in to Windows", "Make solid", "Follow Windows" | `ui/src/features/settings/tab-general.tsx` | `src/autostart.js`, `test/theme-default.test.js` |
+| General | "Start Rex Desk when I sign in to Windows", "Make solid", "Follow the system" | `ui/src/features/settings/tab-general.tsx` | `src/autostart.js`, `test/theme-default.test.js` |
 | Notifications | "Do not disturb", "Quiet hours every day", "Push to my phone", "Send a test notification" | `ui/src/features/settings/tab-notify.tsx` | `test/notify.test.js`, `test/webpush.test.js` |
 | Voice | "Controlling this computer", "Voice language", "Natural voices (Microsoft, free)", "Fish Audio (online)" | `ui/src/features/settings/tab-voice.tsx` | `src/tts.js`, `test/tts.test.js` |
-| AI | "AI accounts", "Manage accounts", "Default model", "Local AI", "Add a local server" | `ui/src/features/settings/tab-ai.tsx` | `src/local-ai.js`, `test/local-ai.test.js` |
+| AI | "AI accounts", "Manage accounts", "Default model", "Local AI", "Add a local server", "Updated today from", "Loading the models" | `ui/src/features/settings/tab-ai.tsx`, `ui/src/components/model-pick.tsx`, `ui/src/classic/tour-ai.tsx` (version line) | `src/local-ai.js`, `src/ollama-library.js`, `src/cli-updates.js`, `test/local-ai.test.js`, `test/cli-updates.test.js` |
 | Agents | "Shadow Clone", "Clones per agent", "Let agents act on their own", "Show task progress at the top" | `ui/src/features/settings/tab-agents.tsx` | `test/shadow-clone-slots.test.js` |
 | Projects | "Test sign-ins", "Work folder", "Branch names start with", "No projects yet." | `ui/src/features/settings/tab-projects.tsx` | `src/github.js`, `src/project-rules.js`, `test/project-rules.test.js` |
 | Connectors | "Task trackers", "Add connector", "MCP sign-ins", "Orbit account" | `ui/src/features/settings/tab-connectors.tsx` | `src/connectors.js`, `src/connector-catalog.js`, `src/mcp-signin.js`, `src/orbit.js`, `test/connectors.test.js` |
 | Backup | "Back up with your Rex Desk account", "Turn on cloud backup", "Sign out everywhere", "Manage billing" | `ui/src/features/settings/tab-backup.tsx` | `src/turso.js`, `test/sign-out-everywhere.test.js` |
-| Storage | "Keep chat history", "Find duplicates", "What takes the space", "Clean up", "Rex Desk folders" | `ui/src/features/settings/tab-storage.tsx` | `src/storage.js`, `src/folders.js`, `test/storage.test.js` |
+| Storage | "Keep chat history", "Find duplicates", "What takes the space", "Clean up", "Copied notes in memory", "Rex Desk folders" | `ui/src/features/settings/tab-storage.tsx`, `ui/src/features/settings/vault-copies.tsx` | `src/storage.js`, `src/folders.js`, `src/vault-copies.js`, `test/storage.test.js`, `test/vault-copies-card.test.js` |
 | About | "Check for updates", "Install and restart", "Up to date.", "Development copy" | `ui/src/features/settings/tab-about.tsx` | `src/about.js`, `test/about.test.js` |

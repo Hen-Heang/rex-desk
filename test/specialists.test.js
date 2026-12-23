@@ -4,7 +4,7 @@ import { mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { Store } from '../src/store.js';
 import { Desk } from '../src/coordinator.js';
-import { temporary } from './helpers.js';
+import { listClaudeModels, temporary } from './helpers.js';
 
 function setup() {
   const projects = temporary('projects'), directory = path.join(projects, 'shop');
@@ -53,7 +53,7 @@ test('rename moves the card; duplicate copies the rules under a new name', () =>
 });
 
 test('editing a specialist updates its rules and model; removing deletes the card', () => {
-  const { desk } = setup();
+  const { desk, store } = setup(); listClaudeModels(store);
   const agent = desk.specialists.create({ name: 'Shopkeeper', projectSlug: 'shop' });
   const updated = desk.specialists.update(agent.id, { rules: 'Ask before schema changes.', model: 'Opus 5.5' });
   assert.equal(updated.model, 'claude-opus-5-5', 'a typed model name becomes the listed id');
@@ -241,10 +241,11 @@ test('L62: a project agent starts lean and loads app help, the second brain and 
   assert.match(desk.prompt({ id: 'm1', role: 'coordinator', main: true, taskIds: [], prompt: 'hi' }), /Restart Rex Desk server/, 'the main agent keeps the app help');
 });
 
-test('L63: an agent sets "Start a fresh chat at" through desk_setting, and "sonnet" picks the Sonnet model for any agent', async () => {
+test('L63: a manager agent sets "Start a fresh chat at" through desk_setting, and "sonnet" picks the Sonnet model for any agent', async () => {
   const { desk, store } = setup();
   const { createMcp } = await import('../src/mcp.js');
   const agent = desk.specialists.create({ name: 'Shopkeeper', projectSlug: 'shop' });
+  desk.specialists.setManager(agent.id, true);
   store.put('run', 'r1', { id: 'r1', role: 'specialist', specialistId: agent.id, state: 'running', permissionMode: 'bypassPermissions', createdAt: new Date().toISOString() });
   const server = createMcp(desk, { role: 'specialist', runId: 'r1' });
   const out = JSON.parse((await server._registeredTools.desk_run.handler({ use: 'desk_setting', input: { setting: 'freshChatAt', value: 150000 } }, {})).content[0].text);

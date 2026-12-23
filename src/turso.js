@@ -8,8 +8,9 @@ import { randomUUID } from 'node:crypto';
 import { SHARED, BACKUP_PARTS, MEMORY_KINDS, shared as isShared } from './store.js';
 import { FileBackup } from './file-backup.js';
 import { AccountLink, accountMe } from './rexdesk-account.js';
-export const FULL = /size limit|SQLITE_FULL|database or disk is full|storage (quota|limit)|exceeded.*(storage|size)/i;
-export const SPACE_MS = 30 * 60000;
+import { FULL, NO_NETWORK, REJECTED, TIMEOUT, UploadQueue, requestLimit } from './upload-queue.js';
+export { FULL };
+const CLOSE_MS = 5000, SPACE_MS = 30 * 60000, STILL_MS = 5 * 60000, TELL_MS = 10 * 60000;
 import { development } from './folders.js';
 
 const DEV_CLOUD_OFF = 'This is a development copy of Rex Desk, so cloud backup is off. Start it with REX_DEV_CLOUD=1 to use a cloud database.';
@@ -23,9 +24,11 @@ export function uploadedOf(pending) {
   for (const item of pending) {
     const args = JSON.parse(item.args);
     if (/^INSERT INTO rex_shared\(/.test(item.sql)) {
-      const [kind, id, value, deleted, v] = args; if (v && (!shared || String(v) < shared)) shared = String(v);
-      let parsed = null; try { parsed = deleted ? null : JSON.parse(value); } catch { continue; }
-      records.push({ kind, id, value: parsed, deleted: Boolean(Number(deleted)), v: String(v) });
+      for (let at = 0; at < args.length; at += 7) {
+        const [kind, id, value, deleted, v] = args.slice(at, at + 7); if (v && (!shared || String(v) < shared)) shared = String(v);
+        let parsed = null; try { parsed = deleted ? null : JSON.parse(value); } catch { continue; }
+        records.push({ kind, id, value: parsed, deleted: Boolean(Number(deleted)), v: String(v) });
+      }
     }
     else if (/^INSERT INTO rex_chat\(workspace,uid,run_id,kind,/.test(item.sql)) { const [, uid, run_id, kind, visible, value, created_at, v] = args; rows.push({ uid, run_id, kind, visible, value, created_at, v, deleted: 0 }); }
     else if (/^INSERT INTO rex_chat\(workspace,uid,run_id,v,/.test(item.sql)) { const [, uid, run_id, v] = args; rows.push({ uid, run_id, kind: null, visible: null, value: null, created_at: null, v, deleted: 1 }); }
@@ -35,7 +38,7 @@ export function uploadedOf(pending) {
 }
 
 export class TursoSync {
-  constructor(store, { clientFactory = createClient, retryMs = 30000, accountFetcher, accountApi } = {}) {
+  constructor(store, { clientFactory = createClient, retryMs = 30000, accountFetcher, accountApi, queue } = {}) {
     this.store = store; this.clientFactory = clientFactory; this.retryMs = retryMs; this.state = 'local'; this.error = ''; this.ready = false;
     this.account = new AccountLink(store, { ...(accountFetcher ? { fetcher: accountFetcher } : {}), ...(accountApi ? { base: accountApi } : {}) });
     this.connectionFile = path.join(store.directory, 'turso.connection');
@@ -45,7 +48,7 @@ export class TursoSync {
     if (!existsSync(workspaceFile)) writeFileSync(workspaceFile, randomUUID(), { flag: 'wx', mode: 0o600 });
     this.workspace = readFileSync(workspaceFile, 'utf8').trim();
     this.files = new FileBackup(this);
-    store.db.exec('CREATE TABLE IF NOT EXISTS cloud_outbox (sequence INTEGER PRIMARY KEY AUTOINCREMENT, destination TEXT NOT NULL, sql TEXT NOT NULL, args TEXT NOT NULL)');
+    this.queue = new UploadQueue(store.db, queue);
     if (existsSync(this.connectionFile) && !cloudAllowed()) this.error = DEV_CLOUD_OFF;
     else if (existsSync(this.connectionFile)) {
       try { this.connection = JSON.parse(store.decrypt(readFileSync(this.connectionFile, 'utf8'))); }
@@ -55,18 +58,26 @@ export class TursoSync {
   get enabled() { return Boolean(this.connection); }
   status() {
     return { configured: this.enabled, url: this.connection?.url || '', state: this.state, error: this.error,
-      pending: this.enabled ? Number(this.store.db.prepare('SELECT COUNT(*) AS total FROM cloud_outbox WHERE destination=?').get(this.connection.url).total) : 0,
+      pending: this.enabled ? this.queue.count(this.connection.url) : 0, stuck: this.enabled ? this.queue.stuck(this.connection.url) : 0, still: this.still(),
       account: this.account.summary(), accountNote: this.account.ended || '',
       lastSyncedAt: this.lastSyncedAt || '', workspace: this.workspace, parts: this.parts(), files: { error: this.files.error || '', restored: this.files.lastRestored || 0, full: Boolean(this.files.full) }, space: this.space || null };
   }
+  // Whole minutes since a waiting change last went up; 0 while nothing waits or it has only been a moment.
+  still() { const ms = this.enabled && this.queue.since ? Date.now() - this.queue.since : 0; return ms >= STILL_MS ? Math.floor(ms / 60000) : 0; }
+  // Uploads that do not move are told in the chat, at most once a day. Being without internet is not worth a message.
+  tellStill() {
+    if (this.still() * 60000 < TELL_MS || this.away || this.state === 'full' || Date.now() - (this.store.get('meta', 'cloud-still-told')?.at || 0) < 24 * 3600000) return;
+    const told = { minutes: this.still(), waiting: this.queue.count(this.connection.url) };
+    this.store.put('meta', 'cloud-still-told', { at: Date.now() }); this.onSpace?.('still', told);
+  }
   enqueue(sql, args) {
     if (!this.enabled) return;
-    this.store.db.prepare('INSERT INTO cloud_outbox(destination,sql,args) VALUES(?,?,?)').run(this.connection.url, sql, JSON.stringify(args));
+    this.queue.add(this.connection.url, sql, args);
   }
-  shared(kind, id, value, deleted = false) {
+  shared(kind, id, value, deleted = false, version = '') {
     if (!isShared(kind, id) || !value?._v && !deleted) return;
     this.enqueue('INSERT INTO rex_shared(kind,id,value,deleted,v,node,workspace) VALUES(?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET value=excluded.value,deleted=excluded.deleted,v=excluded.v,node=excluded.node,workspace=excluded.workspace WHERE excluded.v > rex_shared.v',
-      [kind, id, deleted ? '' : JSON.stringify(value), deleted ? 1 : 0, deleted ? this.store.stamp() : value._v, this.store.nodeId, this.workspace]);
+      [kind, id, deleted ? '' : JSON.stringify(value), deleted ? 1 : 0, deleted ? version || this.store.stamp() : value._v, this.store.nodeId, this.workspace]);
   }
   async presence(name, agents, { read = true } = {}) {
     if (!this.ready || this.closed) return null;
@@ -126,7 +137,15 @@ export class TursoSync {
     return new Map(rows.rows.map(row => [Number(row.number), String(row.id)]));
   }
   record(kind, id, value) { if (this.store.isPrivate(kind, value)) return; this.shared(kind, id, value); this.enqueue('INSERT INTO rex_records(workspace,kind,id,value) VALUES(?,?,?,?) ON CONFLICT(workspace,kind,id) DO UPDATE SET value=excluded.value', [this.workspace, kind, id, JSON.stringify(value)]); }
-  remove(kind, id) { this.shared(kind, id, null, true); this.enqueue('DELETE FROM rex_records WHERE workspace=? AND kind=? AND id=?', [this.workspace, kind, id]); }
+  remove(kind, id, version = '') { this.shared(kind, id, null, true, version); this.enqueue('DELETE FROM rex_records WHERE workspace=? AND kind=? AND id=?', [this.workspace, kind, id]); }
+  // One statement for up to 100 removed records instead of two for each.
+  removeMany(kind, ids) {
+    for (let at = 0; at < ids.length; at += 100) {
+      const part = ids.slice(at, at + 100), sent = part.filter(id => isShared(kind, id));
+      if (sent.length) this.enqueue(`INSERT INTO rex_shared(kind,id,value,deleted,v,node,workspace) VALUES${sent.map(() => '(?,?,?,?,?,?,?)').join(',')} ON CONFLICT(kind,id) DO UPDATE SET value=excluded.value,deleted=excluded.deleted,v=excluded.v,node=excluded.node,workspace=excluded.workspace WHERE excluded.v > rex_shared.v`, sent.flatMap(id => [kind, id, '', 1, this.store.stamp(), this.store.nodeId, this.workspace]));
+      this.enqueue(`DELETE FROM rex_records WHERE workspace=? AND kind=? AND id IN (${part.map(() => '?').join(',')})`, [this.workspace, kind, ...part]);
+    }
+  }
   removeEvent(sequence) { this.enqueue('DELETE FROM rex_events WHERE workspace=? AND sequence=?', [this.workspace, Number(sequence)]); }
   chatEvent(row) {
     if (!this.store.sharesEvent(row)) return;
@@ -244,6 +263,9 @@ export class TursoSync {
       const level = share >= 0.95 ? 95 : share >= 0.8 ? 80 : 0, before = this.store.get('meta', 'cloud-space-level')?.level || 0;
       if (level !== before) this.store.put('meta', 'cloud-space-level', { level });
       if (level > before) this.onSpace?.(level, this.space);
+      const database = this.space?.database || {}, over = Boolean(database.limit && database.used > database.limit), told = Boolean(this.store.get('meta', 'cloud-database-over')?.over);
+      if (over !== told) this.store.put('meta', 'cloud-database-over', { over });
+      if (over && !told) this.onSpace?.('database', this.space);
       if (this.space?.paid && this.files.unpaid) { this.files.unpaid = false; void this.files.run?.(); }
       if (share < 1 && this.files.full) { this.files.full = false; void this.files.run?.(); }
       this.notify();
@@ -252,26 +274,42 @@ export class TursoSync {
   }
   fail(error) {
     if (FULL.test(String(error?.message || error))) { this.state = 'full'; this.error = 'Your cloud space is full. Everything stays on this computer, and the changes upload by themselves once there is room. Add space on rexdesk.app.'; this.notify(); return; }
-    this.state = 'offline';
-    this.error = String(error.message || error).replaceAll(this.connection?.authToken || '\0', '[redacted]').replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[redacted]');
+    this.state = 'offline'; const reason = String(error.message || error); this.away = NO_NETWORK.test(reason) && !TIMEOUT.test(reason);
+    this.error = TIMEOUT.test(reason) ? 'The cloud took too long to answer. Your changes wait on this computer and are sent again by themselves.' : this.redact(reason);
     this.notify();
   }
+  redact(text) { return text.replaceAll(this.connection?.authToken || '\0', '[redacted]').replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[redacted]'); }
+  // The cloud refused the key: a computer signed in to a Rex Desk account gets a new one at once and carries on, without a restart.
+  keyRefused(error) {
+    this.ready = false; this.fail(error);
+    if (!this.closed && !this.renewing && this.account.due?.(this.connection, { failing: true })) this.renewing = setTimeout(() => { this.renewing = null; void this.open(); }, 50);
+    else if (!this.account.signedIn) { this.error = 'The cloud database no longer accepts its key. Your changes wait on this computer. Connect it again with a new key.'; this.notify(); }
+  }
   open() {
-    if (!this.enabled || this.closed) return Promise.resolve(this.status());
+    if (this.closed) return Promise.resolve(null);
+    if (!this.enabled) return Promise.resolve(this.status());
     this.opening ||= this.connectNow().finally(() => { this.opening = null; });
     return this.opening;
   }
-  retry() { if (this.closed) return Promise.resolve(); return this.ready && !this.account.due(this.connection) ? this.flush() : this.open(); }
+  retry() { if (this.closed) return Promise.resolve(); this.tellStill(); return this.ready && !this.account.due(this.connection) ? this.flush() : this.open(); }
+  // The desk may close at any await here (close() waits only a moment): from then on nothing of the desk is touched any more.
   async connectNow() {
     if (this.flushing) await this.flushing;
-    if (this.account.due(this.connection, { failing: this.state === 'offline' && !this.ready })) {
+    if (this.closed) return null;
+    if (this.account.due(this.connection, { failing: ['offline', 'connecting'].includes(this.state) && !this.ready })) {
       const authToken = await this.account.freshKey();
       if (authToken) { this.connection = { ...this.connection, authToken }; writeFileSync(this.connectionFile, this.store.encrypt(JSON.stringify(this.connection)), { mode: 0o600 }); }
     }
+    if (this.closed) return null;
     this.state = 'connecting'; this.notify();
     try {
       this.client?.close();
-      this.client = this.clientFactory({ ...this.connection, fetch: (input, options = {}) => fetch(input, { ...options, signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) }) });
+      this.client = this.clientFactory({ ...this.connection, fetch: async (input, options = {}) => {
+        const late = AbortSignal.timeout(requestLimit()), client = this.client;
+        const response = await fetch(input, { ...options, signal: options.signal ? AbortSignal.any([options.signal, late]) : late });
+        if (response.status === 401 && this.ready && client === this.client) this.keyRefused(new Error('The cloud refused the key of this computer.'));
+        return response;
+      } });
       await this.client.batch([
         'CREATE TABLE IF NOT EXISTS rex_records (workspace TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(workspace,kind,id))',
         'CREATE TABLE IF NOT EXISTS rex_shared (kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, v TEXT NOT NULL, node TEXT NOT NULL, PRIMARY KEY(kind,id))',
@@ -291,20 +329,21 @@ export class TursoSync {
       for (const table of ['rex_shared', 'rex_presence']) await this.client.execute({ sql: `UPDATE ${table} SET workspace=? WHERE workspace IS NULL AND node IN (?, ?)`, args: [this.workspace, this.store.nodeId, this.workspace] }).catch(() => {});
       if (this.store.auth?.kdf) await this.client.batch([{ sql: 'INSERT INTO rex_workspaces(workspace,name,kdf,sealed_key,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(workspace) DO UPDATE SET name=excluded.name,kdf=excluded.kdf,sealed_key=excluded.sealed_key,updated_at=excluded.updated_at',
         args: [this.workspace, this.store.auth.name, JSON.stringify(this.store.auth.kdf), this.store.auth.sealedKey, new Date().toISOString()] }], 'write');
+      if (this.closed) return null;
       const pending = existsSync(this.pendingRestore);
       if ((this.store.fresh || pending) && !existsSync(this.marker)) {
         if (!pending) writeFileSync(this.pendingRestore, new Date().toISOString(), { mode: 0o600 });
-        await this.restoreIfAvailable();
+        await this.restoreIfAvailable(); if (this.closed) return null;
         rmSync(this.pendingRestore, { force: true });
       }
       const marker = existsSync(this.marker) ? JSON.parse(readFileSync(this.marker, 'utf8')) : null;
       if (marker?.url !== this.connection.url || marker?.workspace !== this.workspace) this.seed();
       this.ready = true; this.error = '';
-      await this.flush();
+      await this.flush(); if (this.closed) return null;
       if (this.state === 'connected') writeFileSync(this.marker, JSON.stringify({ url: this.connection.url, workspace: this.workspace }), { mode: 0o600 });
       if (this.state === 'connected' && this.restoring) { this.restoring = false; void this.files.restoreMissing().then(result => { this.files.lastRestored = result.restored; if (result.restored) this.notify?.(); }, error => { this.files.error = String(error.message || error); }).finally(() => { if (this.state === 'connected') void this.files.run(); }); }
       else if (this.state === 'connected') void this.files.run();
-    } catch (error) { this.ready = false; this.fail(error); }
+    } catch (error) { if (this.closed) return null; this.ready = false; this.fail(error); }
     if (!this.retryTimer && !this.closed) { this.retryTimer = setInterval(() => void this.retry(), this.retryMs); this.retryTimer.unref(); }
     void this.checkSpace();
     if (!this.spaceTimer && !this.closed) { this.spaceTimer = setInterval(() => void this.checkSpace(), SPACE_MS); this.spaceTimer.unref(); }
@@ -345,17 +384,21 @@ export class TursoSync {
     if (this.status().pending) return { pulled: false, reason: 'Local changes arrived while pulling; they upload first.' };
     const local = new Map(db.prepare('SELECT kind,id,value FROM records').all().map(row => [key(row.kind, row.id), row]));
     const remoteKeys = new Set(remote.map(row => key(row.kind, row.id)));
-    const changed = remote.filter(row => !own(row) && local.get(key(row.kind, row.id))?.value !== row.value);
+    // The same two rules as in applyRemote: vault copies taken out here stay out, and one that must stay here is not dropped.
+    const refused = row => row.kind === 'memnote' && !local.has(key(row.kind, row.id)) && Boolean(this.store.refuseNote?.(JSON.parse(row.value)));
+    const changed = remote.filter(row => !own(row) && local.get(key(row.kind, row.id))?.value !== row.value && !refused(row));
     this.store.transaction(() => {
       const put = db.prepare('INSERT INTO records(kind,id,value) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET value=excluded.value');
       for (const row of changed) put.run(row.kind, row.id, row.value);
-      this.store.privateAgents = null; this.store.clearListCache();
-      const gone = [...local.values()].filter(row => !own(row) && !remoteKeys.has(key(row.kind, row.id)) && !this.store.isPrivate(row.kind, JSON.parse(row.value)));
+      // Asked after the new rows are in: a note that just arrived can link to a copy, which then stays.
+      this.store.privateAgents = null; this.store.rewritten();
+      const stays = new Set([...local.values()].filter(row => row.kind === 'memnote' && !remoteKeys.has(key(row.kind, row.id)) && this.store.keepsNote?.(JSON.parse(row.value))).map(row => row.id));
+      const gone = [...local.values()].filter(row => !own(row) && !remoteKeys.has(key(row.kind, row.id)) && !(row.kind === 'memnote' && stays.has(row.id)) && !this.store.isPrivate(row.kind, JSON.parse(row.value)));
       const drop = db.prepare('DELETE FROM records WHERE kind=? AND id=?');
       for (const row of gone) drop.run(row.kind, row.id);
       this.store.privateAgents = null;
     });
-    this.store.clearListCache();
+    this.store.rewritten();
     const records = { rows: remote }, events = { rows: arrived };
     this.store.token = this.store.decrypt(this.store.get('secret', 'mcp-token'));
     const alive = pid => { if (!pid) return false; try { process.kill(Number(pid), 0); return true; } catch { return false; } };
@@ -370,16 +413,17 @@ export class TursoSync {
     if (token) this.store.decrypt(JSON.parse(token.value));
     // Memory comes first on a new computer: notes are in place before the (much larger) chat history downloads.
     const memoryRows = records.rows.filter(row => MEMORY_KINDS.has(row.kind));
-    if (memoryRows.length) { this.store.transaction(() => { const insert = this.store.db.prepare('INSERT INTO records(kind,id,value) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET value=excluded.value'); for (const row of memoryRows) insert.run(row.kind, row.id, row.value); }); this.store.clearListCache(); this.store.emit('change', { kind: 'memnote', id: '' }); this.onMemory?.(); }
+    if (memoryRows.length) { this.store.transaction(() => { const insert = this.store.db.prepare('INSERT INTO records(kind,id,value) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET value=excluded.value'); for (const row of memoryRows) insert.run(row.kind, row.id, row.value); }); this.store.rewritten(); this.onMemory?.(); }
     const events = { rows: await this.cloudEvents() };
     this.store.transaction(() => {
-      this.store.db.prepare('DELETE FROM cloud_outbox WHERE destination=?').run(this.connection.url);
+      this.queue.clear(this.connection.url);
       const insert = this.store.db.prepare('INSERT INTO records(kind,id,value) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET value=excluded.value');
       for (const row of records.rows) insert.run(row.kind, row.id, row.value);
       const event = this.store.db.prepare('INSERT OR REPLACE INTO events(sequence,run_id,kind,visible,value,created_at) VALUES(?,?,?,?,?,?)');
+      this.store.db.exec("DELETE FROM records WHERE kind='chatlinks'");
       for (const row of events.rows) event.run(Number(row.sequence), row.run_id, row.kind, Number(row.visible), row.value, row.created_at);
     });
-    this.store.clearListCache();
+    this.store.rewritten();
     this.store.token = this.store.decrypt(this.store.get('secret', 'mcp-token'));
     await this.adoptIdentity(events.rows);
     for (const run of this.store.list('run')) if (['running', 'queued', 'waiting', 'starting', 'verifying'].includes(run.state)) this.store.put('run', run.id, { ...run, state: 'interrupted', error: 'Restored from Turso. Resume this run explicitly.' });
@@ -418,22 +462,24 @@ export class TursoSync {
   }
   async flush() {
     if (this.flushing) return this.flushing;
-    if (!this.ready || this.closed) return this.status();
+    if (this.closed) return null;
+    if (!this.ready) return this.status();
     this.flushing = (async () => {
       await Promise.resolve();
       try {
-        this.state = 'syncing';
-        while (!this.closed) {
-          const pending = this.store.db.prepare('SELECT * FROM cloud_outbox WHERE destination=? ORDER BY sequence LIMIT 50').all(this.connection.url);
-          if (!pending.length) break;
-          await Promise.race([this.client.batch(pending.map(row => ({ sql: row.sql, args: JSON.parse(row.args) })), 'write'), new Promise((resolve, reject) => { const timer = setTimeout(() => reject(new Error('The cloud did not answer in time; the changes are kept and sent again.')), 60000); timer.unref?.(); })]);
-          this.store.transaction(() => { const remove = this.store.db.prepare('DELETE FROM cloud_outbox WHERE sequence=?'); for (const row of pending) remove.run(row.sequence); });
-          try { this.onUploaded?.(uploadedOf(pending)); } catch {}
-        }
-        this.state = 'connected'; this.error = ''; this.lastSyncedAt = new Date().toISOString();
-      } catch (error) { this.fail(error); }
-      finally { this.flushing = null; this.notify(); }
-      if (this.state === 'connected' && this.status().pending) this.schedule();
+        this.state = 'syncing'; const client = this.client, url = this.connection.url;
+        await this.queue.drain(client, url, {
+          stop: () => Boolean(this.closed || !this.ready || client !== this.client || (this.closing && Date.now() > this.closing)),
+          sent: rows => { if (this.state !== 'syncing') { this.state = 'syncing'; this.error = ''; this.notify(); } this.onUploaded?.(uploadedOf(rows)); },
+          slow: error => { if (this.state === 'syncing') this.fail(error); },
+          swept: sql => { if (/visible=0/.test(sql)) this.store.put('meta', 'cloud-hidden-swept', { at: Date.now() }); },
+          redact: text => this.redact(text),
+        });
+        if (this.ready) { this.state = 'connected'; this.error = ''; this.lastSyncedAt = new Date().toISOString(); }
+      } catch (error) { if (!this.closed) { if (REJECTED.test(String(error?.message || error)) && !FULL.test(String(error?.message || error))) this.keyRefused(error); else this.fail(error); } }
+      finally { this.flushing = null; if (!this.closed) this.notify(); }
+      if (this.closed) return null;
+      if (this.state === 'connected' && this.queue.due(this.connection.url)) this.schedule();
       return this.status();
     })();
     return this.flushing;
@@ -474,17 +520,18 @@ export class TursoSync {
     try { this.client?.close(); } catch {}
     this.client = null; this.connection = null; this.ready = false; this.state = 'local'; this.error = ''; this.space = null;
     rmSync(this.connectionFile, { force: true }); rmSync(this.marker, { force: true });
-    if (old) this.store.db.prepare('DELETE FROM cloud_outbox WHERE destination=?').run(old);
+    if (old) this.queue.clear(old);
     if (this.account.saved?.url) this.account.save({ token: this.account.saved.token, expiresAt: this.account.saved.expiresAt, user: this.account.saved.user }, {});
     this.notify();
     return this.status();
   }
+  // At most CLOSE_MS in all, however slow the cloud is. What is not up by then stays in the queue, also what was on its way: it is sent again.
   async close() {
-    clearTimeout(this.timer); clearInterval(this.retryTimer); clearInterval(this.filesTimer); clearTimeout(this.files.soonTimer);
-    if (this.files.running) await this.files.running.catch(() => {});
-    if (this.opening) await this.opening;
-    if (this.ready) await this.flush();
-    if (this.ready && this.client) await Promise.race([this.client.execute({ sql: 'UPDATE rex_presence SET at=0 WHERE node=? AND workspace=?', args: [this.store.nodeId, this.workspace] }).catch(() => {}), new Promise(resolve => setTimeout(resolve, 3000))]);
+    const until = Date.now() + CLOSE_MS; this.closing = until - 1500;
+    clearTimeout(this.timer); clearTimeout(this.renewing); clearInterval(this.retryTimer); clearInterval(this.filesTimer); clearTimeout(this.files.soonTimer);
+    const within = async (work, end) => { let timer; await Promise.race([Promise.resolve(work).catch(() => {}), new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, end - Date.now())); })]); clearTimeout(timer); };
+    await within((async () => { await this.files.running?.catch(() => {}); await this.opening; if (this.ready) await this.flush(); })(), until - 1000);
+    if (this.ready && this.client) await within(this.client.execute({ sql: 'UPDATE rex_presence SET at=0 WHERE node=? AND workspace=?', args: [this.store.nodeId, this.workspace] }), until);
     this.closed = true;
     clearInterval(this.retryTimer); clearInterval(this.spaceTimer); clearInterval(this.filesTimer);
     this.retryTimer = this.spaceTimer = this.filesTimer = null;

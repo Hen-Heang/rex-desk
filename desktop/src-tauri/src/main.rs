@@ -22,12 +22,32 @@ use tauri::{
     Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
+// A minimized window, or one closed to the tray, still says "visible" to its page in WebView2, so the page is told here: the
+// motion that shows who is working stops then (ui/src/lib/rest.ts). Asked again after every page load, which forgets it.
+static OUT_OF_SIGHT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+fn tell_sight(window: &tauri::WebviewWindow, loaded: bool) {
+    let out = window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true);
+    let label = window.label().to_string();
+    let changed = {
+        let mut list = OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        let was = list.contains(&label);
+        if out && !was { list.push(label) } else if !out && was { list.retain(|item| *item != label) }
+        was != out
+    };
+    if changed || loaded { let _ = window.eval(&sight_script(out)); }
+}
+fn sight_script(out: bool) -> String { format!("window.__rexOutOfSight={out};window.dispatchEvent(new Event('rex-sight'))") }
+fn sight_event(window: &tauri::WebviewWindow, event: &WindowEvent) {
+    if matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(_)) { tell_sight(window, false); }
+}
+
 fn show_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         fix_size(&window);
         let _ = window.set_focus();
+        tell_sight(&window, false);
     }
 }
 
@@ -77,6 +97,8 @@ fn home_url(runtime: &Runtime) -> tauri::Url {
     url
 }
 static OPENED: AtomicUsize = AtomicUsize::new(0);
+// The label of the files' own window (/files), so a click on a file in any chat can bring it to the front.
+static FILES_WINDOW: Mutex<String> = Mutex::new(String::new());
 static SOLID: AtomicUsize = AtomicUsize::new(100);
 const LEAST_SOLID: usize = 20;
 
@@ -366,10 +388,12 @@ fn detach(app: &tauri::AppHandle, key: &str, saved: Option<(f64, f64, f64, f64)>
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        tell_sight(&window, false);
         return;
     }
     let Some(mut url) = app.get_webview_window("main").and_then(|main| main.url().ok()) else { return };
-    if url.scheme() != "http" {
+    // The start page is http too on Windows; a chat window opens only from the desk itself.
+    if url.host_str() != Some("127.0.0.1") {
         return;
     }
     url.set_path("/");
@@ -383,7 +407,9 @@ fn detach(app: &tauri::AppHandle, key: &str, saved: Option<(f64, f64, f64, f64)>
         .additional_browser_args(BROWSER_ARGS)
         .on_new_window(move |url, features| open_link(&handle, &own, url, features))
         .initialization_script(SHELL_SCRIPT)
+        .initialization_script(format!("window.__REX_PORT = {};", port()))
         .initialization_script(heal::PAINT_WATCH)
+        .on_page_load(|window, load| { heal::loaded(window.label(), load.url()); if load.event() == tauri::webview::PageLoadEvent::Started { desk_loaded(window.label(), load.url()); } if load.event() == tauri::webview::PageLoadEvent::Finished { tell_sight(&window, true) } })
         .background_color(tauri::window::Color(10, 14, 25, 255))
         .title("Rex Desk")
         .inner_size(size.0, size.1)
@@ -395,6 +421,7 @@ fn detach(app: &tauri::AppHandle, key: &str, saved: Option<(f64, f64, f64, f64)>
     let builder = builder.decorations(false).shadow(true);
     #[cfg(target_os = "macos")]
     let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true).accept_first_mouse(true);
+    heal::blank(&label);
     let Ok(window) = builder.build() else { return };
     #[cfg(windows)]
     allow_own_microphone(&window);
@@ -411,7 +438,9 @@ fn detach(app: &tauri::AppHandle, key: &str, saved: Option<(f64, f64, f64, f64)>
         }
     }
     let (handle, own) = (app.clone(), label.clone());
+    let seen = window.clone();
     window.on_window_event(move |event| {
+        sight_event(&seen, event);
         if let WindowEvent::Destroyed = event {
             tell_detached(&handle, Some(&own));
             if !pinned(&handle, Some(&own)) { pages_follow(&handle, false); }
@@ -437,13 +466,18 @@ fn open_link(app: &tauri::AppHandle, from: &str, url: tauri::Url, features: taur
             "/detached" => tell_detached(app, None),
             // A chat window sends Needs you, settings or another chat to the main window, which comes to the front.
             "/main" => show_window(app),
+            // A file opened from a chat went to the files' own window: that window comes to the front.
+            "/files" => {
+                let label = FILES_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Some(window) = app.get_webview_window(&label) { let _ = window.unminimize(); let _ = window.set_focus(); }
+            }
             _ => {}
         }
         if let Some(window) = app.get_webview_window(from) {
             match url.path() {
                 "/minimize" => { let _ = window.minimize(); }
                 "/maximize" => { if window.is_maximized().unwrap_or(false) { let _ = window.unmaximize(); } else { let _ = window.maximize(); } }
-                "/close" => { if from == "main" { let _ = window.hide(); } else { let _ = window.close(); } }
+                "/close" => { if from == "main" { let _ = window.hide(); tell_sight(&window, false); } else { let _ = window.close(); } }
                 "/drag" => { let _ = window.start_dragging(); }
                 // The page stopped painting while on screen (heal.rs): end the hung GPU process, or reload, and log it.
                 #[cfg(windows)]
@@ -500,6 +534,7 @@ fn open_link(app: &tauri::AppHandle, from: &str, url: tauri::Url, features: taur
         return tauri::webview::NewWindowResponse::Deny;
     }
     let label = format!("page-{}", OPENED.fetch_add(1, Ordering::Relaxed));
+    if url.path() == "/files" { *FILES_WINDOW.lock().unwrap_or_else(|e| e.into_inner()) = label.clone(); }
     let built = WebviewWindowBuilder::new(app, label, WebviewUrl::External("about:blank".parse().unwrap()))
         .disable_drag_drop_handler()
         .additional_browser_args(BROWSER_ARGS)
@@ -532,6 +567,73 @@ fn server_running() -> bool {
     }
     let mut head = [0u8; 5];
     stream.read_exact(&mut head).is_ok() && &head == b"HTTP/"
+}
+
+// The start page inside the program. Not read from the window: right after it is built its address is still about:blank,
+// and opening that with a note added gave an empty dark window for as long as the server was frozen.
+fn start_page(note: &str) -> tauri::Url {
+    let base = if cfg!(windows) { "http://tauri.localhost/index.html" } else { "tauri://localhost/index.html" };
+    let mut page: tauri::Url = base.parse().expect("valid address");
+    page.set_query(Some(note));
+    page
+}
+
+// A window with nothing on it (opened, reloaded or restored while the server does not answer) gets the start page until the
+// server answers (open_desk_again). A window that shows something is left alone, and so is one that gives
+// no answer: its page may only be busy, and moving it would lose typed text.
+// With each window: when the desk was last asked for in it. It leaves the list only once the desk has really loaded (desk_loaded):
+// the server can freeze again in between, and only the program moves a window off a start page with a note.
+static ON_START_PAGE: Mutex<Vec<(String, Option<Instant>)>> = Mutex::new(Vec::new());
+const ASK_AGAIN: Duration = Duration::from_secs(15);
+fn start_pages() -> std::sync::MutexGuard<'static, Vec<(String, Option<Instant>)>> { ON_START_PAGE.lock().unwrap_or_else(|e| e.into_inner()) }
+fn to_start_page(window: &tauri::WebviewWindow, note: &str) {
+    { let mut list = start_pages(); list.retain(|(label, _)| label != window.label()); list.push((window.label().to_string(), None)); }
+    let _ = window.navigate(start_page(note));
+}
+// Told when a page starts to show, not when a load ends: a load that a crash or the start page cut off ends too, with the
+// desk's address.
+fn desk_loaded(label: &str, url: &tauri::Url) {
+    if url.host_str() == Some("127.0.0.1") { start_pages().retain(|(item, _)| item != label); }
+}
+// The windows to open the desk in now. One already asked gets time to load before it is asked again.
+fn due(list: &mut [(String, Option<Instant>)], now: Instant) -> Vec<String> {
+    list.iter_mut().filter(|(_, asked)| asked.is_none_or(|at| now.duration_since(at) >= ASK_AGAIN)).map(|(label, asked)| { *asked = Some(now); label.clone() }).collect()
+}
+// Says whether the main window was one of them.
+fn open_desk_again(app: &tauri::AppHandle, runtime: &Runtime) -> bool {
+    let (labels, main) = {
+        let open = app.webview_windows();
+        let mut list = start_pages();
+        list.retain(|(label, _)| open.contains_key(label));
+        (due(&mut list, Instant::now()), list.iter().any(|(label, _)| label == "main"))
+    };
+    for label in &labels {
+        let Some(window) = app.get_webview_window(label) else { continue };
+        let url = if let Some((_, page)) = chat_key(label).and_then(|key| chat_window(&key)) {
+            let mut url = server_url(runtime);
+            url.set_path("/");
+            url.set_query(Some("embed=1&detached=1"));
+            url.set_fragment(Some(&page));
+            url
+        } else {
+            home_url(runtime)
+        };
+        let _ = window.navigate(url);
+    }
+    main
+}
+fn show_start_if_empty(app: &tauri::AppHandle, note: &str) {
+    const SHOWS: &str = "Boolean(document.body && document.body.childElementCount && location.protocol !== 'chrome-error:')";
+    for (label, window) in app.webview_windows() {
+        if label != "main" && !label.starts_with("chat-") { continue; }
+        // Nothing has loaded in it yet. Asking the page gives no answer then: WebView2 keeps the question until something loads.
+        if heal::is_blank(&label) { to_start_page(&window, note); continue; }
+        let (tell, told) = std::sync::mpsc::channel();
+        if window.eval_with_callback(SHOWS, move |answer| { let _ = tell.send(answer); }).is_err() { continue; }
+        if told.recv_timeout(Duration::from_secs(2)).map(|answer| answer.trim() == "false").unwrap_or(false) {
+            to_start_page(&window, note);
+        }
+    }
 }
 
 fn server_process_alive(runtime: &Runtime) -> bool {
@@ -864,9 +966,11 @@ fn main() {
                 .additional_browser_args(BROWSER_ARGS)
                 .on_new_window(move |url, features| open_link(&handle, "main", url, features))
                 .initialization_script(SHELL_SCRIPT)
+                .initialization_script(format!("window.__REX_PORT = {};", port()))
         .initialization_script(heal::PAINT_WATCH)
+        .on_page_load(|window, load| { heal::loaded(window.label(), load.url()); if load.event() == tauri::webview::PageLoadEvent::Started { desk_loaded(window.label(), load.url()); } if load.event() == tauri::webview::PageLoadEvent::Finished { tell_sight(&window, true) } })
                 .background_color(tauri::window::Color(10, 14, 25, 255))
-                .title("Rex Desk Beta")
+                .title("Rex Desk")
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(480.0, 480.0)
                 .maximized(true);
@@ -920,16 +1024,17 @@ fn main() {
             tray.build(app)?;
             let hide_on_close = window.clone();
             window.on_window_event(move |event| {
+                sight_event(&hide_on_close, event);
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         let _ = hide_on_close.hide();
+                        tell_sight(&hide_on_close, false);
                     }
                     WindowEvent::Focused(true) => fix_size(&hide_on_close),
                     _ => {}
                 }
             });
-            let home = window.url().ok();
             if let (Some(target), Ok(mut pending)) = (link::from_args(&std::env::args().collect::<Vec<_>>()), PENDING_LINK.lock()) {
                 *pending = Some(target);
             }
@@ -955,35 +1060,37 @@ fn main() {
                 }
                 let _ = window.navigate(home_url(&runtime));
                 let mut down = 0u32;
+                // Its process ended, so the page needs a fresh load once it is back; a server that was only frozen needs none.
+                let mut gone = false;
                 let mut away = false;
                 loop {
                     thread::sleep(Duration::from_secs(2));
                     if server_running() {
                         down = 0;
-                        if away {
+                        let opened = open_desk_again(window.app_handle(), &runtime);
+                        if gone {
+                            gone = false;
                             away = false;
-                            let _ = window.navigate(home_url(&runtime));
+                            if !opened { let _ = window.navigate(home_url(&runtime)); }
                         }
                         continue;
                     }
                     down += 1;
+                    show_start_if_empty(window.app_handle(), "busy=1");
                     if down < 4 || RESTARTING.load(Ordering::SeqCst) {
                         continue;
                     }
                     let alive = server_process_alive(&runtime);
-                    if !away {
-                        away = true;
-                        if let Some(mut page) = home.clone() {
-                            page.set_query(Some(if alive { "busy=1" } else { "down=1" }));
-                            let _ = window.navigate(page);
-                        }
-                    }
+                    // The window keeps what it shows: the page itself says it is reconnecting (public/boot-watch.js).
                     if alive && down < 150 {
                         continue;
                     }
+                    gone = true;
                     if (!alive && (down == 4 || down % 30 == 0)) || (alive && down % 150 == 0) {
-                        if let Err(error) = restart(&runtime) {
-                            let _ = window.eval(&format!("showError({error:?})"));
+                        // It cannot start again by itself: the start page says why (startup_error) and has the Restart button.
+                        if restart(&runtime).is_err() && !away {
+                            away = true;
+                            to_start_page(&window, "down=1");
                         }
                     }
                 }
@@ -992,4 +1099,23 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Rex Desk");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_stays_on_the_list_until_the_desk_has_loaded() {
+        let now = Instant::now();
+        let mut list = vec![("main".to_string(), None), ("chat-main-".to_string(), None)];
+        assert_eq!(due(&mut list, now).len(), 2);
+        assert!(due(&mut list, now + Duration::from_secs(4)).is_empty(), "a slow load is not started over");
+        assert_eq!(due(&mut list, now + Duration::from_secs(16)).len(), 2, "a load that was lost is asked for again");
+        start_pages().push(("chat-test-2".into(), Some(now)));
+        desk_loaded("chat-test-2", &start_page("busy=1"));
+        assert!(start_pages().iter().any(|(label, _)| label == "chat-test-2"), "the start page itself does not count");
+        desk_loaded("chat-test-2", &"http://127.0.0.1:4317/".parse().unwrap());
+        assert!(!start_pages().iter().any(|(label, _)| label == "chat-test-2"));
+    }
 }

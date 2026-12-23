@@ -7,14 +7,69 @@ import { temporary } from './helpers.js';
 
 const script = path.resolve('scripts/try-installers.ps1');
 const source = readFileSync(script, 'utf8');
-const workflow = readFileSync('.github/workflows/desktop.yml', 'utf8');
+const workflow = readFileSync('.github/workflows/desktop.yml', 'utf8').replace(/\r\n/g, '\n');
+const jobs = Object.fromEntries(workflow.slice(workflow.indexOf('\njobs:\n') + 7).split(/^(?= {2}[\w-]+:$)/m).slice(1).map(text => [text.match(/^ {2}([\w-]+):/)[1], text]));
+const needs = job => (jobs[job].match(/^ {4}needs: \[?([^\]\n]*)\]?$/m)?.[1] || '').split(',').map(name => name.trim()).filter(Boolean);
+const waitsFor = job => new Set(needs(job).flatMap(name => [name, ...waitsFor(name)]));
+
+const each = ['windows', 'linux', 'macos'], ships = Object.keys(jobs).filter(name => /^(build|try|click)-/.test(name));
+const when = job => jobs[job].match(/^ {4}if: "?(.*?)"?$/m)[1];
+
+test('each system reaches people after its own build, try and click test, and waits for no other system', () => {
+  assert.ok(ships.length >= 8, ships.join());
+  for (const system of each) for (const job of [`publish-${system}`, `release-${system}`]) {
+    const own = ships.filter(name => name.endsWith(`-${system}`)), waits = [...waitsFor(job)].filter(name => name !== 'check' && name !== `ready-${system}`);
+    assert.ok(own.includes(`click-${system}`) && own.length >= 2, system);
+    assert.deepEqual(waits.sort(), own.sort(), job);
+    assert.deepEqual(own.filter(name => !needs(job).includes(name)), [], `${job} names each of them itself`);
+    const only = system === 'macos' ? "(success() || (always() && inputs.without_mac_clicks && needs.ready-macos.result == 'success')) && " : 'success() && ';
+    assert.ok(when(job).startsWith(only), `${job} runs only after every check passed, or "ready-macos" allowed the missing Mac clicks`);
+    assert.doesNotMatch(when(job).slice(only.length), /\|\||always\(|failure\(|cancelled\(/, job);
+    assert.match(jobs[job], new RegExp(`^ {4}env:\\n {6}SYSTEM: ${system}$`, 'm'), job);
+  }
+  assert.deepEqual(needs('ready-macos').sort(), ['build-macos', 'click-macos']);
+  assert.match(workflow, /without_mac_clicks:\n.*\n {8}required: false\n {8}type: boolean\n {8}default: false\n/);
+  for (const name of [...ships, 'ready-macos']) assert.doesNotMatch(jobs[name], /continue-on-error/, name);
+});
+
+test('only a run on master gets the release key, one system at a time per channel, and never in a queue shared with another', () => {
+  for (const system of each) {
+    assert.ok(when(`publish-${system}`).endsWith("github.event_name == 'workflow_dispatch' && inputs.channel != 'none' && github.ref == 'refs/heads/master'"), system);
+    assert.match(jobs[`publish-${system}`], new RegExp(`group: desktop-publish-\\$\\{\\{ inputs\\.channel \\}\\}-${system}\\n {6}cancel-in-progress: false`));
+  }
+  assert.deepEqual(Object.keys(jobs).filter(name => /REX_RELEASE_KEY_PEM/.test(jobs[name].replace(/^\s*#.*$/gm, ''))), ['publish-windows'], 'the other two repeat its steps');
+  assert.match(jobs['publish-windows'], /steps: &publish-steps/); assert.match(jobs['publish-windows'], /--system "\$SYSTEM"/);
+  for (const system of ['linux', 'macos']) { assert.match(jobs[`publish-${system}`], /steps: \*publish-steps/); assert.match(jobs[`release-${system}`], /steps: \*release-steps/); }
+});
+
+test('a run for one system builds only that one, is refused early when it has the version, and stops no other run', () => {
+  assert.match(workflow, /system:\n.*\n {8}type: choice\n {8}options: \[all, windows, macos, linux\]\n {8}default: all\n/);
+  for (const system of each) assert.equal(when(`build-${system}`), `!inputs.notes_only && ((inputs.system || 'all') == 'all' || inputs.system == '${system}')`);
+  for (const name of ships.filter(name => !name.startsWith('build-'))) assert.doesNotMatch(jobs[name], /^ {4}if: .*always\(/m, `${name} is skipped with its build`);
+  assert.match(jobs.check, /if: .*inputs\.system != 'all'.*\n[\s\S]*--check --system "\$SYSTEM"/);
+  assert.match(workflow, /^concurrency:\n {2}group: desktop-\$\{\{ github\.ref \}\}-\$\{\{ inputs\.notes_only && 'notes' \|\| inputs\.system \|\| 'all' \}\}$/m);
+});
+
+test('each system is tried as soon as its own build is ready', () => {
+  for (const name of Object.keys(jobs).filter(name => /^(try|click)-/.test(name))) assert.deepEqual(needs(name), [name.replace(/^(try|click)-/, 'build-')]);
+});
+
+test('the pictures of a click test never go out with a release', () => {
+  for (const job of ['publish-windows', 'release-windows']) assert.match(jobs[job], /download-artifact@v4\n {8}with:\n {10}name: rex-desk-\$\{\{ env\.SYSTEM \}\}\n/, job);
+  for (const system of ['windows', 'linux', 'macos']) { assert.match(jobs[`click-${system}`], new RegExp(`name: tried-${system}\\n`)); assert.match(jobs[`click-${system}`], /^ {4}timeout-minutes: \d+$/m); assert.doesNotMatch(jobs[`click-${system}`], /secrets\./); }
+});
+
+test('a notes correction waits for no build', () => { assert.deepEqual([...waitsFor('notes')], ['check']); });
+
+test('the upgrade check starts from the version Windows has, not from the newest of any system', () => {
+  assert.match(source, /stable\/latest-windows\.json[\s\S]*-notin 403, 404\) \{ throw \}[\s\S]*stable\/latest\.json/);
+});
 
 test('the installer check never waits without a limit', () => {
-  // This fork's desktop.yml drops the try job to build faster; the job's limits are checked only where it exists.
-  if (workflow.includes('\n  try:')) {
-    const tryJob = workflow.slice(workflow.indexOf('\n  try:'));
-    assert.match(tryJob, /runs-on: \$\{\{ matrix\.os \}\}\r?\n(?:\s*#.*\r?\n)?\s*timeout-minutes: 20\r?\n/);
-    for (const step of ['Try the Windows installers', 'Try the Linux packages']) assert.match(tryJob, new RegExp(`- name: ${step}\\r?\\n\\s*timeout-minutes: 12\\r?\\n`));
+  // Linux also downloads about 70 Ubuntu packages, and that alone once took over 10 minutes.
+  for (const [job, step, whole, check] of [['try-windows', 'Try the Windows installers', 20, 12], ['try-linux', 'Try the Linux packages', 30, 25]]) {
+    assert.match(jobs[job], new RegExp(`^ {4}timeout-minutes: ${whole}$`, 'm'));
+    assert.match(jobs[job], new RegExp(`- name: ${step}\\n\\s*timeout-minutes: ${check}\\n`));
   }
   assert.doesNotMatch(source.replace(/^\s*#.*$/gm, ''), /Start-Process[^\n]*-Wait\b/i, 'Start-Process -Wait also waits for every program the installer leaves running');
   for (const call of source.match(/Invoke-(?:WebRequest|RestMethod)[^\n]*/g)) assert.match(call, /@net|OperationTimeoutSeconds/, call);

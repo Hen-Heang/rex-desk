@@ -7,6 +7,7 @@ import { useIsRestoring } from '@tanstack/react-query';
 import type { IconName } from '../components/icons';
 import { ErrorView, NotFound, PageSkeleton } from '../components/views';
 import { t } from '../lib/i18n';
+import { workingCount } from '../lib/clones';
 import { useSnapshot } from '../lib/query';
 import { bootMarkup } from '../lib/boot';
 import { useUi } from '../lib/ui-store';
@@ -25,6 +26,7 @@ import { Study, StudyWindow, studyWindowHere } from '../components/study';
 import { SyncNote, UpdateCard } from '../components/update';
 import { NoticesHost, toggleNotices } from '../components/notices';
 import { TopPin } from '../components/chat/head';
+import { AwayWords, BarNotes, InNoteSlot, NoteBar, NoteSlot, noteTab } from '../components/desk-note';
 import { SolidSlider } from '../components/solid-slider';
 import { bringBack, chatKey, chatName, detach, detachedHere, homePath, leavesChat, mainRunOf, openInMain, seeThroughWorks, solidKey, useDetached } from '../lib/detach';
 import { dragOnMove } from '../lib/drag';
@@ -94,6 +96,7 @@ function SignedIn({ children, path }: { path: string; children?: React.ReactNode
   return (
     <>
       {detachedHere ? <DetachedFrame chat={chat} /> : <><WinBar /><RailEdge /></>}
+      {winBarKind() ? null : <NoteBar />}
       <div className={`chat-shell${listFirst ? ' show-rail' : ''}`}>
         {detachedHere ? null : <aside data-feature="rail" className="rail" id="rail"><Rail /></aside>}
         <main className="stage" id="stage">{away ? <DetachedNote chat={chat} name={chatName(snap, chat)} /> : children ?? <Outlet />}</main>
@@ -136,7 +139,7 @@ function WinMiddle() {
   const unread = snap?.notices?.unread || 0, update = (snap as any)?.update; // eslint-disable-line @typescript-eslint/no-explicit-any
   useSyncExternalStore(watchCard, cardState);
   const deferred = updateDeferred(update);
-  const working = (snap?.specialists || []).filter(agent => ['busy', 'replying'].includes(agent.status?.state || '')).length + ((snap?.runs || []).some(run => run.role === 'coordinator' && run.main && ['starting', 'running', 'queued', 'verifying'].includes(run.state)) ? 1 : 0);
+  const working = workingCount(snap);
   return <>
     <span className="win-slot" ref={slot}><SyncNote /></span><span className="win-fill" />
     <button type="button" className="win-update" onClick={updateShow} hidden={!deferred} title={deferred ? t`Rex Desk ${deferred} is ${update?.ready ? 'ready to install' : 'downloading'}` : ''}><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14" /></svg><span>{t('Update')}</span></button>
@@ -151,7 +154,7 @@ export function WinBar({ bare = false }: { bare?: boolean }) {
   document.documentElement.classList.add('has-win-bar', `shell-${kind}`);
   return (
     <div className={`win-bar ${kind}`} role="toolbar" aria-label={t('Window')} onMouseDown={dragWindow} onDoubleClick={event => { if (!(event.target as Element).closest('button')) askWindow('maximize'); }}>
-      <span className="win-brand"><img src="/favicon.svg" alt="" width="20" height="20" /><b>{t('Rex Desk')}</b></span><span className="win-fill" />
+      <span className="win-brand"><img src="/favicon.svg" alt="" width="20" height="20" /><b>{t('Rex Desk')}</b></span>{bare ? <div className="win-notes"><NoteSlot /></div> : <BarNotes />}<span className="win-fill" />
       {bare ? null : <><WinMiddle /><TopPin className="win-btn" /></>}
       {kind === 'windows' ? <>
         <SolidSlider compact />
@@ -226,6 +229,7 @@ function Offline() {
     const timer = setTimeout(() => void refetch(), 3000);
     return () => clearTimeout(timer);
   }, [isError, errorUpdatedAt, refetch]);
-  if (restoring || !isError || !data) return null;
-  return <p data-feature="phone-offline" className="offline" role="status"><i className="of-dot" aria-hidden="true" />{t('Cannot reach your computer. Showing the last desk and trying again.')}</p>;
+  if (restoring || !data || !(isError || data.kept)) return null;
+  const full = t('Cannot reach your computer. Showing the last desk and trying again.');
+  return <InNoteSlot><div data-feature="phone-offline" className="offline" role="status" tabIndex={noteTab()} title={full}><AwayWords full={full} /></div></InNoteSlot>;
 }

@@ -1,6 +1,5 @@
 import { create } from 'zustand';
 import { NO_FILTERS, type ListFilters } from './tasks';
-import type { Grouping } from './inbox';
 
 export type TaskView = 'list' | 'lanes' | 'tree';
 const read = (key: string, allowed: string[], fallback: string) => { try { const saved = localStorage.getItem(key); return saved && allowed.includes(saved) ? saved : fallback; } catch { return fallback; } };
@@ -9,7 +8,6 @@ const keep = (key: string, value: string) => { try { localStorage.setItem(key, v
 type TaskUi = {
   view: TaskView;
   filters: ListFilters;
-  project: string;
   chip: string;
   showDone: boolean;
   showBacklog: boolean;
@@ -17,13 +15,15 @@ type TaskUi = {
   focus: string;
   addProject: string;
   syncing: string;
-  group: Grouping;
+  /** Needs you: the line at the desk, the one in front first. */
+  line: string[];
+  /** The Needs you page is open. */
+  atDesk: boolean;
   picked: string;
   nyOpen: boolean;
   setView: (view: TaskView) => void;
   setFilters: (change: Partial<ListFilters>) => void;
-  set: (change: Partial<Omit<TaskUi, 'setView' | 'setFilters' | 'set' | 'setGroup' | 'fold'>>) => void;
-  setGroup: (group: Grouping) => void;
+  set: (change: Partial<Omit<TaskUi, 'setView' | 'setFilters' | 'set' | 'fold'>>) => void;
   fold: (id: string) => void;
 };
 
@@ -31,7 +31,6 @@ type TaskUi = {
 export const useTaskUi = create<TaskUi>(set => ({
   view: read('rex-tasks-view', ['list', 'lanes', 'tree'], 'list') as TaskView,
   filters: NO_FILTERS,
-  project: '',
   chip: '',
   showDone: false,
   showBacklog: false,
@@ -39,12 +38,12 @@ export const useTaskUi = create<TaskUi>(set => ({
   focus: '',
   addProject: '',
   syncing: '',
-  group: read('rex-ny-group', ['time', 'agent', 'project'], 'time') as Grouping,
+  line: [],
+  atDesk: false,
   picked: '',
   nyOpen: false,
   setView: view => { keep('rex-tasks-view', view); set({ view }); },
   setFilters: change => set(state => ({ filters: { ...state.filters, ...change } })),
   set: change => set(change),
-  setGroup: group => { keep('rex-ny-group', group); set({ group }); },
   fold: id => set(state => ({ folded: state.folded.includes(id) ? state.folded.filter(item => item !== id) : [...state.folded, id] })),
 }));

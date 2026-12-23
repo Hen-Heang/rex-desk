@@ -24,10 +24,10 @@ export class Rooms {
 
   room(roomId) { const room = this.store.get('room', roomId); if (!room) throw new Error('Room not found.'); return room; }
   list() { return this.store.list('room').sort((left, right) => right.createdAt.localeCompare(left.createdAt)); }
-  messages(roomId, { after = 0, limit = 200 } = {}) {
+  messages(roomId, { after = 0, before = 0, limit = 200 } = {}) {
     const names = new Map();
     const current = id => { if (!names.has(id)) names.set(id, this.agent(id)?.name || ''); return names.get(id); };
-    return this.store.list('roommsg').filter(item => item.roomId === roomId && item.seq > after).sort((left, right) => left.seq - right.seq).slice(-limit)
+    return this.store.list('roommsg').filter(item => item.roomId === roomId && item.seq > after && (!before || item.seq < before)).sort((left, right) => left.seq - right.seq).slice(-limit)
       .map(item => item.from?.type === 'agent' && current(item.from.id) && current(item.from.id) !== item.from.label ? { ...item, from: { ...item.from, label: current(item.from.id) } } : item);
   }
   agent(id) { return this.store.get('specialist', id); }
@@ -105,8 +105,12 @@ export class Rooms {
     this.store.put('room', roomId, updated); this.system(roomId, `${this.member(agentId).name} joined the room.`); return updated;
   }
   findByName(name) { const key = String(name || '').trim().toLowerCase(); return key ? this.list().find(room => String(room.name).toLowerCase() === key) || null : null; }
+  // Only a room made as a meeting has a host. An ordinary group chat never becomes one, or any agent could walk in and change it.
+  meetings() { return this.list().filter(room => room.host); }
   async startMeeting(hostId, { name, agents = [], topic = '', message = '' } = {}) {
-    let room = this.findByName(name), reopened = false;
+    const key = String(name || '').trim().toLowerCase();
+    let room = this.meetings().find(item => String(item.name).toLowerCase() === key) || null, reopened = false;
+    if (!room && this.findByName(name)) throw new Error(`"${name}" is an ordinary group chat, not a meeting. Give the meeting another name.`);
     if (room) { reopened = Boolean(room.endedAt); this.store.put('room', room.id, { ...room, host: hostId, endedAt: '', endedBy: '', ...(topic ? { topic: String(topic).trim().slice(0, 300) } : {}) }); }
     else room = this.create(name, [], { host: hostId, topic });
     for (const id of [hostId, ...agents].filter(id => id && id !== HUMAN)) this.addMember(room.id, id);
@@ -190,10 +194,11 @@ export class Rooms {
     const hops = fromAgentId ? (parent?.hops || 0) + (agentToAgent ? 1 : 0) : 0, paused = false;
     const from = system ? { type: 'system', id: 'system', label: 'Rex Desk' } : fromAgentId ? { type: 'agent', id: fromAgentId, label: this.member(fromAgentId).name } : telegramSender ? { type: 'telegram', id: String(telegramSender.id || ''), label: String(telegramSender.label || 'Telegram member').slice(0, 80) } : { type: 'human', id: HUMAN, label: 'You' };
     for (const taskId of this.tasksIn(body)) await this.desk.englishName(taskId).catch(() => {});
+    // Before the message is saved: a quit in between would leave it without its files, and nothing sends them later.
+    if (from.type === 'human') await this.desk.peers?.sharePictures([{ text: body }]).catch(() => { /* a file that cannot be read stays here */ });
     const seq = this.room(roomId).seq + 1;
     const message = { id: randomUUID(), roomId, seq, threadId: parent ? (parent.threadId || parent.id) : '', replyTo, from, text: body, to: paused ? targets.filter(target => target === HUMAN) : (targets.length ? targets : [HUMAN]),
       tasks: this.tasksIn(body), hops, paused, at: now(), ...(instruction ? { instruction: String(instruction).slice(0, 4000) } : {}), ...(telegramSender ? { telegram: { agentId: telegramSender.agentId, groupId: String(telegramSender.groupId), messageId: String(telegramSender.messageId) } } : {}) };
-    if (from.type === 'human') try { this.desk.peers?.sharePictures([{ text: body }]); } catch { /* a file that cannot be read stays here */ }
     this.store.put('room', roomId, { ...this.room(roomId), seq }); this.store.put('roommsg', message.id, message);
     if (telegramSender?.messageId) {
       const mapping = { id: `${telegramSender.agentId}:${telegramSender.groupId}:${telegramSender.messageId}`, roomId, roomMessageId: message.id, agentId: telegramSender.agentId, groupId: String(telegramSender.groupId), telegramMessageId: String(telegramSender.messageId), at: now() };
@@ -221,8 +226,9 @@ export class Rooms {
     return name ? `${name} (the person, @you)` : start ? 'The person' : 'the person';
   }
   meetingRules(room, agentId) {
-    const host = room.host === HUMAN ? this.personLabel() : room.host ? this.member(room.host).name : '';
-    const head = `This is the meeting room "${room.name}"${host ? `, called by ${host}` : ''}${room.topic ? `, about: ${room.topic}` : ''}.`;
+    if (!room.host) return `This is the group chat "${room.name}"${room.topic ? `, about: ${room.topic}` : ''}.`;
+    const host = room.host === HUMAN ? this.personLabel() : this.member(room.host).name;
+    const head = `This is the meeting room "${room.name}", called by ${host}${room.topic ? `, about: ${room.topic}` : ''}.`;
     const ended = room.endedAt ? ' It has ended; answer only if you were asked something directly.' : '';
     const own = room.host === agentId ? ' You called it: when its goal is reached, end it with desk_meeting_end and a one-line summary of what was decided.' : ' Only the agent who called it (or the person) ends it. Leave with desk_meeting_leave when you are no longer needed; your work outside goes on meanwhile.';
     return head + ended + own;

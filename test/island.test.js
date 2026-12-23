@@ -11,7 +11,7 @@ test('the island answers through the same Needs you form and API, and stays hidd
   assert.match(island, /name="decision" value="decline"/);
   // The reply is the chat message box (words, pictures and files), its draft kept per ask (L660).
   assert.match(island, /<Composer embedded chatKey=\{`ask:\$\{item\.id\}`\}/);
-  assert.match(island, /const show = Boolean\(state\.done \|\| list\.length \|\| prog\.length \|\| aloudHere\(ctx\)\)/);
+  assert.match(island, /const show = !atDesk && Boolean\(state\.done \|\| list\.length \|\| prog\.length \|\| aloudHere\(ctx\)\)/);
   assert.match(chat, /api\(`\/interactions\/\$\{form\.dataset\.interaction\}\/answer`/);
   assert.match(chat, /syncIsland\(live\)/);
 });
@@ -96,7 +96,6 @@ test('a click on the island always goes somewhere: Open and the open card go to 
   assert.match(island, /className="isl-btn" data-island-open=\{item\.id\}>\{t`Open`\}/, 'Open names the ask, for every kind');
   assert.doesNotMatch(island.slice(island.indexOf('function who('), island.indexOf('function fit()')), /data-open=/, 'the card never opens a chat or session instead of the ask');
   assert.match(island, /useTaskUi\.getState\(\)\.set\(\{ picked: id, nyOpen: true \}\); ctx\.open\('inbox'\)/, 'the same as picking its row in Needs you');
-  assert.match(island, /\.ny-item\[data-ny-pick=.*scrollIntoView/, 'its row is scrolled into view');
   // The card background opens the exact ask drawn on screen, by its stored id, never by position in a list that may have reordered.
   assert.match(island, /state\.shownId = item\.id;/, 'the id of the ask on screen is kept');
   assert.match(island, /state\.open && !state\.done && asks\(ctx\)\.length && state\.shownId && !event\.target\.closest\('button,a,input,textarea,select,label'\)\) \{ openInNeedsYou\(ctx, state\.shownId\)/, 'the question, the name and the card open that exact ask');

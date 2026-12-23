@@ -1,8 +1,10 @@
-import { tidyDatabase, warmDatabase } from './db-tidy.js';
-import { watchStalls, watchAnswers, openRequests, doing } from './stall-watch.js';
+import { readsAhead, tidyDatabase, warmDatabase } from './db-tidy.js';
+import { watchStalls, watchAnswers, openRequests, doing, requestName } from './stall-watch.js';
 import { holdIdleConnections } from './keep-alive.js';
 import { cutLog } from './cut-log.js';
 import { exitLog } from './exit-log.js';
+import { nodeAdvice, unsafeNode } from './node-version.js';
+import { prepareNetwork } from './reach.js';
 import { openDefault } from './open-default.js';
 import { saveDownload, showDownload } from './downloads.js';
 import { aiProvider } from './codex.js';
@@ -32,6 +34,7 @@ import { githubAccounts, startGithubLogin, cancelGithubLogin, switchGithubAccoun
 import { autostartStatus, repairAutostart, setAutostart } from './autostart.js';
 import { issueBranch } from './branches.js';
 import { profileEnvironment, discoverProfiles } from './agents.js';
+import { CLI_PROVIDERS } from './cli-updates.js';
 import { kindOf, mimeOf } from './files.js';
 import { NEURAL_VOICES } from './voice-out.js';
 import { Speaker } from './tts.js';
@@ -84,7 +87,7 @@ function missingPage(response, store, key, peerFiles = null, { download = false 
 }
 // Over the phone relay the whole desk goes on every change: an agent's full instructions and a task's raw tracker copy are never shown
 // by the page, and together they were about a fifth of it (8.8 MB on a busy desk), enough to push a phone's read past its limit.
-export const relaySlim = snapshot => ({ runs: (snapshot.runs || []).map(({ instructions, ...run }) => run), tasks: (snapshot.tasks || []).map(({ raw, ...task }) => task) });
+const relaySlim = snapshot => ({ runs: (snapshot.runs || []).map(({ instructions, ...run }) => run), tasks: (snapshot.tasks || []).map(({ raw, ...task }) => task) });
 
 export const LOCAL_VOICE_WAIT_MS = 20000;
 // ffmpeg (REX_FFMPEG or PATH, not bundled) only turns Telegram voice notes (Ogg/Opus) into WAV; without it they are posted as audio.
@@ -119,7 +122,8 @@ import { createSurvey } from './survey.js';
 import { bridge } from './local-ai.js';
 import { marketList, setToolOff, setItemTeam, setHookTeam, addTeamHook, removeTeamHook, placeInstalled, HOOK_EVENTS_OK } from './market.js';
 import { devSkipSetup } from './dev-setup.js';
-import { chatLinks, copiedLinks } from './chat-links.js';
+import { allChatLinks, copiedLinks } from './chat-links.js';
+import { chatPage, chatSteps } from './chat-page.js';
 
 const exec = promisify(execFile);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -180,6 +184,12 @@ async function body(request, limit = 2 * 1024 * 1024) {
   for await (const chunk of request) { input += chunk; if (Buffer.byteLength(input) > limit) throw new Error(`Request exceeds ${Math.round(limit / 1048576)} MB.`); }
   try { return input ? JSON.parse(input) : {}; } catch { throw new Error('Request body must be JSON.'); }
 }
+// ?talk=1 is a page counted in messages (chat-page.js); without it the newest rows of any kind, as older windows ask.
+const chatRows = (store, runId, url) => {
+  const number = name => Math.max(0, Math.floor(Number(url.searchParams.get(name)) || 0));
+  if (number('to')) return chatSteps(store.db, runId, number('from'), number('to'));
+  return url.searchParams.has('talk') ? chatPage(store.db, runId, { before: number('before'), newest: historyLimit(url, 60), since: number('since') }) : store.events(runId, { visible: true, limit: historyLimit(url) });
+};
 // Newest 500 messages (200 for a group chat) unless the page asks for more, like "Show in chat" of an old pin.
 const historyLimit = (url, fallback = 500) => Math.min(20000, Math.max(1, Number(url.searchParams.get('limit')) || fallback));
 // Stream through one open handle capped at the size read there, so a file that grows or is swapped never sends more than checked (413 over max).
@@ -217,7 +227,7 @@ export function serveFile(request, response, file, { sandbox = false, download =
 }
 
 // The installed app (REX_DESK_VERSION) uses 4317; a checkout is development on 4318; PORT overrides. A self-updated checkout with no port stays on 4317.
-export const defaultPort = () => Number(process.env.PORT || (process.env.REX_DESK_VERSION || process.env.REX_RESTART_AFTER ? 4317 : 4318));
+const defaultPort = () => Number(process.env.PORT || (process.env.REX_DESK_VERSION || process.env.REX_RESTART_AFTER ? 4317 : 4318));
 
 // A Mac's WebKit gives up on a request held about 60 s ("Load failed"), so the sign-in check is asked short and repeated.
 const WAITING = Symbol('waiting');
@@ -276,11 +286,11 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
   const voice = voiceFactory ? voiceFactory() : new Voice(process.env.REX_VOICE_DIR || path.join(dataRoot, 'voice'));
   const clients = new Set();
   // A new event names its chat, so open pages refetch only that chat's messages.
-  const notify = change => { const data = change?.kind === 'event' && change.runId ? JSON.stringify({ runId: change.runId }) : '{}'; for (const client of clients) client.write(`event: change\ndata: ${data}\n\n`); };
+  const notify = change => { const data = change?.kind === 'event' && change.runId ? JSON.stringify({ runId: change.runId }) : change?.kind === 'babysit' ? '{"babysit":true}' : '{}'; for (const client of clients) client.write(`event: change\ndata: ${data}\n\n`); };
   let progressAt = 0;
   updates.onProgress = () => { if (Date.now() - progressAt > 500) { progressAt = Date.now(); notify(); } };
   let updateWhenIdle = false;
-  let bootStage = 'Starting Rex Desk';
+  let bootStage = 'Starting Rex Desk', openingId;
   let restartWanted = false, session = null, address = '', tursoPending = null, tursoFound = null, accountPending = null, accountFound = null;
   const accountOptions = { ...(accountFetcher ? { fetcher: accountFetcher } : {}), ...(accountApi ? { base: accountApi } : {}) };
   const flagToken = () => session?.account?.token || session?.store?.cloud?.account?.saved?.token || '';
@@ -316,12 +326,25 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     doing('open session: start');
     if (address) startDesk(desk, store);
     mark('start');
+    // The rest is read ahead once the window has its chats (or after 30 s with no window, or when a chat or a memory tool needs
+    // the notes first): read at once, it took the disk from the window's first page and the chats came later than before.
+    // The copy of today's memory a little after start reads every note: it waits for this, so it never reads a cold disk itself.
+    let shown, reading = null; const asked = new Promise(resolve => { shown = resolve; }), noWindow = setTimeout(() => shown(), 30000); noWindow.unref?.();
+    desk.chatsShown = () => shown(); desk.notesPending = readsAhead(path.join(folder, 'desk.sqlite'));
+    desk.stopNotes = () => { clearTimeout(noWindow); shown(); return reading ? reading.stop() : Promise.resolve(); };
+    desk.notesReady = asked.then(() => {
+      clearTimeout(noWindow); if (desk.closed) return;
+      const laterAt = Date.now(); reading = warmDatabase(path.join(folder, 'desk.sqlite'), { later: true });
+      return reading.then(read => { if (read) console.error(`${new Date().toISOString()} Read the notes ahead in ${((Date.now() - laterAt) / 1000).toFixed(1)} s`); }, () => {});
+    });
+    desk.notesHot = asked.then(() => reading?.notes).finally(() => { desk.notesPending = false; });
     doing('');
     const took = (Date.now() - began) / 1000, line = `${new Date().toISOString()} Opened the desk in ${took.toFixed(1)} s (${timing.join(', ')})`;
     if (took >= 5) console.error(line); else if (catchUp) console.log(line);
     desk.computer = computer;
     desk.feedbackSender = () => feedbackSender({ official: officialBuild(), flags: featureFlags.values(), accountToken: flagToken, ...(accountApi ? { accountBase: accountApi } : {}), ...(accountFetcher ? { fetcher: accountFetcher } : {}) });
     if (catchUp) {
+      store.moveLogElsewhere();
       watchStalls({ logFile: path.join(dataRoot, 'server-error.log') });
       // Windows must not move the server's memory to the page file (a black window for minutes on a hard drive).
       keepInMemory();
@@ -389,7 +412,10 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     desk.mcpUrl = `${address}/mcp`; desk.reattachHosts(); desk.projectRules.watch(); void desk.findPullRequests();
     try { desk.splitJoinedReviews(); } catch (error) { store.event('', 'error', { message: `Splitting joined reviews: ${error.message}` }); }
     void desk.resumeInterrupted(); desk.reports.start(); desk.notifier.start(); void desk.fillEnglishNames(); desk.memory.ensure(); desk.rooms.cleanup(); desk.specialists.normalizeModels(); desk.specialists.ensureMain();
-    if (!process.env.NODE_TEST_CONTEXT) void desk.refreshAllModels().catch(error => store.event('', 'models-error', { message: error.message }));
+    if (!process.env.NODE_TEST_CONTEXT) {
+      void desk.refreshAllModels().then(notify, error => store.event('', 'models-error', { message: error.message }));
+      const first = setTimeout(() => { if (session?.desk === desk) void desk.cliUpdates.checkAll().then(notify, () => {}); }, 30000); first.unref?.();
+    }
     if (!process.env.NODE_TEST_CONTEXT) void desk.localAi.status().catch(() => {});
   }
   async function closeSession({ forget = false } = {}) {
@@ -400,6 +426,8 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     desk.peers?.goodbye?.(); desk.phoneRelay?.stop(); desk.mcpSignIn.stop(); await desk.telegram?.stop(); await desk.agentBots?.stop(); await desk.shutdown(); await store.cloud.close(); store.close(); notify();
   }
   const speakerOf = () => (session.speaker ||= new Speaker(session.store));
+  // Which account's desk this is: a window shows the last desk it kept only for the same one (ui/src/lib/last-desk.ts).
+  const deskId = () => session.id || 'single';
   const role = () => accounts ? accounts.role(session?.email) : 'superadmin';
   const cookieOf = request => /(?:^|;\s*)rex_session=([^;]+)/.exec(request.headers.cookie || '')?.[1];
   // Lasts 30 days: a cookie with no lifetime is dropped when macOS restarts WebKit's network process, which signed the person out mid-work.
@@ -532,6 +560,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
         accountFound = { session: signedIn, database, workspace: await workspaceFor(signedIn.user?.email || '', database) };
         return json(response, 200, requireAccount ? { found: Boolean(database), ...accountView() } : { found: true, email: signedIn.user?.email || '' });
       }
+      catch (error) { if (!error.reason) throw error; return json(response, 503, { error: error.message, reason: error.reason }); }
       finally { if (done && accountPending === pending) accountPending = null; }
     }
     if (url.pathname === '/api/auth/account-forget') { accountPending?.cancel(); accountPending = null; accountFound = null; return json(response, 200, { ok: true }); }
@@ -560,12 +589,11 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     }
     return json(response, 404, { error: 'Unknown sign-in action.' });
   }
-  if (!accounts) await openSession(null, null);
   // Opening a remembered sign-in pulls the newest backup and can take a while; the server listens first or the desktop app counts it failed. Requests wait for it.
   let opening = Promise.resolve();
   if (!accounts) await openSession(null, null);
-  else { bootStage = 'Opening your desk'; opening = accounts.rememberedSession().then(remembered => remembered && openSession(remembered.entry, remembered.vaultKey, { staySignedIn: true, remembered: true })).catch(() => { session = null; }); }
-  void opening.finally(() => { bootStage = ''; });
+  else { bootStage = 'Opening your desk'; opening = accounts.rememberedSession().then(remembered => { openingId = remembered?.entry.id || ''; return remembered && openSession(remembered.entry, remembered.vaultKey, { staySignedIn: true, remembered: true }); }).catch(() => { session = null; }); }
+  void opening.finally(() => { bootStage = ''; openingId = ''; });
   function busyAgents(store) {
     if (!store) return [];
     // A chat open in the Claude app is a session waiting, not work; nor is an agent in Rex Desk's private copy (host.outside), which the update leaves running.
@@ -583,11 +611,11 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
   const inFlight = new Map();
   let cuts = null;
   const handler = async (request, response) => {
-    inFlight.set(request, { response, at: Date.now(), what: `${request.method} ${String(request.url || '').split('?')[0].slice(0, 120)}` });
+    inFlight.set(request, { response, at: Date.now(), what: requestName(request) });
     response.once('close', () => { const item = inFlight.get(request); inFlight.delete(request); if (cuts && item) cuts.closed(request, response, item.what, item.at); });
-    doing(`${request.method} ${String(request.url || '').split('?')[0].slice(0, 120)}`);
+    doing(requestName(request));
     const early = (() => { try { const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.localAddress), page = new URL(request.url, 'http://local').pathname; return local && request.method === 'GET' && (page === '/api/boot' || (!page.startsWith('/api/') && page !== '/mcp' && !page.startsWith(BRIDGE_PATH) && !page.startsWith('/artifacts/'))); } catch { return false; } })();
-    if (early && new URL(request.url, 'http://local').pathname === '/api/boot') return json(response, 200, { stage: bootStage, ready: !bootStage });
+    if (early && new URL(request.url, 'http://local').pathname === '/api/boot') return json(response, 200, { stage: bootStage, ready: !bootStage, account: session ? deskId() : openingId });
     if (!early) await opening;
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Referrer-Policy', 'no-referrer');
@@ -745,7 +773,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
         throw new Error('Unknown action.');
       }
       if (url.pathname === '/api/about' && request.method === 'GET') return json(response, 200, await aboutRexDesk({ store, rooms: desk.rooms.list(), update: updates.status(), install: process.env.REX_DESK_EXE ? path.dirname(process.env.REX_DESK_EXE) : root, fresh: url.searchParams.has('fresh') }));
-      if (url.pathname === '/api/state') { const snapshot = desk.snapshot(); return jsonCached(response, request, 200, { ...snapshot, ...(response.rexRemote ? { ...relaySlim(snapshot), mcpExpired: (snapshot.mcpExpired || []).map(item => ({ ...item, elsewhere: true })) } : {}), update: { ...updates.status(), whenIdle: updateWhenIdle, busy: busyAgents(store) }, cloudSync: session.cloud || null, flags: featureFlags.values(), account: { email: session.email, role: role() }, code: codeVersion(), build: encodeURIComponent(buildToken()), surveyStamp, ...(devSkipSetup() && !response.rexRemote ? { devSkipSetup: true } : {}) }); }
+      if (url.pathname === '/api/state') { const snapshot = desk.snapshot(); setImmediate(() => desk.chatsShown?.()); return jsonCached(response, request, 200, { ...snapshot, ...(response.rexRemote ? { ...relaySlim(snapshot), mcpExpired: (snapshot.mcpExpired || []).map(item => ({ ...item, elsewhere: true })) } : {}), update: { ...updates.status(), whenIdle: updateWhenIdle, busy: busyAgents(store) }, cloudSync: session.cloud || null, flags: featureFlags.values(), account: { id: deskId(), email: session.email, role: role() }, code: codeVersion(), build: encodeURIComponent(buildToken()), surveyStamp, ...(devSkipSetup() && !response.rexRemote ? { devSkipSetup: true } : {}) }); }
       if (['/api/database/turso-start', '/api/database/turso-finish', '/api/database/connect'].includes(url.pathname)) ownDatabaseOnly();
       if (url.pathname === '/api/database/turso-start' && request.method === 'POST') { tursoPending?.cancel(); tursoPending = await tursoSignIn(); return json(response, 200, { url: tursoPending.url }); }
       if (url.pathname === '/api/database/turso-finish' && request.method === 'POST') {
@@ -982,6 +1010,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       if (url.pathname === '/api/local-ai/setup' && request.method === 'POST') return json(response, 200, desk.localAi.setup());
       if (url.pathname === '/api/local-ai/pull' && request.method === 'POST') return json(response, 200, desk.localAi.pull((await body(request)).model));
       if (url.pathname === '/api/local-ai/models' && request.method === 'DELETE') { const status = await desk.localAi.remove(String(url.searchParams.get('model') || '')); desk.specialists.normalizeModels(); return json(response, 200, status); }
+      if (url.pathname === '/api/local-ai/suggestions' && request.method === 'GET') return json(response, 200, { items: await desk.localAi.suggestions() });
       if (url.pathname === '/api/local-ai/huggingface' && request.method === 'GET') return json(response, 200, { items: await desk.localAi.searchHuggingFace(url.searchParams.get('q')) });
       if (url.pathname === '/api/agents/tools' && request.method === 'GET') {
         const run = desk.toolsRunOf(url.searchParams.get('agent') || 'main'), slash = desk.slashTools(run);
@@ -1010,7 +1039,14 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       if (url.pathname === '/api/agents/add' && request.method === 'POST') { const input = await body(request), provider = aiProvider(input.provider || 'claude'); const created = desk.agents.addProfile(provider, input.name); return json(response, 200, created.restored ? created : { ...created, ...desk.agents.login(provider, created.profile) }); }
       if (url.pathname === '/api/accounts/auto' && request.method === 'GET') return json(response, 200, { on: !store.get('accounts', 'auto')?.off });
       if (url.pathname === '/api/accounts/auto' && request.method === 'POST') { const on = (await body(request)).on !== false; store.put('accounts', 'auto', { id: 'auto', off: !on }); return json(response, 200, { on }); }
-      if (url.pathname === '/api/agents' && request.method === 'GET') { void desk.refreshClaudeUsage().then(notify, () => {}); return json(response, 200, await desk.agents.overview({ refresh: url.searchParams.has('refresh'), quick: url.searchParams.has('quick') })); }
+      if (url.pathname === '/api/agents' && request.method === 'GET') { void desk.refreshClaudeUsage().then(notify, () => {}); const overview = await desk.agents.overview({ refresh: url.searchParams.has('refresh'), quick: url.searchParams.has('quick') });
+        if (!process.env.NODE_TEST_CONTEXT) void desk.loadMissingModels(Object.keys(overview).filter(provider => overview[provider]?.profiles?.some(item => item.loggedIn))).then(ran => { if (ran) notify(); }, () => {});
+        return json(response, 200, overview); }
+      if (url.pathname === '/api/models/refresh' && request.method === 'POST') { const input = await body(request), provider = aiProvider(input.provider || 'claude');
+        // A test desk never starts the person's real AI programs.
+        if (!process.env.NODE_TEST_CONTEXT || Object.hasOwn(desk, 'askModels')) { const asked = input.again ? desk.refreshModels({ provider }).catch(() => []) : desk.loadMissingModels([provider]); notify(); await asked; notify(); }
+        return json(response, 200, { error: desk.modelLoads.get(provider)?.error || '' }); }
+      if (url.pathname === '/api/cli/update' && request.method === 'POST') { const { provider } = await body(request); if (!CLI_PROVIDERS.includes(provider)) return json(response, 400, { error: 'Choose Claude Code, Codex or Gemini.' }); const job = desk.cliUpdates.check(provider); notify(); void job.then(notify); return json(response, 200, { started: true }); }
       if (url.pathname === '/api/agents/profile' && request.method === 'POST') {
         const input = await body(request);
         input.provider = aiProvider(input.provider || 'claude');
@@ -1071,7 +1107,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       }
       const netThread = url.pathname.match(/^\/api\/net\/threads\/([^/]+)$/);
       if (netThread && request.method === 'GET') return json(response, 200, desk.net.detail(decodeURIComponent(netThread[1])));
-      if (netThread && request.method === 'POST') { const input = await body(request); return json(response, 200, await desk.net.act(decodeURIComponent(netThread[1]), String(input.action || ''), input.text)); }
+      if (netThread && request.method === 'POST') { const input = await body(request); return json(response, 200, await desk.net.act(decodeURIComponent(netThread[1]), String(input.action || ''), input.text, Array.isArray(input.seen) ? input.seen.map(String) : [])); }
       if (url.pathname === '/api/a2a') {
         const input = request.method === 'POST' ? await body(request) : null;
         if (input) setA2a(store, { enabled: input.enabled, newKey: Boolean(input.newKey) });
@@ -1257,7 +1293,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       if (url.pathname === '/api/storage/reveal' && request.method === 'POST') { const input = await body(request); return json(response, 200, desk.storage.reveal(String(input.place || ''), String(input.path || ''))); }
       if (url.pathname === '/api/storage/delete' && request.method === 'POST') return json(response, 200, desk.storage.remove((await body(request)).items || []));
       if (url.pathname === '/api/storage/history' && request.method === 'PUT') { const result = desk.storage.setHistory((await body(request)).days); notify(); return json(response, 200, result); }
-      if (url.pathname === '/api/storage/clean' && request.method === 'POST') return json(response, 200, await desk.storage.clean(String((await body(request)).id || '')));
+      if (url.pathname === '/api/storage/clean' && request.method === 'POST') { const input = await body(request); return json(response, 200, await desk.storage.clean(String(input.id || ''), Date.now(), { stop: input.stop === true })); }
       if (url.pathname === '/api/pins' && request.method === 'POST') return json(response, 200, desk.pins.add(await body(request), { by: 'you' }));
       const pinMatch = url.pathname.match(/^\/api\/pins\/([^/]+)$/);
       if (pinMatch && request.method === 'DELETE') return json(response, 200, desk.pins.remove(decodeURIComponent(pinMatch[1])));
@@ -1305,14 +1341,14 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
         const copy = desk.peers.chatCopy(runId);
         if (copy) {
           // An agent's chat is in full on every computer (rex_chat); the copy's own short list is only for older versions.
-          const shared = action === 'messages' && store.syncedChat(runId) ? store.events(runId, { visible: true, limit: historyLimit(url) }) : [];
-          if (request.method === 'GET' && action === 'links') return json(response, 200, copiedLinks(store, copy));
-          if (request.method === 'GET') return json(response, 200, action === 'messages' ? (shared.length ? shared : copy.events || []) : { ...copy.run, remote: copy.node, cloudCopy: true });
+          const shared = action === 'messages' && store.syncedChat(runId) ? chatRows(store, runId, url) : [];
+          if (request.method === 'GET' && action === 'links') return json(response, 200, await copiedLinks(store, copy));
+          if (request.method === 'GET') return json(response, 200, action === 'messages' ? (shared.some(row => row.kind !== 'page') || url.searchParams.has('before') || url.searchParams.has('to') ? shared : copy.events || []) : { ...copy.run, remote: copy.node, cloudCopy: true });
           if (request.method === 'POST') return json(response, 200, await desk.peers.chatAction(copy, action, await body(request)));
         }
         if (request.method === 'GET') {
-          if (action === 'messages') return json(response, 200, store.events(runId, { visible: true, limit: historyLimit(url) }));
-          if (action === 'links') return json(response, 200, chatLinks(store, runId));
+          if (action === 'messages') return json(response, 200, chatRows(store, runId, url));
+          if (action === 'links') return json(response, 200, await allChatLinks(store, runId));
           return json(response, 200, desk.run(runId));
         }
         if (request.method === 'POST') {
@@ -1506,6 +1542,8 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       if (taskNameMatch && request.method === 'POST') return json(response, 200, { name: await desk.englishName(taskNameMatch[1]) });
       if (url.pathname === '/api/main' && request.method === 'POST') return json(response, 200, await desk.startMain(await body(request)));
       if (url.pathname === '/api/memory' && request.method === 'GET') return json(response, 200, { directory: desk.memory.directory, projects: desk.memory.list(), scannedAt: desk.memory.state().scannedAt || null });
+      if (url.pathname === '/api/memory/vault-copies' && request.method === 'GET') { await desk.vaultCopies.load(); return json(response, 200, desk.vaultCopies.status()); }
+      if (url.pathname === '/api/memory/vault-copies' && request.method === 'POST') return json(response, 200, desk.vaultCopies.start(String((await body(request)).action || '')));
       if (url.pathname === '/api/memory/page' && request.method === 'GET') return json(response, 200, { page: url.searchParams.get('name') || 'index', text: desk.memory.readDoc(url.searchParams.get('name') || 'index') });
       if (url.pathname === '/api/memory/scan' && request.method === 'POST') { const input = await body(request); return json(response, 200, desk.memory.scan({ roots: Array.isArray(input.roots) && input.roots.length ? input.roots : scanRoots(store, root), folders: store.config().repositories.filter(item => item.plain).map(item => item.path) })); }
       if (url.pathname === '/api/workflow' && request.method === 'GET') return json(response, 200, { text: desk.memory.workflow(url.searchParams.get('project') || '') });
@@ -1578,7 +1616,7 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
       const roomMatch = url.pathname.match(/^\/api\/rooms\/([^/]+)\/(messages|members)(?:\/([^/]+))?$/);
       if (roomMatch) {
         const [, roomId, part, extra] = roomMatch;
-        if (part === 'messages' && request.method === 'GET') return json(response, 200, desk.rooms.messages(roomId, { after: Number(url.searchParams.get('after')) || 0, limit: historyLimit(url, 200) }));
+        if (part === 'messages' && request.method === 'GET') return json(response, 200, desk.rooms.messages(roomId, { after: Number(url.searchParams.get('after')) || 0, before: Number(url.searchParams.get('before')) || 0, limit: historyLimit(url, 200) }));
         if (part === 'messages' && request.method === 'POST') { const input = await body(request); return json(response, 200, await desk.rooms.post(roomId, { text: input.text, to: input.to, replyTo: input.replyTo || '' })); }
         if (part === 'messages' && extra && request.method === 'DELETE') return json(response, 200, desk.rooms.deleteMessage(roomId, extra));
         if (part === 'members' && request.method === 'POST') return json(response, 200, desk.rooms.addMember(roomId, (await body(request)).agentId));
@@ -1673,6 +1711,9 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
   } catch (error) { await closeSession(); unlinkSync(lockPath); throw error; }
   address = `http://127.0.0.1:${server.address().port}`;
   listenPort = server.address().port;
+  // The first web call of the server (the model lists at start) made Node build its HTTP reader first: 0.4 s with nothing
+  // answered, right as the window showed its chats. One call to itself builds it now, while the desk is still being read.
+  if (!process.env.NODE_TEST_CONTEXT) void fetch(`${address}/api/boot`, { signal: AbortSignal.timeout(10000) }).then(answer => answer.body?.cancel(), () => {});
   if (catchUp) {
     watchAnswers(listenPort);
     cuts = cutLog();
@@ -1713,10 +1754,12 @@ export async function createApp({ dataDirectory, port = defaultPort(), runnerFac
     void desk.rooms.awayTick().catch(error => store.event('', 'away-error', { message: error.message }, true));
     void desk.loopTick().catch(error => store.event('', 'loop-error', { message: error.message }, true));
     void desk.resumeTick().catch(error => store.event('', 'resume-error', { message: error.message }, true));
-    try { desk.storage.hiddenTick(); } catch (error) { store.event('', 'hidden-clean-error', { message: error.message }, true); }
+    void desk.storage.hiddenTick().catch(error => { if (!store.closed) store.event('', 'hidden-clean-error', { message: error.message }, true); });
+    void desk.storage.clearTick().catch(error => { if (!store.closed) store.event('', 'hidden-clean-error', { message: error.message }, true); });
     try { desk.storage.historyTick(); } catch (error) { store.event('', 'history-clean-error', { message: error.message }, true); }
     void desk.schedules.tick().catch(error => store.event('', 'schedule-message-error', { message: error.message }, true));
-    if (!process.env.NODE_TEST_CONTEXT && Date.now() - (desk.modelsAt || Date.now()) > 24 * 3600000) { desk.modelsAt = Date.now(); void desk.refreshAllModels().catch(() => {}); }
+    if (!process.env.NODE_TEST_CONTEXT && Date.now() - (desk.modelsAt || Date.now()) > 24 * 3600000) { desk.modelsAt = Date.now(); void desk.dailyModels().then(notify, () => {}); }
+    void desk.cliUpdates.tick().then(ran => { if (ran) notify(); }, () => {});
     if (++ticks % 8 === 0) void desk.findPullRequests();
     if (ticks % 4 === 0) remoteOpen(); // Tailscale may start after Rex Desk
     if (ticks % 4 === 0) void desk.worktrees.scan().catch(() => {});
@@ -1758,9 +1801,11 @@ async function startReplacement(port) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  if (unsafeNode()) console.error(`Warning: ${nodeAdvice()} Rex Desk starts anyway.`);
   // A failing background job is logged, not fatal: Node would otherwise end the whole server and every agent's chat.
   process.on('unhandledRejection', error => console.error(`Unhandled: ${error?.stack || error}`));
   const life = exitLog({ file: path.join(process.env.REX_DATA_DIR || path.join(root, '.local'), 'server-alive.json'), version: process.env.REX_DESK_VERSION || '' });
+  prepareNetwork();
   const app = await createApp({ catchUp: true });
   console.log(`Rex Desk: ${app.address}\nMCP: ${app.address}/mcp\n${app.store ? `Keys and history stay in ${app.store.directory}` : 'Locked: sign in from the dashboard.'}`);
   if (new URL(app.address).port === '4317') {

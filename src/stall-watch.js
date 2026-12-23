@@ -7,10 +7,20 @@ const beat = new Float64Array(shared, 0, 1), began = new Float64Array(shared, 8,
 const counts = new Int32Array(shared, 528, 3), oldestAt = new Float64Array(shared, 544, 1), oldest = new Uint8Array(shared, 552, 256);
 let watcher = null, ticker = null, slowLog = '';
 const SLOW_STEP_MS = 500;
+// How often the watch looks. It also starts this much early, so no freeze over the threshold ends between two looks.
+const LOOK_EVERY = 100;
 
 export function doing(text) {
   const bytes = Buffer.from(String(text || '').slice(0, 200));
   label.fill(0); label.set(bytes.subarray(0, 511)); began[0] = Date.now();
+}
+
+// A request as the log may name it: the call, never an id, a file name or a person's words that are part of its address.
+export function requestName({ method, url }) {
+  const [first = '', second = '', ...rest] = String(url || '').split('?')[0].split('/').filter(Boolean), plain = part => (/^[a-z][a-z-]{0,30}$/.test(part) ? part : '…');
+  if (first !== 'api') return `${method} /${first && plain(first)}${second ? '/…' : ''}`;
+  const last = rest.at(-1);
+  return `${method} /api/${plain(second)}${rest.length > 1 ? '/…' : ''}${last ? `/${rest.length > 1 && /\d|%/.test(rest.at(-2)) ? plain(last) : '…'}` : ''}`;
 }
 
 // The port the server answers on: from then on the watch also asks it /api/boot every few seconds from its own thread,
@@ -33,7 +43,7 @@ export async function waitStep(name, run) {
   try { return await run(); } finally { doing(''); }
 }
 
-export function watchStalls({ logFile, threshold = 3000, every = 250, askEvery = 5000, askWait = 4000, pauseOnce = 0 } = {}) {
+export function watchStalls({ logFile, threshold = 2000, every = 250, askEvery = 5000, askWait = 4000, pauseOnce = 0 } = {}) {
   if (watcher || !logFile) return;
   beat[0] = Date.now(); slowLog = logFile;
   ticker = setInterval(() => { beat[0] = Date.now(); }, every); ticker.unref();
@@ -70,9 +80,9 @@ export function watchStalls({ logFile, threshold = 3000, every = 250, askEvery =
     if (pauseOnce) setTimeout(() => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pauseOnce), 50);
     setInterval(() => {
       const gap = Date.now() - ticked; ticked = Date.now();
-      if (gap - 500 > threshold) { write(\`Rex Desk server process was paused for \${(gap / 1000).toFixed(1)}s (its watch thread too): the computer held the whole process, not a step of its own\`); return; }
+      if (gap - ${LOOK_EVERY} > threshold) { write(\`Rex Desk server process was paused for \${(gap / 1000).toFixed(1)}s (its watch thread too): the computer held the whole process, not a step of its own\`); return; }
       const late = Date.now() - beat[0];
-      if (late > threshold) {
+      if (late > threshold - ${LOOK_EVERY}) {
         if (!since) { since = beat[0]; cause = what(); stepAt = began[0] || since; told = 0; stackOf(text => { if (text) write(\`Rex Desk server stuck in: \${text}\`); }); }
         // Said while still stuck too (at 10 s, 30 s, 60 s, then every minute): a server restarted while stuck never says it came back.
         const seconds = Math.round(late / 1000), marks = [10, 30, 60];
@@ -80,7 +90,7 @@ export function watchStalls({ logFile, threshold = 3000, every = 250, askEvery =
       } else if (since) {
         write(\`Rex Desk server was stuck for \${((Date.now() - since) / 1000).toFixed(1)}s while: \${named()}\`); since = 0;
       }
-    }, 500);
+    }, ${LOOK_EVERY});
     // The answer check: only while the main thread is free (a freeze is told above), and said once when it starts and once when it ends.
     let deaf = 0, misses = 0, asking = false;
     const open = () => { const at = oldestAt[0], text = Buffer.from(oldest).toString('utf8').replace(/\\0+$/, ''); return \`\${counts[1]} requests open, \${counts[2]} connections\${at && text ? \`, oldest \${text} for \${Math.round((Date.now() - at) / 1000)}s\` : ''}\`; };
