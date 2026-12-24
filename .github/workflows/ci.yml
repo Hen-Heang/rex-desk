@@ -9,8 +9,7 @@ on:
   pull_request:
     paths-ignore: ['**/*.md', 'docs/**', 'wiki/**']
   push:
-    # This fork merges develop into master unchanged, so one run on develop covers both.
-    branches: [dev, develop, release, hotfix]
+    branches: [master, dev, release, hotfix]
     paths-ignore: ['**/*.md', 'docs/**', 'wiki/**']
 
 permissions:

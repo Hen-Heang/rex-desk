@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Brings the owner's repo (upstream/master) into this fork's develop, checks it, and pushes only when asked.
+// Brings the owner's repo (upstream/master) into this fork's master, checks it, and pushes only when asked.
 //   node scripts/sync-upstream.mjs                merge and check, nothing leaves this computer
-//   node scripts/sync-upstream.mjs --push         also push develop to origin
+//   node scripts/sync-upstream.mjs --push         also push master to origin
 //   node scripts/sync-upstream.mjs --push --watch also wait for CI on the pushed commit
 //   node scripts/sync-upstream.mjs --continue     after fixing conflicts by hand: finish the merge, then check
 //   --full runs the whole test suite (npm test) instead of the tests the merge touched; --branch and --from pick other refs.
@@ -14,7 +14,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const flag = name => args.includes(`--${name}`);
 const option = (name, fallback) => { const at = args.indexOf(`--${name}`); return at >= 0 && args[at + 1] ? args[at + 1] : fallback; };
-const branch = option('branch', 'develop'), from = option('from', 'upstream/master'), remote = from.split('/')[0];
+const branch = option('branch', 'master'), from = option('from', 'upstream/master'), remote = from.split('/')[0];
 
 const git = (...parts) => execFileSync('git', parts, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).trim();
 const tryGit = (...parts) => { try { return git(...parts); } catch { return null; } };

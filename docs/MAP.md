@@ -371,7 +371,7 @@ The app is React in `ui/src` (TanStack Router and Query, Zustand), built by `npm
 - `scripts/i18n-keys.mjs`: texts with no Khmer yet
 - `scripts/release-desktop.mjs`: publishes the installers of one system, corrects notes, cleans up old versions
 - `scripts/release-github.mjs`: signs this fork's build for its own app (`test/release-github.test.js`)
-- `scripts/sync-upstream.mjs`: this fork only; merges the owner's repo (upstream/master) into develop, reuses remembered conflict fixes, runs the merge's and the fork's own tests, and pushes only with --push (--continue after fixing conflicts by hand)
+- `scripts/sync-upstream.mjs`: this fork only; merges the owner's repo (upstream/master) into this fork's master (the only branch it works on), reuses remembered conflict fixes, runs the merge's and the fork's own tests, and pushes only with --push (--continue after fixing conflicts by hand)
 - `scripts/release-bucket.mjs`: reads and writes the downloads bucket; a write over a copy that changed meanwhile is refused
 - `scripts/try-installers.ps1`, `scripts/try-installers.sh`: try them in CI (every wait capped; `test/try-installers.test.js`)
 - `scripts/click-app/click-app.mjs`: the click test of the installed app in CI, step by step, with a picture of each and a video when it fails (`test/click-app.test.js`)
