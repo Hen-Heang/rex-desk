@@ -1,8 +1,8 @@
 import { existsSync, readFileSync, statSync, rmSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
+import { showInFolder } from './open-default.js';
 import * as scan from './storage-scan.js';
 import { sizeOf, inside } from './storage-scan.js';
 
@@ -59,17 +59,21 @@ export class Storage {
     args = { scope: this.scope(), ...args };
     if (!this.worker && !this.noWorker) {
       try {
-        const worker = new Worker(new URL('./storage-worker.js', import.meta.url));
+        const worker = new Worker(this.workerFile || new URL('./storage-worker.js', import.meta.url));
         worker.unref();
         worker.on('message', ({ id, result, error }) => { const call = this.calls.get(id); if (!call) return; this.calls.delete(id); if (error) call.reject(new Error(error)); else call.resolve(result); });
-        const fail = error => { if (this.worker === worker) this.worker = null; for (const call of this.calls.values()) call.reject(error instanceof Error ? error : new Error('Storage counting stopped.')); this.calls.clear(); };
+        const fail = error => {
+          if (this.worker === worker) this.worker = null;
+          // Its file is gone: counted here instead.
+          if (/MODULE_NOT_FOUND/.test(error?.code)) { this.noWorker = true; const calls = [...this.calls.values()]; this.calls.clear(); for (const call of calls) this.runHere(call.op, call.args).then(call.resolve, call.reject); return; }
+          for (const call of this.calls.values()) call.reject(error instanceof Error ? error : new Error('Storage counting stopped.')); this.calls.clear(); };
         worker.on('error', fail); worker.on('exit', fail);
         this.worker = worker;
       } catch { this.noWorker = true; }
     }
     if (!this.worker) return this.runHere(op, args);
     const id = ++this.nextCall;
-    return new Promise((resolve, reject) => { this.calls.set(id, { resolve, reject }); this.worker.postMessage({ id, op, args }); });
+    return new Promise((resolve, reject) => { this.calls.set(id, { resolve, reject, op, args }); this.worker.postMessage({ id, op, args }); });
   }
   async runHere(op, args) {
     if (op === 'summary') return { usage: scan.usage(args.scope), suggestions: await scan.suggestions(args.scope, args.now, { findDuplicates: args.findDuplicates }) };
@@ -126,9 +130,7 @@ export class Storage {
   reveal(placeId, relative) {
     const place = this.place(placeId), full = inside(place.directory, relative);
     if (!full || !existsSync(full)) throw new Error('That file is gone.');
-    const [command, args] = process.platform === 'win32' ? ['explorer.exe', [`/select,${full}`]] : process.platform === 'darwin' ? ['open', ['-R', full]] : ['xdg-open', [path.dirname(full)]];
-    spawn(command, args, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
-    return { opened: true };
+    return showInFolder(full);
   }
 
   remove(items = []) {
@@ -262,17 +264,35 @@ export class Storage {
         if (now - (store.get('meta', 'cloud-hidden-swept')?.at || 0) > 7 * scan.DAY) cloud.enqueue("DELETE FROM rex_events WHERE workspace=? AND visible=0 AND ((kind='agent-operation' AND created_at < ?) OR created_at < ?)", [cloud.workspace, raw, hidden]);
         cloud.schedule?.();
       }
-      let gone = 0;
-      for (let at = 0; at < rows.length && !store.closed;) {
-        const until = performance.now() + SLICE_MS;
-        store.transaction(() => { do { gone += Number(drop.run(rows[at++].sequence).changes); } while (at < rows.length && performance.now() < until); });
-        if (giveBack) this.giveBack(); await this.pause(rest);
-      }
+      const gone = await this.dropRows(drop, rows, { rest, giveBack });
       removed += gone; from = rows.at(-1).created_at;
       // Nothing went although the rows are there: stop. When another clean-up took them first, look for the next ones.
       if (!gone && !store.closed && db.prepare('SELECT 1 FROM events WHERE sequence=?').get(rows[0].sequence)) break;
     }
     return { removed, ...(failed && !store.closed ? { failed } : {}) };
+  }
+  // `drop` removes one row by its number. Gives how many went; a desk that closes in between leaves the rest.
+  async dropRows(drop, rows, { rest = 250, giveBack = true } = {}) {
+    const { store } = this;
+    let gone = 0;
+    for (let at = 0; at < rows.length && !store.closed;) {
+      const until = performance.now() + SLICE_MS;
+      store.transaction(() => { do { gone += Number(drop.run(rows[at++].sequence).changes); } while (at < rows.length && performance.now() < until); });
+      if (giveBack) this.giveBack(); await this.pause(rest);
+    }
+    return gone;
+  }
+  // Every message of a chat that is gone, in the same small steps. true once nothing is left of it.
+  async dropChat(runId, { batch = 200, rest = 100 } = {}) {
+    const { store } = this, drop = store.db.prepare('DELETE FROM events WHERE sequence=?');
+    while (!store.closed) {
+      const rows = await store.chats.oldest(runId, batch);
+      if (store.closed) return false;
+      if (!rows) throw new Error('The old chat could not be read.');
+      if (!rows.length) return true;
+      if (!await this.dropRows(drop, rows, { rest }) && !store.closed) throw new Error('The old chat could not be removed.');
+    }
+    return false;
   }
   async pause(rest) {
     const { store } = this, sleep = ms => new Promise(resolve => { setTimeout(resolve, ms); });

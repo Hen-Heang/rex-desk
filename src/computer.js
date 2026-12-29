@@ -4,14 +4,15 @@ import { mkdirSync, statfsSync, readdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
+import { freeMemory } from './free-memory.js';
 
 const workerPath = fileURLToPath(new URL('../scripts/computer-windows.ps1', import.meta.url));
 
-class WindowsWorker {
-  constructor() { this.pending = new Map(); this.next = 1; this.child = null; }
+export class WindowsWorker {
+  constructor(script = workerPath) { this.script = script; this.pending = new Map(); this.next = 1; this.child = null; }
   start() {
     if (this.child) return;
-    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', workerPath], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.script], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let errors = '';
     child.stderr.on('data', chunk => { errors = (errors + chunk).slice(-2000); });
     createInterface({ input: child.stdout }).on('line', line => {
@@ -21,12 +22,14 @@ class WindowsWorker {
       this.pending.delete(answer.id); clearTimeout(waiting.timer);
       if (answer.ok) waiting.resolve(answer.result); else waiting.reject(new Error(answer.error || 'Windows refused the command.'));
     });
-    child.on('exit', () => {
+    const ended = () => {
       if (this.child === child) this.child = null;
       for (const waiting of this.pending.values()) { clearTimeout(waiting.timer); waiting.reject(new Error(`Windows control stopped. ${errors.trim()}`.trim())); }
       this.pending.clear();
-    });
-    child.on('error', () => {});
+    };
+    child.on('exit', ended);
+    // Writing to a program that is gone would else end all of Rex Desk.
+    child.on('error', error => { errors ||= error.message; ended(); }); child.stdin.on('error', () => {});
     this.child = child;
   }
   call(script, args = {}, timeout = 30000) {
@@ -246,7 +249,10 @@ const mac = {
     const text = await run('networksetup', ['-listallhardwareports']);
     return /Hardware Port: (?:Wi-Fi|AirPort)\s*\nDevice: (\S+)/.exec(text)?.[1] || 'en0';
   },
+  wifiOn: async () => /: On\b/.test(await run('networksetup', ['-getairportpower', await mac.wifiDevice()])),
 };
+// On, off, or null for a computer that has none.
+const radioOn = (computer, kind) => computer.ps(ps.radio, { kind }).then(found => found.state === 'On', () => null);
 
 const known = (value, list, what) => { if (!list.includes(value)) throw new Error(`${what} must be one of: ${list.join(', ')}.`); return value; };
 const urlOf = value => {
@@ -321,7 +327,7 @@ export const actions = [
       const player = (await osa('tell application "System Events" to (name of processes) contains "Spotify"')) === 'true' ? 'Spotify' : 'Music';
       await osa(`tell application ${asString(player)} to ${verb}`); return { player, did: p.key }; } },
   { id: 'speak', group: 'Sound & media', title: 'Say something aloud', does: 'Read a sentence out loud with the computer voice', params: { text: { type: 'string', required: true } },
-    win: (p, c) => c.ps(ps.speak, { text: String(p.text).slice(0, 2000) }), mac: async p => { spawn('say', [String(p.text).slice(0, 2000)], { detached: true, stdio: 'ignore' }).unref(); return { speaking: true }; } },
+    win: (p, c) => c.ps(ps.speak, { text: String(p.text).slice(0, 2000) }), mac: async p => { spawn('say', [String(p.text).slice(0, 2000)], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref(); return { speaking: true }; } },
 
   { id: 'brightness_set', group: 'Screen', title: 'Set screen brightness', does: 'Make the screen brighter or dimmer, set brightness from 0 to 100 percent', params: { level: { type: 'number', min: 0, max: 100, required: true } },
     win: (p, c) => c.ps(ps.brightness, { level: clamp(p.level, 0, 100) }).catch(error => { throw new Error(`Brightness works only on a laptop's built-in screen (${error.message}).`); }),
@@ -380,6 +386,10 @@ export const actions = [
     win: (p, c) => c.ps(ps.radio, { kind: 'Bluetooth', on: yes(p.on) }),
     mac: async p => { try { await run('blueutil', ['--power', yes(p.on) ? '1' : '0']); return { bluetooth: yes(p.on) ? 'on' : 'off' }; }
       catch { await run('open', [`x-apple.systempreferences:${settingsPages.bluetooth[1]}`]); return { opened: 'Bluetooth settings', note: 'Install blueutil (brew install blueutil) to switch Bluetooth directly.' }; } } },
+
+  { id: 'radios', group: 'Devices & privacy', title: 'Check Wi-Fi and Bluetooth', does: 'Say whether Wi-Fi and Bluetooth are on', read: true,
+    win: async (p, c) => ({ wifi: await radioOn(c, 'WiFi'), bluetooth: await radioOn(c, 'Bluetooth') }),
+    mac: async () => ({ wifi: await mac.wifiOn(), bluetooth: await run('blueutil', ['--power']).then(text => text === '1', () => null) }) },
 
   { id: 'battery_status', group: 'Battery & power', title: 'Check the battery', does: 'Say how much battery is left and whether the computer is charging', read: true,
     win: (p, c) => c.ps(ps.battery),
@@ -538,7 +548,7 @@ export class Computer {
     const busy = after.reduce((sum, cpu, index) => sum + (1 - (cpu.idle - before[index].idle) / Math.max(1, cpu.total - before[index].total)), 0) / after.length;
     const disk = (() => { try { const stats = statfsSync(this.key === 'win' ? 'C:\\' : '/'); return { freeGB: +(stats.bavail * stats.bsize / 2 ** 30).toFixed(1), totalGB: +(stats.blocks * stats.bsize / 2 ** 30).toFixed(1) }; } catch { return null; } })();
     return { computer: os.hostname(), system: `${this.key === 'win' ? 'Windows' : this.key === 'mac' ? 'macOS' : os.type()} ${os.release()}`, processorBusyPercent: Math.round(busy * 100), processors: os.cpus().length,
-      memoryFreeGB: +(os.freemem() / 2 ** 30).toFixed(1), memoryTotalGB: +(os.totalmem() / 2 ** 30).toFixed(1), systemDisk: disk, onForHours: +(os.uptime() / 3600).toFixed(1) };
+      memoryFreeGB: +(freeMemory() / 2 ** 30).toFixed(1), memoryTotalGB: +(os.totalmem() / 2 ** 30).toFixed(1), systemDisk: disk, onForHours: +(os.uptime() / 3600).toFixed(1) };
   }
   stop() { this.worker?.stop?.(); }
 }

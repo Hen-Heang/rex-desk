@@ -329,3 +329,47 @@ test('a queued card starts by itself when a manager moves it to the front of an 
     assert.equal(w.store.get('team-task', waiting.id).state, 'working', 'moved to the front of a free agent, it starts at once');
   } finally { await w.done(); }
 });
+
+test('a clone sends the card it works on to a reviewer: the reviewer starts at once when free, and the card stays where it was', async () => {
+  const w = await world();
+  try {
+    for (const [id, title, owner] of [['clone-1', 'A card in no line', ''], ['clone-2', 'A card already in the line of the reviewer', 'qa']]) {
+      const card = await w.make(title, owner ? { assignee: owner } : {});
+      w.store.put('specialist', id, { id, name: 'Builder', slug: `builder-${id}`, shadowOf: w.agents.Builder.id, shadowTask: card.id, projectSlug: 'shop' });
+      w.store.put('run', `${id}-run`, { id: `${id}-run`, role: 'specialist', specialistId: id, state: 'finished', createdAt: new Date().toISOString() });
+      const clone = { role: 'specialist', runId: `${id}-run` };
+      const given = await w.call(clone, 'desk_team_task', { agent: 'QA', task: `Review: ${title}`, taskId: card.taskNumber });
+      assert.equal(given.data?.state, 'working', `${title}: ${JSON.stringify(given)}`);
+      assert.equal(w.task(card.id).assignee || '', owner ? w.agents.QA.id : '', `${title}: it moved to another line`);
+      await w.end('QA');
+      assert.equal(w.teamOf('QA').at(-1).state, 'done', title);
+    }
+  } finally { await w.done(); }
+});
+
+test('a clone gives the whole card it works on to the agent whose line it stands in: that agent starts when the clone is done, not beside it', async () => {
+  const w = await world();
+  try {
+    const card = await w.make('One card', { assignee: 'qa' });
+    w.store.put('specialist', 'clone-1', { id: 'clone-1', name: 'Builder', slug: 'builder-clone-1', shadowOf: w.agents.Builder.id, shadowTask: card.id, projectSlug: 'shop' });
+    w.store.put('run', 'clone-run', { id: 'clone-run', role: 'specialist', specialistId: 'clone-1', state: 'finished', createdAt: new Date().toISOString() });
+    const given = await w.call({ role: 'specialist', runId: 'clone-run' }, 'desk_assign_task', { agent: 'QA', task: card.taskNumber });
+    assert.equal(given.data?.state, 'queued', JSON.stringify(given)); assert.deepEqual(w.teamOf('QA').map(item => item.state), ['queued']);
+    w.store.delete('specialist', 'clone-1'); w.desk.team.recheck(); await pause(300);
+    assert.deepEqual(w.teamOf('QA').map(item => item.state), ['working'], 'the clone is gone');
+  } finally { await w.done(); }
+});
+
+test('work that waits for its turn in a line starts when it is given again and need not wait any more', async () => {
+  const w = await world();
+  try {
+    const card = await w.make('A card in the line of the reviewer', { assignee: 'qa' });
+    w.store.put('specialist', 'clone-1', { id: 'clone-1', name: 'Builder', slug: 'builder-clone-1', shadowOf: w.agents.Builder.id, shadowTask: card.id, projectSlug: 'shop' });
+    w.store.put('run', 'clone-run', { id: 'clone-run', role: 'specialist', specialistId: 'clone-1', state: 'finished', createdAt: new Date().toISOString() });
+    // As versions up to 0.1.4 left it: the clone is on the card, so its turn never comes.
+    w.store.put('team-task', 'stuck', { id: 'stuck', managerId: 'clone-1', managerRunId: 'clone-run', workerId: w.agents.QA.id, workerName: 'QA', title: 'Review it', text: 'Review it', deskTaskId: card.id, waitTurn: true, state: 'queued', createdAt: new Date().toISOString() });
+    await w.desk.team.startNext(w.agents.QA.id); assert.equal(w.store.get('team-task', 'stuck').state, 'queued');
+    const given = await w.call({ role: 'specialist', runId: 'clone-run' }, 'desk_team_task', { agent: 'QA', task: 'Review it', taskId: card.taskNumber });
+    assert.equal(given.data?.state, 'working', JSON.stringify(given)); assert.deepEqual(w.teamOf('QA').map(item => [item.id, item.state]), [['stuck', 'working']], 'the same work, once');
+  } finally { await w.done(); }
+});

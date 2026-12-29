@@ -7,6 +7,7 @@ import { TursoSync } from '../src/turso.js';
 import { accountSignIn, AccountLink } from '../src/rexdesk-account.js';
 import { existsSync } from 'node:fs';
 import { temporary } from './helpers.js';
+import { until } from './locked-desk.js';
 import { accountApp, browser, fakeTurso as fakeCloud } from './fake-cloud.js';
 
 const passphrase = 'correct horse battery';
@@ -24,7 +25,7 @@ function fakeAccounts() {
       service.codes.delete(code);
       if (!challenge || createHash('sha256').update(verifier).digest('base64url') !== challenge) return reply(400, { error: { code: 'bad_code', message: 'This sign-in code is wrong or too old. Start the sign-in again.' } });
       const made = `session-${service.sessions.size + 1}`; service.sessions.add(made);
-      return reply(200, { token: made, expiresAt: new Date(Date.now() + 60 * 86400000).toISOString(), user: { id: 'u1', email: 'person@example.com', name: 'Test Person', image: null } });
+      return reply(200, { token: made, expiresAt: new Date(Date.now() + 60 * 86400000).toISOString(), user: service.user || { id: 'u1', email: 'person@example.com', name: 'Test Person', image: null } });
     }
     if (route === 'GET /health') { if (service.down) throw new TypeError('fetch failed'); return reply(200, { ok: true }); }
     if (!service.sessions.has(token)) return reply(401, { error: { code: 'signed_out', message: 'Your sign-in ended. Sign in to Rex Desk again.' } });
@@ -34,6 +35,7 @@ function fakeAccounts() {
     if (route === 'POST /v1/survey') { if (service.surveyDown) return reply(500, { error: { code: 'down', message: 'Down.' } }); (service.surveys ||= []).push(JSON.parse(options.body)); return reply(200, { saved: true }); }
     if (route === 'DELETE /v1/session') { service.sessions.delete(token); return reply(200, { ok: true }); }
     if (route === 'POST /v1/study/handoff') return reply(200, { code: 'one-time-code', expiresIn: 60 });
+    if (route === 'POST /v1/ai/connection') { (service.told ||= []).push([token, JSON.parse(options.body).state]); return reply(200, { ok: true }); }
     const file = route.match(/^(GET|PUT|DELETE) \/v1\/files(?:\/(.+?))?(?:\?.*)?$/);
     if (file) {
       const [, method, name] = file, key = name ? name.split('/').map(decodeURIComponent).join('/') : '';
@@ -92,6 +94,27 @@ test('one sign-in turns cloud backup on: the account service makes the database,
     const out = await person('/api/database/account-signout', { method: 'POST' });
     assert.equal(out.body.account, null); assert.equal(out.body.configured, true);
     assert.equal(service.sessions.size, 0);
+  } finally { await app.close(); }
+});
+
+test('the backup of another account closes an open door for an outside AI, while the old sign-in still works', async () => {
+  const service = fakeAccounts(), turso = fakeTurso(), cn = `cn_${'7'.repeat(24)}`;
+  const app = await accountApp(temporary('account-other'), { cloudClientFactory: turso.clientFactory, accountFetcher: service.fetcher, accountApi: API });
+  const person = browser(app), connect = async () => {
+    const started = await person('/api/database/account-start', { method: 'POST' });
+    return (await Promise.all([person('/api/database/account-finish', { method: 'POST' }), service.browser(started.body.url)]))[0].status;
+  };
+  try {
+    await person('/api/auth/create', { method: 'POST', data: { email: 'person@example.com', passphrase } });
+    assert.equal(await connect(), 200);
+    const { outside } = app.desk;
+    outside.store.put('outside-connection', cn, { id: cn, app: 'chatgpt', name: 'ChatGPT', state: 'door', why: '', agents: ['main'], rights: { ask: true, task: false, project: null }, confirmed: true, address: `https://mcp.rexdesk.dev/${cn}`, until: Date.now() + 60_000, createdAt: new Date().toISOString(), sealed: true });
+    assert.equal(await connect(), 200);
+    assert.equal(outside.get(cn).state, 'door', 'the same account keeps it');
+    service.user = { id: 'u2', email: 'other@example.com', name: 'Other Person', image: null };
+    assert.equal(await connect(), 200);
+    assert.equal(outside.get(cn).state, 'off');
+    assert.deepEqual(service.told, [['session-2', 'off']]);
   } finally { await app.close(); }
 });
 
@@ -173,7 +196,7 @@ test('the database key is renewed before it runs out, and a sign-in that ended s
     assert.ok(new Date(store.cloud.status().account.keyExpiresAt).getTime() > Date.now() + 20 * 86400000);
     await store.cloud.connect({ url: 'libsql://someone-elses.example.invalid', authToken: 'their-own-key' });
     store.cloud.account.saved.keyExpiresAt = soon; store.cloud.account.lastTry = 0;
-    await store.cloud.open();
+    await store.cloud.open(); await store.cloud.renewKey();
     assert.equal(service.keys, 1); assert.equal(store.cloud.connection.authToken, 'their-own-key');
 
     await store.cloud.connect({ url: service.url, authToken: 'database-key-1' });
@@ -182,6 +205,38 @@ test('the database key is renewed before it runs out, and a sign-in that ended s
     assert.equal(store.cloud.status().account, null);
     assert.match(store.cloud.status().accountNote, /sign-in ended/);
   } finally { await store.cloud.close(); store.close(); }
+});
+
+test('a key that is asked for anew is in use afterwards, also when somebody opens the copy meanwhile', async t => {
+  const service = fakeAccounts(), turso = fakeTurso(), store = new Store(temporary('account-anew')), later = new Date(Date.now() + 25 * 86400000).toISOString(); let slow = null; t.after(async () => { await store.cloud.close(); store.close(); });
+  store.cloud = new TursoSync(store, { clientFactory: connection => { const client = turso.clientFactory(connection), { batch } = client; return { ...client, async batch(...given) { await slow; return batch(...given); } }; }, retryMs: 3600000, accountFetcher: service.fetcher, accountApi: API }); const { cloud } = store;
+  service.sessions.add('session-kept'); cloud.account.save({ token: 'session-kept', expiresAt: later, user: { email: 'person@example.com' } }, { url: service.url, expiresAt: later }); await cloud.connect({ url: service.url, authToken: 'old-key' });
+  cloud.account.fetcher = async (url, options) => { if (url.endsWith('/v1/sync/database')) { slow = new Promise(resolve => { setTimeout(resolve, 300); }); void cloud.open(); } return service.fetcher(url, options); };
+  await cloud.renewKey(); turso.seen.length = 0; store.put('task', 't-1', { id: 't-1', title: 'x' }); await cloud.flush(); assert.deepEqual([service.keys, [...new Set(turso.seen)]], [1, ['database-key-1']]);
+});
+
+test('somebody signs in while the copy is just being opened with the key from before: it goes on at once', async t => {
+  const service = fakeAccounts(), turso = fakeCloud(({ authToken }) => { if (authToken === ended) throw new Error('SERVER_ERROR: Server returned HTTP status 401'); }), store = new Store(temporary('account-meanwhile')), user = { id: 'u-1', email: 'person@example.com' }; let ended = '', slow = null; t.after(async () => { await store.cloud.close(); store.close(); });
+  store.cloud = new TursoSync(store, { clientFactory: connection => { const client = turso.clientFactory(connection), { batch } = client; return { ...client, async batch(...given) { await slow; return batch(...given); } }; }, retryMs: 3600000, accountFetcher: service.fetcher, accountApi: API }); const { cloud } = store;
+  cloud.account.save({ token: 'session-kept', user }, { url: service.url, expiresAt: new Date(Date.now() + 25 * 86400000).toISOString() }); await cloud.connect({ url: service.url, authToken: 'old-key' }); assert.equal(cloud.state, 'connected');
+  cloud.account.clear(); ended = 'old-key'; cloud.ready = false; slow = new Promise(resolve => { setTimeout(resolve, 300); }); void cloud.open(); service.sessions.add('session-2'); cloud.account.save({ token: 'session-2', user }, {});
+  await cloud.goOn({ url: service.url, authToken: 'key-of-the-sign-in', at: Date.now() }); assert.deepEqual([cloud.state, cloud.connection.authToken, service.keys], ['connected', 'key-of-the-sign-in', 0]);
+});
+
+test('two devices are signed out shortly after each other: the copy is open again seconds after each', async t => {
+  const service = fakeAccounts(); let ended = -1;
+  const turso = fakeCloud(({ authToken }) => { if (Number(authToken.split('-').at(-1)) <= ended) throw new Error('SERVER_ERROR: Server returned HTTP status 401'); });
+  const store = new Store(temporary('account-ended')), later = new Date(Date.now() + 25 * 86400000).toISOString(); t.after(async () => { await store.cloud.close(); store.close(); });
+  store.cloud = new TursoSync(store, { clientFactory: turso.clientFactory, retryMs: 3600000, accountFetcher: service.fetcher, accountApi: API }); const { cloud } = store;
+  service.sessions.add('session-kept'); cloud.account.save({ token: 'session-kept', expiresAt: later, user: { email: 'person@example.com' } }, { url: service.url, expiresAt: later });
+  await cloud.connect({ url: service.url, authToken: 'database-key-0' }); assert.equal(cloud.state, 'connected');
+  for (const round of [1, 2, 3]) {
+    ended = service.keys; cloud.account.lastTry -= 6000; store.put('task', `t-${round}`, { id: `t-${round}`, title: 'Written while the key ends' }); await cloud.flush();
+    await until(() => service.keys === round && cloud.state === 'connected', `a new key by itself in round ${round}`); assert.equal(cloud.status().pending, 0);
+  }
+  // A new key that never works is not asked for again and again.
+  ended = Infinity; cloud.account.lastTry -= 6000; store.put('task', 't-4', { id: 't-4', title: 'x' }); await cloud.flush(); await until(() => service.keys === 4 && cloud.state === 'offline', 'the fourth key is refused too');
+  cloud.account.lastTry -= 60000; await cloud.retry(); assert.equal(service.keys, 4); cloud.account.lastTry -= 600000; await cloud.retry(); assert.equal(service.keys, 5);
 });
 
 async function frontDoor(visitor, service) {
@@ -211,7 +266,7 @@ test('the app opens only after a Rex Desk sign-in: a new person sets a passphras
   } finally { await app.close(); }
 });
 
-test('a person with a workspace here signs in with Rex Desk, then the passphrase opens it; offline it opens with the passphrase alone', async () => {
+test('a person with a workspace here comes back with the passphrase while the Rex Desk sign-in in it still stands; offline too', async () => {
   const service = fakeAccounts(), turso = fakeTurso(), root = temporary('door-here');
   const options = { cloudClientFactory: turso.clientFactory, accountFetcher: service.fetcher, accountApi: API, requireAccount: true };
   let app = await accountApp(root, options), person = browser(app);
@@ -219,8 +274,11 @@ test('a person with a workspace here signs in with Rex Desk, then the passphrase
     await frontDoor(person, service);
     await person('/api/auth/create', { method: 'POST', data: { passphrase } });
     await person('/api/auth/logout', { method: 'POST' });
-    assert.equal((await person('/api/auth/login', { method: 'POST', data: { email: 'person@example.com', passphrase } })).status, 400, 'the passphrase alone does not open it while the service answers');
-    assert.equal((await person('/api/auth/login', { method: 'POST', data: { email: 'person@example.com', passphrase, offline: '1' } })).status, 400, 'nor by claiming to be offline');
+    const standing = [...service.sessions]; service.sessions.clear();
+    for (const offline of [undefined, '1']) assert.equal((await person('/api/auth/login', { method: 'POST', data: { email: 'person@example.com', passphrase, offline } })).status, 401, 'the passphrase alone does not open it once that sign-in was ended, nor by claiming to be offline');
+    for (const token of standing) service.sessions.add(token);
+    assert.equal((await person('/api/auth/login', { method: 'POST', data: { email: 'person@example.com', passphrase } })).status, 200, 'while it stands the passphrase is enough');
+    await person('/api/auth/logout', { method: 'POST' });
     const found = await frontDoor(person, service);
     assert.equal(found.workspace, 'here');
     assert.notEqual((await person('/api/auth/login', { method: 'POST', data: { passphrase: 'not the passphrase' } })).status, 200);
@@ -311,6 +369,42 @@ test('a plan the owner grants in the admin is noticed by a signed-in desk, which
     await until(() => app.store.get('meta', 'account-join')?.state === 'joined');
     assert.equal(app.store.get('meta', 'account-join')?.state, 'joined');
     assert.ok(service.sessions.size === 1, 'no second sign-in was needed');
+  } finally { await app.close(); }
+});
+
+test('cloud backup that was stopped stays stopped, also after a restart, a new sign-in and a payment, until the person turns it on', async () => {
+  const service = fakeAccounts(), turso = fakeTurso(), root = temporary('stays-stopped'), connects = []; service.needsPlan = false;
+  const accountFetcher = async (url, options = {}) => (String(url).endsWith('/v1/billing/checkout') ? { status: 200, ok: true, json: async () => ({ url: 'https://pay.test/' }) } : service.fetcher(url, options));
+  const cloudClientFactory = connection => { connects.push(connection.authToken); return turso.clientFactory(connection); };
+  const start = () => accountApp(root, { cloudClientFactory, accountFetcher, accountApi: API, requireAccount: true });
+  let app = await start(), person = browser(app), quiet;
+  const post = (address, data = {}) => person(address, { method: 'POST', data });
+  const still = async why => { await new Promise(resolve => setTimeout(resolve, 400)); assert.equal(app.store.cloud.enabled, false, why); assert.equal(app.store.cloud.status().pending, 0, why); assert.equal(service.keys, quiet.keys, why); assert.equal(connects.length, quiet.connects, why); };
+  try {
+    await frontDoor(person, service); assert.equal((await post('/api/auth/create', { passphrase })).status, 200);
+    await until(() => app.store.get('meta', 'account-join')?.state === 'joined', 'the new desk is in the cloud');
+    assert.equal((await post('/api/database/disconnect')).status, 200); quiet = { keys: service.keys, connects: connects.length };
+    assert.equal(await app.checkPlan(), false); await still('the hourly look at the plan');
+    await post('/api/lock/password', { passphrase }); await post('/api/lock/setup'); await still('the page of the lock');
+
+    await app.close(); app = await start(); person = browser(app);
+    await frontDoor(person, service); quiet.keys = service.keys; quiet.connects = connects.length;
+    assert.equal((await post('/api/auth/login', { passphrase })).status, 200); await still('a restart and a sign-in');
+    assert.equal(await app.checkPlan(), false); await still('the hourly look after a restart');
+
+    await post('/api/auth/logout'); await frontDoor(person, service); quiet.keys = service.keys;
+    assert.equal((await post('/api/auth/cloud', { account: '1', passphrase })).status, 200); quiet.connects += 1; // the look for the desk in the copy
+    await still('signing in with the desk of the copy'); assert.equal(app.store.cloud.account.saved.url || '', '');
+
+    assert.equal((await post('/api/billing/checkout', { offer: 'month' })).status, 200);
+    const paid = () => app.store.db.prepare("SELECT 1 FROM events WHERE kind='billing-paid'").get(); // looked for every 5 s
+    for (let tries = 0; !paid() && tries < 200; tries++) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.ok(paid(), 'the payment was seen'); await still('a payment');
+
+    const { url } = (await post('/api/database/account-start')).body; if (url) await service.browser(url);
+    const on = await post('/api/database/account-finish'); assert.equal(on.status, 200); assert.equal(on.body.state, 'connected'); assert.equal(existsSync(app.store.cloud.stopFile), false);
+    await app.close(); app = await start(); person = browser(app);
+    await post('/api/auth/login', { email: 'person@example.com', passphrase }); assert.equal(app.store.cloud.enabled, true, 'turned on again, it stays on');
   } finally { await app.close(); }
 });
 

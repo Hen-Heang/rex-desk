@@ -20,16 +20,50 @@ export function openrouterEnvironment(env, key, home) {
   return result;
 }
 
+// The dollars still there: the limit set on the key or the credit of the account, whichever ends first. OpenRouter tells the credit only to
+// some keys: then null, never a guess.
+async function creditOf(info, ask) {
+  const sums = [[info.limit_remaining, info.limit]];
+  try { const response = await ask('/v1/credits'), { data } = response.ok ? await response.json() : {}; if (data) sums.push([data.total_credits - data.total_usage, data.total_credits]); } catch { /* the limit of the key alone */ }
+  const [least] = sums.filter(([left, of]) => Number.isFinite(left) && of > 0).sort((one, other) => one[0] - other[0]);
+  return least ? { left: Math.max(0, least[0]), of: least[1] } : null;
+}
+
 export async function checkOpenRouterKey(key, { fetcher = fetch, timeoutMs = 15000 } = {}) {
   const value = String(key || '').trim();
   if (!value) return { ok: false, error: 'No OpenRouter key yet.' };
   try {
-    const response = await fetcher(`${OPENROUTER_API}/v1/key`, { headers: { Authorization: `Bearer ${value}` }, signal: AbortSignal.timeout(timeoutMs) });
+    const ask = where => fetcher(`${OPENROUTER_API}${where}`, { headers: { Authorization: `Bearer ${value}` }, signal: AbortSignal.timeout(timeoutMs) });
+    const response = await ask('/v1/key');
     const data = await response.json().catch(() => ({}));
     if (!response.ok) return { ok: false, error: response.status === 401 ? 'OpenRouter did not accept this key. Check it and try again.' : `OpenRouter answered ${response.status}. Try again in a moment.` };
     const info = data?.data || {};
-    return { ok: true, label: String(info.label || ''), freeTier: Boolean(info.is_free_tier), limitRemaining: info.limit_remaining ?? null };
+    return { ok: true, label: String(info.label || ''), freeTier: Boolean(info.is_free_tier), credit: await creditOf(info, ask) };
   } catch (error) { return { ok: false, error: `Could not reach OpenRouter: ${error.message}` }; }
+}
+
+// Every model with its price, public and without a key. Without the tools filter: the rolling "latest" names are listed only here.
+export async function openrouterList({ fetcher = fetch, timeoutMs = 20000 } = {}) {
+  const response = await fetcher(`${OPENROUTER_API}/v1/models`, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!response.ok) throw new Error(`OpenRouter did not list its models (${response.status}).`);
+  const { data } = await response.json();
+  if (!Array.isArray(data)) throw new Error('OpenRouter did not list its models.');
+  return data;
+}
+const priceLists = new WeakMap();
+// Dollars for a million tokens of one model, as OpenRouter lists it; null when it lists none. The dearest tier counts.
+export async function openrouterPrice(model, { fetcher = fetch, timeoutMs = 10000, now = Date.now } = {}) {
+  let list = priceLists.get(fetcher);
+  if (!list || now() - list.at > 3600_000) {
+    try {
+      list = { at: now(), prices: new Map((await openrouterList({ fetcher, timeoutMs })).map(item => [item.id, item.pricing])) };
+    } catch { return null; }
+    priceLists.set(fetcher, list);
+  }
+  const listed = list.prices.get(model);
+  if (!listed || !(Number(listed.prompt) >= 0) || !(Number(listed.completion) >= 0)) return null;
+  const rate = key => Math.max(...[listed, ...(listed.overrides || [])].map(tier => Number(tier[key]) || 0)) * 1e6;
+  return { in: Math.max(rate('prompt'), rate('input_cache_write')), stored: rate('input_cache_read') || rate('prompt'), out: rate('completion') };
 }
 
 // Claude models first (Claude Code works best with them); a model that does not think gets no effort.

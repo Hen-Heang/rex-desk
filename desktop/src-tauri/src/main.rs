@@ -1,10 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod door;
+mod owner;
 mod heal;
+mod leftovers;
 mod link;
+mod opening;
+#[cfg(windows)]
+mod terminals;
+#[cfg(windows)]
+mod holders;
 #[cfg(windows)]
 mod native;
 mod payload_swap;
+#[cfg(windows)]
+mod sight;
+mod takeover;
+mod window_key;
 
 use std::{
     fs,
@@ -22,19 +34,34 @@ use tauri::{
     Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
-// A minimized window, or one closed to the tray, still says "visible" to its page in WebView2, so the page is told here: the
-// motion that shows who is working stops then (ui/src/lib/rest.ts). Asked again after every page load, which forgets it.
+// A window that is minimized, closed to the tray or fully behind other windows still says "visible" to its page in WebView2, so the
+// page is told here: the motion that shows who is working stops then (ui/src/lib/rest.ts). Asked again after every page load, which forgets it.
 static OUT_OF_SIGHT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 fn tell_sight(window: &tauri::WebviewWindow, loaded: bool) {
-    let out = window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true);
-    let label = window.label().to_string();
-    let changed = {
+    let here = window.clone();
+    // Always on the main thread: what another thread tells the page waits in a line and could come after something newer, and the page
+    // must hear last what was found last.
+    let _ = window.run_on_main_thread(move || {
+        let out = here.is_minimized().unwrap_or(false) || !here.is_visible().unwrap_or(true) || behind(&here);
+        let label = here.label().to_string();
         let mut list = OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner());
         let was = list.contains(&label);
         if out && !was { list.push(label) } else if !out && was { list.retain(|item| *item != label) }
-        was != out
-    };
-    if changed || loaded { let _ = window.eval(&sight_script(out)); }
+        if was != out || loaded { let _ = here.eval(&sight_script(out)); }
+    });
+}
+#[cfg(windows)]
+fn behind(window: &tauri::WebviewWindow) -> bool { window.hwnd().is_ok_and(|handle| sight::covered(handle.0 as _)) }
+// macOS holds a page that nobody can see by itself.
+#[cfg(not(windows))]
+fn behind(_window: &tauri::WebviewWindow) -> bool { false }
+// No event says that another window came to lie over this one or went away.
+#[cfg(windows)]
+fn watch_sight(app: tauri::AppHandle) {
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(400));
+        for window in app.webview_windows().values() { tell_sight(window, false); }
+    });
 }
 fn sight_script(out: bool) -> String { format!("window.__rexOutOfSight={out};window.dispatchEvent(new Event('rex-sight'))") }
 fn sight_event(window: &tauri::WebviewWindow, event: &WindowEvent) {
@@ -211,7 +238,8 @@ fn badge_dot() -> &'static [u8] {
 // Mac windows accept the first mouse press (accept_first_mouse), so a header of a window behind others moves it at once.
 // __REX_DRAG: the page may ask Tauri itself to move the window (capabilities/window-drag.json); without it the page asks through /drag.
 const SHELL_SCRIPT: &str = if cfg!(target_os = "macos") { "window.__REX_SHELL = 'macos'; window.__REX_DRAG = true;" } else if cfg!(target_os = "windows") { "window.__REX_SHELL = 'windows'; window.__REX_DRAG = true;" } else { "window.__REX_SHELL = 'linux'; window.__REX_DRAG = true;" };
-const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required";
+// BackForwardCache: "back" loads a page anew, so none from before the server proved itself comes again (door.rs).
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache --autoplay-policy=no-user-gesture-required";
 
 // Windows (WebView2): the window never showed the microphone prompt, so voice failed with NotAllowedError. For the
 // microphone on Rex Desk's own page (127.0.0.1:4317) in the main window, Rex Desk asks itself with a Windows Yes/No box;
@@ -479,6 +507,16 @@ fn open_link(app: &tauri::AppHandle, from: &str, url: tauri::Url, features: taur
                 "/maximize" => { if window.is_maximized().unwrap_or(false) { let _ = window.unmaximize(); } else { let _ = window.maximize(); } }
                 "/close" => { if from == "main" { let _ = window.hide(); tell_sight(&window, false); } else { let _ = window.close(); } }
                 "/drag" => { let _ = window.start_dragging(); }
+                // The page asks for its key to the terminals; it hears the answer in the event rex-door.
+                "/door" if from == "main" => { let app = app.clone(); thread::spawn(move || opening::answer(&app, port())); }
+                // Another server answers than the one this page came from: the desk is opened anew.
+                "/door-again" if from == "main" => {
+                    let app = app.clone();
+                    thread::spawn(move || {
+                        if !opening::may_load_anew() { return; }
+                        if let (Some(main), Ok(runtime)) = (app.get_webview_window("main"), runtime()) { to_start_page(&main, "busy=1"); open_desk_again(&app, &runtime); }
+                    });
+                }
                 // The page stopped painting while on screen (heal.rs): end the hung GPU process, or reload, and log it.
                 #[cfg(windows)]
                 "/stalled" => {
@@ -607,18 +645,23 @@ fn open_desk_again(app: &tauri::AppHandle, runtime: &Runtime) -> bool {
         list.retain(|(label, _)| open.contains_key(label));
         (due(&mut list, Instant::now()), list.iter().any(|(label, _)| label == "main"))
     };
-    for label in &labels {
-        let Some(window) = app.get_webview_window(label) else { continue };
-        let url = if let Some((_, page)) = chat_key(label).and_then(|key| chat_window(&key)) {
-            let mut url = server_url(runtime);
-            url.set_path("/");
-            url.set_query(Some("embed=1&detached=1"));
-            url.set_fragment(Some(&page));
-            url
-        } else {
-            home_url(runtime)
-        };
-        let _ = window.navigate(url);
+    if labels.is_empty() { return main; }
+    let address = |label: &str| if let Some((_, page)) = chat_key(label).and_then(|key| chat_window(&key)) {
+        let mut url = server_url(runtime);
+        url.set_path("/");
+        url.set_query(Some("embed=1&detached=1"));
+        url.set_fragment(Some(&page));
+        Some(url)
+    } else if label == "main" { Some(home_url(runtime)) } else { None };
+    // A page of its own (a file, a report) is not on the list of start pages: it is only away while the window is cleared.
+    let start = |window: &tauri::WebviewWindow| if window.label().starts_with("page-") { let _ = window.navigate(start_page("busy=1")); } else {
+        to_start_page(window, "busy=1");
+        // It is opened again right here, so nobody else has to.
+        for (label, at) in start_pages().iter_mut() { if label == window.label() { *at = Some(Instant::now()); } }
+    };
+    let asked = labels.clone();
+    if !opening::open(app, port(), labels, runtime.bundled, &address, &start) {
+        for (label, at) in start_pages().iter_mut() { if asked.contains(label) { *at = None; } }
     }
     main
 }
@@ -639,16 +682,7 @@ fn show_start_if_empty(app: &tauri::AppHandle, note: &str) {
 fn server_process_alive(runtime: &Runtime) -> bool {
     let Ok(text) = fs::read_to_string(runtime.data.join("runtime.lock")) else { return false };
     let Ok(pid) = text.trim().parse::<u32>() else { return false };
-    #[cfg(windows)]
-    {
-        let mut command = Command::new("tasklist");
-        command.args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"]);
-        hidden(&mut command).output().map(|out| String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))).unwrap_or(false)
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("kill").args(["-0", &pid.to_string()]).status().map(|status| status.success()).unwrap_or(false)
-    }
+    owner::is_server(pid)
 }
 
 #[cfg(windows)]
@@ -670,17 +704,10 @@ fn data_home(fallback: &PathBuf) -> PathBuf {
     base.unwrap_or_else(|| fallback.clone()).join("Rex Desk")
 }
 
-// Rex Desk's address with the window key from the data folder, so "stay signed in" opens this window without the
-// passphrase. Other programs and Windows users cannot read the key, so they get the sign-in screen.
+// Rex Desk's address with the window key, so "stay signed in" opens this window without the passphrase.
 fn server_url(runtime: &Runtime) -> tauri::Url {
-    let key = fs::read_to_string(runtime.data.join("window.key")).unwrap_or_default();
-    let key = key.trim();
-    let address = if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        format!("http://{}/?window={key}", address())
-    } else {
-        format!("http://{}", address())
-    };
-    address.parse().expect("valid URL")
+    let own = if runtime.bundled { data_home(&runtime.data) } else { runtime.data.clone() };
+    format!("http://{}/{}", address(), window_key::query(&runtime.data, &own)).parse().expect("valid URL")
 }
 
 struct Runtime {
@@ -777,7 +804,13 @@ fn runtime_with(ask: bool) -> Result<Runtime, String> {
             return Ok(Runtime { node, app, data: choose_data(data_home(&beside), ask), bundled: true });
         }
     }
-    checkout().map(|root| Runtime { node: PathBuf::from("node"), data: root.join(".local"), app: root, bundled: false }).ok_or_else(|| MISSING.to_string())
+    checkout().map(|root| Runtime { node: PathBuf::from("node"), data: root.join(".local"), app: root, bundled: false }).ok_or_else(|| {
+        let payload = folder.join("payload");
+        match payload_swap::missing(&payload, NODE) {
+            Some(file) if payload.is_dir() => format!("A file of Rex Desk is missing: {}. A protection program (antivirus) may have removed it. Allow Rex Desk in that program, then install Rex Desk again. Your chats are kept.", file.display()),
+            _ => MISSING.to_string(),
+        }
+    })
 }
 
 fn hidden(command: &mut Command) -> &mut Command {
@@ -858,28 +891,40 @@ fn crash_reason(runtime: &Runtime) -> String {
     if reason.is_empty() { format!("Rex Desk stopped while starting. See {}", runtime.data.join("server-error.log").display()) } else { format!("Rex Desk stopped while starting:\n{reason}") }
 }
 
-fn wait_for_start(runtime: &Runtime, child: &mut Child, seconds: u64) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    loop {
-        if server_running() {
-            return Ok(());
-        }
-        if let Ok(Some(_)) = child.try_wait() {
-            if crash_log(runtime).contains("already running") {
-                return if wait_for_server(deadline.saturating_duration_since(Instant::now()).as_secs().max(2)) { Ok(()) } else { Err(crash_reason(runtime)) };
-            }
-            return if wait_for_server(2) { Ok(()) } else { Err(crash_reason(runtime)) };
-        }
-        if Instant::now() > deadline {
-            return Err(format!("Rex Desk did not start. See {}", runtime.data.join("server-error.log").display()));
-        }
-        thread::sleep(Duration::from_millis(250));
+const NO_ANSWER: &str = "Rex Desk is already running, but it does not answer yet. Wait a moment: it opens by itself. If nothing changes, press Restart Rex Desk. If that does not help, restart the computer.";
+
+struct Start<'a> { runtime: &'a Runtime, child: &'a mut Child, for_good: bool }
+impl takeover::Desk for Start<'_> {
+    fn answers(&mut self) -> bool { server_running() }
+    fn ended(&mut self) -> bool { matches!(self.child.try_wait(), Ok(Some(_))) }
+    fn refused(&mut self) -> bool { crash_log(self.runtime).contains("already running") }
+    // The Restart button, pressed meanwhile, starts the new one itself.
+    fn held(&mut self) -> bool { (self.for_good && RESTARTING.load(Ordering::SeqCst)) || server_process_alive(self.runtime) }
+    fn start(&mut self) -> Result<(), String> {
+        *self.child = start_server(self.runtime).map_err(|error| format!("Could not start Rex Desk: {error}"))?;
+        Ok(())
+    }
+    fn say(&mut self, text: &str) { set_error(text) }
+}
+
+// seconds: for a server that starts. for_good: an old server that is still closing is waited for as long as it takes.
+fn wait_for_start(runtime: &Runtime, child: &mut Child, seconds: u64, for_good: bool) -> Result<(), String> {
+    let start = Duration::from_secs(seconds);
+    // One that is still starting answers soon. After a while the start page says what is going on, and the wait goes on.
+    let waits = takeover::Waits { start, old: (!for_good).then_some(start), quiet: Duration::from_secs(30), look: Duration::from_millis(250) };
+    match takeover::wait(&mut Start { runtime, child, for_good }, &waits, NO_ANSWER) {
+        takeover::End::Open => Ok(()),
+        takeover::End::Crashed => if wait_for_server(2) { Ok(()) } else { Err(crash_reason(runtime)) },
+        takeover::End::TooLong => Err(format!("Rex Desk did not start. See {}", runtime.data.join("server-error.log").display())),
+        takeover::End::StillHeld => Err(NO_ANSWER.into()),
+        takeover::End::NotStarted(why) => Err(why),
     }
 }
 
 fn stop_server(runtime: &Runtime) {
     let Ok(text) = fs::read_to_string(runtime.data.join("runtime.lock")) else { return };
     let Ok(pid) = text.trim().parse::<u32>() else { return };
+    if !owner::is_server(pid) { return; }
     #[cfg(windows)]
     let mut command = { let mut command = Command::new("taskkill"); command.args(["/PID", &pid.to_string(), "/T", "/F"]); command };
     #[cfg(not(windows))]
@@ -906,6 +951,7 @@ fn restart(runtime: &Runtime) -> Result<(), String> {
     if RESTARTING.swap(true, Ordering::SeqCst) {
         return Err("Rex Desk is already restarting.".into());
     }
+    opening::waits_anew();
     let result = (|| {
         stop_server(runtime);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -913,12 +959,30 @@ fn restart(runtime: &Runtime) -> Result<(), String> {
             thread::sleep(Duration::from_millis(200));
         }
         let mut child = start_server(runtime).map_err(|error| format!("Could not start Rex Desk: {error}"))?;
-        wait_for_start(runtime, &mut child, 360)
+        let started = wait_for_start(runtime, &mut child, 360, false);
+        owner::collect(child);
+        started
     })();
     RESTARTING.store(false, Ordering::SeqCst);
     set_error(result.as_ref().err().map(String::as_str).unwrap_or(""));
     result
 }
+
+// The start page asks this while it has no note. Says whether the server answers.
+// anyway: the person chose to open the desk without a proof of the server, and so without a terminal.
+#[tauri::command]
+async fn open_desk(app: tauri::AppHandle, anyway: bool) -> bool {
+    tauri::async_runtime::spawn_blocking(move || {
+        if anyway { opening::anyway(); }
+        let Ok(runtime) = runtime() else { return false };
+        if RESTARTING.load(Ordering::SeqCst) || !server_running() { return false; }
+        { let mut list = start_pages(); if !list.iter().any(|(label, _)| label == "main") { list.push(("main".into(), None)); } }
+        open_desk_again(&app, &runtime);
+        true
+    }).await.unwrap_or(false)
+}
+#[tauri::command]
+fn not_proven() -> bool { opening::stuck() }
 
 #[tauri::command]
 async fn restart_server() -> Result<(), String> {
@@ -957,7 +1021,7 @@ fn main() {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| open_from_args(app, &args)))
-        .invoke_handler(tauri::generate_handler![restart_server, startup_error])
+        .invoke_handler(tauri::generate_handler![restart_server, startup_error, open_desk, not_proven])
         .setup(|app| {
             let handle = app.handle().clone();
             let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -979,8 +1043,11 @@ fn main() {
             #[cfg(target_os = "macos")]
             let builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true).accept_first_mouse(true);
             let window = builder.build()?;
+            thread::spawn(|| door::hold(port()));
             #[cfg(windows)]
             allow_own_microphone(&window);
+            #[cfg(windows)]
+            watch_sight(app.handle().clone());
             #[cfg(windows)]
             if let Ok(runtime) = runtime() { heal::watch_failures(&window, runtime.data); }
             let open = MenuItem::with_id(app, "open", "Open Rex Desk", true, None::<&str>)?;
@@ -1054,39 +1121,42 @@ fn main() {
                         Err(error) => return fail(format!("Could not start Rex Desk: {error}")),
                     };
                     ensure_browser(&runtime);
-                    if let Err(error) = wait_for_start(&runtime, &mut child, 360) {
+                    let started = wait_for_start(&runtime, &mut child, 360, true);
+                    owner::collect(child);
+                    if let Err(error) = started {
                         return fail(error);
                     }
                 }
-                let _ = window.navigate(home_url(&runtime));
-                let mut down = 0u32;
+                { let mut list = start_pages(); if !list.iter().any(|(label, _)| label == "main") { list.push(("main".into(), None)); } }
+                open_desk_again(window.app_handle(), &runtime);
+                let mut silence = takeover::Silence::default();
                 // Its process ended, so the page needs a fresh load once it is back; a server that was only frozen needs none.
                 let mut gone = false;
                 let mut away = false;
                 loop {
                     thread::sleep(Duration::from_secs(2));
                     if server_running() {
-                        down = 0;
+                        silence = takeover::Silence::default();
                         let opened = open_desk_again(window.app_handle(), &runtime);
                         if gone {
                             gone = false;
                             away = false;
-                            if !opened { let _ = window.navigate(home_url(&runtime)); }
+                            if !opened { to_start_page(&window, "busy=1"); open_desk_again(window.app_handle(), &runtime); }
                         }
                         continue;
                     }
-                    down += 1;
+                    let counts = silence.counts();
                     show_start_if_empty(window.app_handle(), "busy=1");
-                    if down < 4 || RESTARTING.load(Ordering::SeqCst) {
+                    if !counts || RESTARTING.load(Ordering::SeqCst) {
                         continue;
                     }
                     let alive = server_process_alive(&runtime);
                     // The window keeps what it shows: the page itself says it is reconnecting (public/boot-watch.js).
-                    if alive && down < 150 {
+                    if alive && !silence.long() {
                         continue;
                     }
                     gone = true;
-                    if (!alive && (down == 4 || down % 30 == 0)) || (alive && down % 150 == 0) {
+                    if silence.start(alive) {
                         // It cannot start again by itself: the start page says why (startup_error) and has the Restart button.
                         if restart(&runtime).is_err() && !away {
                             away = true;

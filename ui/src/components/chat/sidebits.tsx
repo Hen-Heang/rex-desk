@@ -37,16 +37,6 @@ export function SideTabs({ tabs, current, onPick, close }: { tabs: SideTab[]; cu
 export const savedSideTab = (key: string) => { try { return localStorage.getItem(`rex-side-tab-${key}`) || ''; } catch { return ''; } };
 export const saveSideTab = (key: string, tab: string) => { try { localStorage.setItem(`rex-side-tab-${key}`, String(tab || '')); } catch { /* private window */ } return tab; };
 
-// The Team tab: tasks handed to or from this agent, then its sub-agents; a friendly note when there is neither.
-export function Crew({ tasks, taskCount, subs, subCount, empty }: { tasks: ReactNode; taskCount: number; subs: ReactNode; subCount: number; empty: ReactNode }) {
-  if (!taskCount && !subCount) return <>{empty}</>;
-  return (
-    <div className="side-body crew">
-      {taskCount ? <section className="crew-part tm"><h3 className="crew-h">{t('Team tasks')}<span className="cnt">{taskCount}</span></h3>{tasks}</section> : null}
-      {subCount ? <section className="crew-part sa-list"><h3 className="crew-h">{t('Sub-agents')}<span className="cnt">{subCount}</span></h3>{subs}</section> : null}
-    </div>
-  );
-}
 export const SideEmpty = ({ icon, children }: { icon: ReactNode; children: ReactNode }) => <div className="side-body"><div className="side-empty">{icon}<p>{children}</p></div></div>;
 const TEAM_ICON = <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="7" r="3" /><circle cx="5.5" cy="17" r="2.5" /><circle cx="18.5" cy="17" r="2.5" /><path d="M10.5 9.6 7 14.6M13.5 9.6 17 14.6" /></svg>;
 
@@ -63,7 +53,7 @@ export function subagentsFromEvents(events: ChatEvent[], extra: { who?: string; 
       continue;
     }
     const parent = event.parent ? subs.get(event.parent) : undefined;
-    if (parent) { if (event.kind === 'agent-tool') parent.steps.push({ tool: event.tool, input: event.input }); else if (event.kind === 'subagent-text') parent.text = event.text || ''; else if (event.kind === 'steps') parent.more = (parent.more || 0) + event.missing!; continue; }
+    if (parent) { if (event.kind === 'agent-tool') parent.steps.push({ tool: event.tool, server: event.server, input: event.input }); else if (event.kind === 'subagent-text') parent.text = event.text || ''; else if (event.kind === 'steps') parent.more = (parent.more || 0) + event.missing!; continue; }
     if (event.kind === 'subagent-done' && event.id) { const sub = subs.get(event.id); if (sub) Object.assign(sub, { done: true, failed: Boolean(event.failed), result: event.text, endedAt: event.createdAt }); }
   }
   return list;
@@ -101,8 +91,8 @@ export function WorkReport({ item }: { item: WorkReportItem }) {
   const report = item.report;
   const head = report.state === 'batch' ? (report.failed ? t`All finished: ${report.done} done, ${report.failed} failed` : t('All done'))
     : report.state === 'summary' ? (report.failed ? t`${report.done} done, ${report.failed} not done` : t`${report.done} done`)
-    : report.state === 'done' ? t('Done') : report.state === 'limit' ? t('Stopped on a usage limit') : t('Failed');
-  const line = report.state === 'limit' ? t`It carries on by itself at ${clock(report.until)}.` : report.line;
+    : report.state === 'done' ? t('Done') : report.state === 'limit' ? (report.until ? t('Stopped on a usage limit') : t('Its Claude sign-in has ended')) : t('Failed');
+  const line = report.state === 'limit' ? (report.until ? t`It carries on by itself at ${clock(report.until)}.` : t('It carries on by itself after a new sign-in.')) : report.line;
   const tone = report.state === 'failed' || report.failed ? 'bad' : report.state === 'limit' ? 'warn' : 'good';
   return (
     <div data-feature="work-report" className={`wr-note ${tone}`} role="status"><i aria-hidden="true" />

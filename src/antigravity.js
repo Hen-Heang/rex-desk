@@ -5,6 +5,7 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { LineRpcClient } from './line-rpc.js';
 import { SESSION_TIMER, TIMER_HINT } from './app-guard.js';
+import { aiPlan, fromServer } from './doing-line.js';
 
 // Windows: agy's background updater runs "agy --version" with no console, which opens a terminal window; skip it.
 if (process.platform === 'win32') process.env.AGY_CLI_DISABLE_AUTO_UPDATE ||= 'true';
@@ -81,7 +82,7 @@ export function antigravityTool(name, input = {}, platform = process.platform) {
   const as = (tool, extra) => ({ tool, input: { ...input, ...extra } });
   switch (name) {
     // An MCP call names its tool as Claude's do (desk_memory, not call_mcp_tool).
-    case 'call_mcp_tool': return { tool: String(input.ToolName || name), input: input.Arguments && typeof input.Arguments === 'object' ? input.Arguments : {} };
+    case 'call_mcp_tool': return { tool: String(input.ToolName || name), ...fromServer('', input.ServerName), input: input.Arguments && typeof input.Arguments === 'object' ? input.Arguments : {} };
     // ACP's own kind for a shell command, when agy sends no tool name.
     case 'execute': return as(platform === 'win32' ? 'PowerShell' : 'Bash', { command: input.CommandLine || input.Command || input.command || '', description: input.toolSummary || input.description || '' });
     case 'run_command': return as(platform === 'win32' ? 'PowerShell' : 'Bash', { command: input.CommandLine || input.Command || '', description: input.toolSummary || '' });
@@ -127,9 +128,12 @@ export class AntigravityRunner {
       this.text += update.content.text; this.pendingText += update.content.text;
       if (Date.now() - (this.partialAt || 0) > 120) { this.partialAt = Date.now(); this.event('agent-text-partial', { text: this.pendingText }); }
     }
+    if (update.sessionUpdate === 'plan') { const plan = aiPlan((update.entries || []).map(entry => ({ text: entry.content, status: entry.status }))); if (plan) this.event('agent-plan', plan); }
     if (update.sessionUpdate === 'tool_call') {
       this.flush();
       this.event('agent-tool', { id: update.toolCallId, ...antigravityTool(update.name || update.kind || 'tool', update.rawInput || update.args || {}) });
+      const server = update.name === 'call_mcp_tool' && (update.rawInput || update.args)?.ServerName;
+      if (server && server !== 'rex_desk') this.event('agent-heard', { server });
     }
     if (update.sessionUpdate === 'tool_call_update' && ['completed', 'failed'].includes(update.status)) {
       this.event('agent-tool-result', { id: update.toolCallId, text: String(resultText(update.rawOutput) || contentText(update.content)).slice(-6000), failed: update.status === 'failed' || Boolean(update.rawOutput?.exit_code) });

@@ -10,6 +10,7 @@ import path from 'node:path';
 import { findProjectLogo } from './project-logo.js';
 import { fileURLToPath } from 'node:url';
 import { dropRepeats } from './notes-merge.js';
+import { cleanBoard } from './side-board.js';
 export const SKILLS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills');
 const skillFile = name => path.join(SKILLS, name, 'SKILL.md');
 export const EXPLAIN_RENDER = `"${process.execPath}" "${path.join(SKILLS, 'rex-code-explainer', 'scripts', 'render.mjs')}"`;
@@ -153,7 +154,7 @@ export class Specialists {
       this.store.put('specialist', item.id, { ...this.store.get('specialist', item.id), avatar: this.firstAvatar(item.projectPath, item.id) });
   }
 
-  create({ name, projectSlug, purpose = '', rules = '', unsure = [], provider, model = '', by = 'you', cloneOf = '', folder = '' }) {
+  create({ name, projectSlug, purpose = '', rules = '', unsure = [], provider, model = '', by = 'you', cloneOf = '', folder = '', avatar = '' }) {
     const general = !String(projectSlug || '').trim();
     const project = general ? { slug: '', path: this.generalFolder(folder), purpose: '' } : this.memory.list().find(item => item.slug === String(projectSlug || '').toLowerCase());
     if (!project) throw new Error(`No project "${projectSlug}" in memory. Scan this computer first, then pick one of the projects.`);
@@ -162,7 +163,7 @@ export class Specialists {
     const repository = general ? null : this.store.config().repositories.find(item => path.resolve(item.path).toLowerCase() === path.resolve(project.path).toLowerCase());
     const item = { id: randomUUID(), name: clean, slug, projectSlug: project.slug, projectPath: project.path, repositoryId: repository?.id || '', purpose: String(purpose || '').trim().slice(0, 400) || project.purpose || '',
       rules: String(rules).slice(0, 4000), unsure: [].concat(unsure).map(text => String(text).trim().slice(0, 300)).filter(Boolean).slice(0, 12),
-      provider: aiProvider(provider || this.store.config().provider), model: this.cleanModel(model, { strict: true, provider: provider || this.store.config().provider }), createdBy: String(by).slice(0, 40), cloneOf, ...(general ? { general: true } : {}), runId: '', roomSeen: {}, loop: { ...LOOP_DEFAULT }, avatar: this.firstAvatar(project.path), createdAt: now(), updatedAt: now() };
+      provider: aiProvider(provider || this.store.config().provider), model: this.cleanModel(model, { strict: true, provider: provider || this.store.config().provider }), createdBy: String(by).slice(0, 40), cloneOf, ...(general ? { general: true } : {}), runId: '', roomSeen: {}, loop: { ...LOOP_DEFAULT }, avatar: this.cleanAvatar(avatar) || this.firstAvatar(project.path), createdAt: now(), updatedAt: now() };
     this.store.put('specialist', item.id, item); this.writeCard(item); return this.desk.projectRules?.inherit(this.store.get('specialist', item.id)) || item;
   }
   generalFolder(folder) {
@@ -170,13 +171,14 @@ export class Specialists {
     if (!path.isAbsolute(text) || !existsSync(text)) throw new Error('Give the full path of a folder that is on this computer, or leave it out.');
     return path.resolve(text);
   }
-  update(id, { rules, unsure, provider, model, effort, taskSources, profile, loop, avatar, cover }) {
+  update(id, { rules, unsure, provider, model, effort, taskSources, profile, loop, avatar, cover, board }) {
     const item = this.get(id);
     const selectedProvider = aiProvider(provider || item.provider || 'claude');
     const updated = { ...item, provider: selectedProvider, ...(selectedProvider !== item.provider ? { model: '', profile: '' } : {}), ...(rules !== undefined ? { rules: String(rules).slice(0, 4000) } : {}), ...(unsure !== undefined ? { unsure: [].concat(unsure).map(text => String(text).trim().slice(0, 300)).filter(Boolean).slice(0, 12) } : {}),
       ...(model !== undefined ? { model: this.cleanModel(model, { strict: true, provider: selectedProvider }) } : {}), ...(effort !== undefined ? { effort: this.cleanEffort(effort, selectedProvider) } : {}), ...(taskSources !== undefined ? { taskSources: this.cleanSources(taskSources) } : {}), ...(profile !== undefined ? { profile: String(profile || '').slice(0, 500) } : {}), ...(loop !== undefined ? { loop: { ...this.loopOf(item), ...cleanLoop(loop) } } : {}), ...(cover !== undefined ? { cover: this.cleanCover(cover) } : {}), ...(avatar !== undefined ? { avatar: this.cleanAvatar(avatar) || this.nextAvatar(id) } : {}), updatedAt: now() };
     if (model !== undefined) delete updated.wantModel;
-    this.store.put('specialist', id, updated); this.writeCard(updated);
+    if (board !== undefined) { const own = cleanBoard(board); if (own) updated.board = own; else delete updated.board; }
+    this.store.put('specialist', id, updated); this.writeCard(updated); if (board !== undefined) this.desk.widgets?.tidy(id);
     if ((updated.model || '') !== (item.model || '') || updated.provider !== item.provider) this.syncRuns(updated);
     for (const clone of this.store.list('specialist').filter(other => other.shadowOf === id)) {
       if (clone.provider === updated.provider && (clone.model || '') === (updated.model || '') && (clone.effort || '') === (updated.effort || '') && (clone.profile || '') === (updated.profile || '')) continue;
@@ -216,7 +218,7 @@ export class Specialists {
   remove(id) {
     const item = this.get(id);
     if (this.store.list('run').some(run => run.specialistId === id && ['starting', 'running', 'waiting', 'queued', 'verifying'].includes(run.state))) throw new Error('This agent is working. Stop its run first.');
-    rmSync(this.cardFile(item), { force: true }); this.desk.notes?.remove(id); this.store.delete('specialist', id); return { removed: true };
+    rmSync(this.cardFile(item), { force: true }); this.desk.notes?.remove(id); this.store.delete('specialist', id); this.desk.widgets?.dropAgent(id); this.desk.livePages?.dropAgent(id); this.desk.peers?.dropUnwritten?.(file => file.agentId === id); return { removed: true };
   }
 
   moveToChat(runId, agentId = '') {

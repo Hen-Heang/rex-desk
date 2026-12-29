@@ -2,10 +2,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { create } from 'zustand';
 import { t } from '../lib/i18n';
 import { api } from '../lib/api';
-import { queryClient, useSnapshot } from '../lib/query';
+import { queryClient, useSnapshot, voiceOnScreen } from '../lib/query';
 import { useUi } from '../lib/ui-store';
 import { readOtherReply } from '../lib/speak';
-import { kindOf, noticeAgent, noticeKey, playTone, when, who, type Notice } from '../lib/notices';
+import { kindOf, noticeAgent, noticeBody, noticeKey, noticeTitle, playTone, when, who, type Notice } from '../lib/notices';
 import type { Agent, Snapshot } from '../lib/types';
 import { askConfirm } from '../../../public/confirm.js';
 import { Av } from '../classic/av';
@@ -51,7 +51,7 @@ const openItem = async (item: Notice) => { await read(item.key); await goTo(item
 const GEAR = <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1" /></svg>;
 function Pane({ data, agents }: { data: Notices; agents: Agent[] }) {
   const filter = useNotices(state => state.filter), box = useRef<HTMLDivElement>(null), [, setTick] = useState(0);
-  const prefs = data.prefs || {}, list = data.recent.filter(item => filter === 'all' || !item.read), dnd = prefs.dndUntil && prefs.dndUntil > Date.now();
+  const prefs = data.prefs || {}, waiting = data.recent.filter(item => !item.read), list = filter === 'all' ? data.recent : waiting, dnd = prefs.dndUntil && prefs.dndUntil > Date.now();
   // Under the window bar's bell, right-aligned; otherwise beside the list, level with the bell row, never past the bottom.
   useLayoutEffect(() => {
     const place = () => {
@@ -78,11 +78,11 @@ function Pane({ data, agents }: { data: Notices; agents: Agent[] }) {
         <button type="button" className="nt-gear" onClick={() => { closePane(); nav.open?.('settings', 'notify'); }} title={t`Notification settings`} aria-label={t`Notification settings`}>{GEAR}</button></div>
       <div className="nt-bar"><div className="pseg">
         <button type="button" className={`tab ${filter === 'all' ? 'on' : ''}`} onClick={() => useNotices.setState({ filter: 'all' })}>{t`All`}</button>
-        <button type="button" className={`tab ${filter === 'unread' ? 'on' : ''}`} onClick={() => useNotices.setState({ filter: 'unread' })}>{t('Unread')}{data.unread ? <span className="tcount">{data.unread}</span> : null}</button>
-      </div><span className="spacer" />{data.unread ? <button type="button" className="btn small quiet" onClick={() => void api('/notices/read', { method: 'POST', data: { all: true } }).then(refresh, (error: Error) => say(error.message, true))}>{t`Mark all as read`}</button> : null}</div>
+        <button type="button" className={`tab ${filter === 'unread' ? 'on' : ''}`} onClick={() => useNotices.setState({ filter: 'unread' })}>{t('Unread')}{waiting.length ? <span className="tcount">{waiting.length}</span> : null}</button>
+      </div><span className="spacer" />{waiting.length ? <button type="button" className="btn small quiet" onClick={() => void api('/notices/read', { method: 'POST', data: { all: true } }).then(refresh, (error: Error) => say(error.message, true))}>{t`Mark all as read`}</button> : null}</div>
       {list.length ? <ul className="nt-list">{list.map(item => { const kind = kindOf(item), from = noticeAgent(item, agents); return (
         <li key={item.id} className={`nt-row${item.read ? '' : ' unread'}`}><button type="button" className="nt-open" onClick={() => void openItem(item)}>
-          <Av name={from.name} agent={from.agent} size="sm" /><span className="nt-text"><span className="nt-top"><b>{item.title}</b><span className={`nt-kind ${kind.tone}`}>{kind.label}</span></span>{from.project ? <span className="nt-project">{from.project}</span> : null}<small>{item.body}</small></span><span className="nt-when">{when(item.at)}{item.read ? null : <i className="nt-dot" />}</span></button></li>
+          <Av name={from.name} agent={from.agent} size="sm" /><span className="nt-text"><span className="nt-top"><b>{noticeTitle(item)}</b><span className={`nt-kind ${kind.tone}`}>{kind.label}</span></span>{from.project ? <span className="nt-project">{from.project}</span> : null}<small>{noticeBody(item)}</small></span><span className="nt-when">{when(item.at)}{item.read ? null : <i className="nt-dot" />}</span></button></li>
       ); })}</ul> : <div className="nt-empty"><b>{filter === 'unread' ? t('All caught up') : t('Nothing yet')}</b><small>{t`When an agent replies, asks you something or stops, it shows here.`}</small></div>}
     </div>
   );
@@ -108,15 +108,13 @@ function PopUp({ pop, data }: { pop: Pop; data: Snap }) {
     <div ref={card} className={`nt-pop ${kind.tone}`} role="status" onMouseEnter={() => clearTimeout(timer.current)} onMouseLeave={() => { if (!card.current?.contains(document.activeElement)) arm(); }} onFocus={() => clearTimeout(timer.current)}>
       <div className="nt-pop-head"><Av name={name} agent={from.agent} size="sm" /><span className="nt-pop-who"><b>{name}</b><small>{t`${[from.project, chat, kind.label].filter(Boolean).join(' · ')} · now`}</small></span>
         <button type="button" className="nt-pop-link" onClick={() => { dropPop(pop.id); void read(item.key).then(refresh); }}>{t`Mark read`}</button><button type="button" className="nt-pop-x" onClick={() => dropPop(pop.id)} aria-label={t`Dismiss`} title={t`Dismiss`}>×</button></div>
-      <button type="button" className="nt-pop-body" onClick={open}>{prefs.preview === false ? <em>{t`New message`}</em> : String(item.body).replace(/\*\*/g, '').replace(/\s+/g, ' ')}{more ? <span className="nt-more">{t`+${more} more`}</span> : null}</button>
+      <button type="button" className="nt-pop-body" onClick={open}>{prefs.preview === false ? <em>{t`New message`}</em> : (item.kind === 'phone' ? `${noticeTitle(item)}. ${noticeBody(item)}` : String(item.body)).replace(/\*\*/g, '').replace(/\s+/g, ' ')}{more ? <span className="nt-more">{t`+${more} more`}</span> : null}</button>
       <div className="nt-pop-row">{canReply ? <form className="nt-reply" onSubmit={event => void reply(event)}><input type="text" placeholder={t`Reply…`} aria-label={t`Reply`} maxLength={4000} value={text} onChange={event => setText(event.target.value)} /><button type="submit" className="btn small primary">{t`Send`}</button></form> : null}<button type="button" className="btn small" onClick={open}>{t`Open`}</button></div>
       <i className="nt-life" aria-hidden="true" />
     </div>
   );
 }
 
-// Voice mode is on screen somewhere in this window (its body writes this every few seconds): no pop-ups, no sounds.
-const voiceOnScreen = () => { try { return Date.now() - Number(localStorage.getItem('rex-voice-live') || 0) < 5000; } catch { return false; } };
 const embedded = typeof location !== 'undefined' && new URLSearchParams(location.search).has('embed');
 // The notice holds only the start of the reply: the whole of it is read, from the chat's own messages.
 function readOther(item: Notice) {

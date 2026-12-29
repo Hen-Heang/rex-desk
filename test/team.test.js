@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Store } from '../src/store.js';
 import { Desk } from '../src/coordinator.js';
+import { TelegramBridge } from '../src/telegram.js';
 import { temporary } from './helpers.js';
 
 const waitFor = async (check, what = 'it') => { for (let attempt = 0; attempt < 400; attempt++) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 25)); } throw new Error(`timed out waiting for ${what}`); };
@@ -178,9 +179,10 @@ test('the watch nudges a task with no live turn once, then flags it to its manag
     const managerRun = await desk.specialistTurn(manager.id, { prompt: 'hi', quiet: true });
     await waitFor(() => idle(store, desk), 'the manager turn');
     const old = new Date(Date.now() - 20 * 60000).toISOString();
-    store.put('team-task', 'lost-task', { id: 'lost-task', managerId: manager.id, managerRunId: managerRun.id, workerId: qa.id, workerName: 'QA', title: 'Check the phone', text: 'Check the phone', state: 'working', runId: 'gone', createdAt: old, startedAt: old });
+    store.put('team-task', 'lost-task', { id: 'lost-task', managerId: manager.id, managerRunId: managerRun.id, workerId: qa.id, workerName: 'QA', title: 'Check the phone', text: 'Check the phone', prompt: 'Check the phone.\n\nOut of scope: the tablet.', state: 'working', runId: 'gone', createdAt: old, startedAt: old });
     await desk.team.check();
     await waitFor(() => turns.some(turn => turn.run.specialistId === qa.id && /You still have task lost-tas from Manager open: Check the phone/.test(turn.prompt)), 'the nudge');
+    assert.ok(turns.some(turn => /You still have task lost-tas/.test(turn.prompt) && /Out of scope: the tablet\./.test(turn.prompt)), 'with the whole task, not only its title');
     assert.ok(store.get('team-task', 'lost-task').nudgedAt);
     await waitFor(() => idle(store, desk), 'settle');
     store.put('team-task', 'stuck-task', { id: 'stuck-task', managerId: manager.id, managerRunId: managerRun.id, workerId: qa.id, workerName: 'QA', title: 'Check the laptop', text: 'x', state: 'working', runId: 'gone', createdAt: old, startedAt: old, nudgedAt: old });
@@ -229,8 +231,8 @@ test('while an agent works, desk_team and its status say what it does now: think
     assert.deepEqual([seen().busy, seen().doing], [true, 'Thinking'], 'busy before its first tool');
     toolSeen();
     await waitFor(() => release, 'the tool');
-    assert.equal(seen().doing, 'Testing: desk_verify');
-    assert.deepEqual(desk.specialists.status(store.get('specialist', dev.id)).now, { verb: 'Testing', tool: 'desk_verify' });
+    assert.equal(seen().doing, 'Runs the tests');
+    assert.deepEqual(desk.specialists.status(store.get('specialist', dev.id)).now, { verb: 'Testing', tool: 'desk_verify', says: { key: 'Runs the tests' } });
     release();
     await waitFor(() => !desk.live.has(run.id), 'the turn to end');
     assert.deepEqual([seen().busy, seen().doing], [false, undefined], 'free once the turn ends');
@@ -279,5 +281,109 @@ test('desk_team stays short: no zero task counts, short purposes, and an ended t
     assert.match(seen.tasks[0].result, /^Built it\./);
     assert.ok(seen.tasks[0].result.length <= 601);
     await waitFor(() => idle(store, desk), 'everything to settle');
+  } finally { await desk.shutdown?.(); store.close(); }
+});
+
+test('a task that came while the chat of an agent was tidied starts as soon as the tidying ends', async () => {
+  const store = new Store(temporary('team-tidy')); let tidied;
+  const desk = new Desk(store, { root: temporary('team-tidy-root'), memoryDirectory: temporary('team-tidy-memory'), runnerFactory: options => ({ async start(prompt) {
+    options.event('session', { sessionId: options.run.sessionId || crypto.randomUUID() });
+    if (prompt === '/compact') { await new Promise(resolve => { tidied = resolve; }); options.event('compacted', { before: 140000 }); return; }
+    options.event('agent-text', { text: /README/.test(prompt) ? 'README updated.' : 'Hello.' });
+  }, async interrupt() {} }) });
+  try {
+    const dev = desk.specialists.create({ name: 'Dev', purpose: 'Builds features' }), rex = await desk.startMain({ prompt: 'hi' });
+    await desk.specialistTurn(dev.id, { prompt: 'hello', quiet: true });
+    await waitFor(() => idle(store, desk) && store.list('run').every(run => run.state === 'finished'), 'both chats');
+    const chat = store.get('specialist', dev.id).runId;
+    store.put('run', chat, { ...store.get('run', chat), compactTurn: 'idle' });
+    void desk.resume(chat, { prompt: '/compact', silent: true });
+    await waitFor(() => tidied, 'the tidying');
+    assert.equal((await desk.team.delegate(rex.id, { agent: 'Dev', task: 'Update the README.', title: 'README' })).state, 'queued');
+    // Handing it over looks at the line once more by itself: that look must be over, else it starts the task by luck.
+    await waitFor(() => !desk.team.due, 'that look'); await new Promise(resolve => setTimeout(resolve, 100));
+    tidied();
+    await waitFor(() => desk.team.tasks()[0].state === 'done', 'the waiting task');
+    assert.equal(desk.team.tasks()[0].answer, 'README updated.');
+    await waitFor(() => idle(store, desk), 'everything to settle');
+  } finally { await desk.shutdown?.(); store.close(); }
+});
+
+test('a message that cannot be saved in the chat starts no turn and waits in no line, so it is not worked on unseen', async () => {
+  let free = () => {}; const gate = new Promise(resolve => { free = resolve; }), store = new Store(temporary('unsaved')), prompts = [];
+  const desk = new Desk(store, { root: temporary('unsaved-root'), memoryDirectory: temporary('unsaved-memory'), runnerFactory: options => ({ async start(prompt) {
+    prompts.push(prompt); options.event('session', { sessionId: crypto.randomUUID() }); if (prompts.length === 1) await gate; options.event('agent-text', { text: 'ok' });
+  }, async interrupt() {} }) });
+  const event = store.event, locked = on => { store.event = on ? function busy(runId, kind, ...rest) { if (kind === 'human-message') throw new Error('database is locked'); return event.call(this, runId, kind, ...rest); } : event; };
+  try {
+    const dev = desk.specialists.create({ name: 'Dev', purpose: 'Builds features' }), run = await desk.specialistTurn(dev.id, { prompt: 'hello', person: true });
+    await waitFor(() => desk.live.has(run.id) && prompts.length === 1, 'the first turn');
+    locked(true); await assert.rejects(desk.say(run.id, 'push to master', { person: true }), /locked/);
+    assert.deepEqual(store.get('run', run.id).queued || [], [], 'words the chat does not have are not in the line');
+    const other = desk.specialists.create({ name: 'Other', purpose: 'Tests features' });
+    await assert.rejects(desk.specialistTurn(other.id, { prompt: 'first words', person: true }), /locked/);
+    assert.equal(store.list('run').length, 1, 'no chat was started for them'); assert.ok(!store.get('specialist', other.id).runId);
+    locked(false); assert.deepEqual(await desk.say(run.id, 'push to master', { person: true }), { queued: true });
+    assert.equal(desk.publishAsk(store.get('run', run.id)), 'direct', 'the push guard finds them in the chat');
+    free(); await waitFor(() => prompts.length === 2 && idle(store, desk), 'the second turn'); assert.match(prompts[1], /push to master/);
+  } finally { free(); store.event = event; await desk.shutdown?.(); store.close(); }
+});
+
+test('a name means the agent itself, never one of its clones: for a task, a card and a review; a clone is reached by its id', async () => {
+  const { store, desk } = setup(() => 'Done.');
+  try {
+    const dev = desk.specialists.create({ name: 'Dev', purpose: 'Builds features' });
+    // Its id sorts first, so a plain search finds the clone before its agent.
+    const clone = { ...store.get('specialist', dev.id), id: '00000000-clone', slug: 'dev-2', shadowOf: dev.id, shadowTask: 'none', runId: '' };
+    store.put('specialist', clone.id, clone);
+    const rex = await desk.startMain({ prompt: 'hi' });
+    await waitFor(() => store.get('run', rex.id).state === 'finished', 'the first turn');
+    await desk.team.delegate(rex.id, { agent: 'Dev', task: 'Build the login page.', title: 'Login page' });
+    assert.equal(desk.team.tasks()[0].workerId, dev.id, 'the task went to the agent');
+    assert.equal(desk.team.find('@Dev').id, dev.id); assert.equal(desk.team.find(clone.id).id, clone.id); assert.equal(desk.team.find('dev-2'), null);
+    assert.equal(desk.localTasks.agentId('dev'), dev.id); assert.equal(desk.localTasks.agentId(clone.id), clone.id);
+    assert.deepEqual(desk.reviewersForStep({ owner: 'Dev' }, {}).map(agent => agent.id), [dev.id]);
+    await waitFor(() => idle(store, desk), 'everything to settle');
+  } finally { await desk.shutdown?.(); store.close(); }
+});
+
+test('a wake-up for an open task that comes while the chat is tidied is read as soon as the tidying ends', async () => {
+  const store = new Store(temporary('team-wake')); let tidied;
+  const desk = new Desk(store, { root: temporary('team-wake-root'), memoryDirectory: temporary('team-wake-memory'), runnerFactory: options => ({ async start(prompt) {
+    options.event('session', { sessionId: options.run.sessionId || crypto.randomUUID() });
+    if (prompt === '/compact') { await new Promise(resolve => { tidied = resolve; }); options.event('compacted', { before: 140000 }); return; }
+    options.event('agent-text', { text: /The build ended/.test(prompt) ? 'The build is good.' : 'Hello.' });
+  }, async interrupt() {} }) });
+  try {
+    const dev = desk.specialists.create({ name: 'Dev', purpose: 'Builds features' }), rex = await desk.startMain({ prompt: 'hi' });
+    await desk.specialistTurn(dev.id, { prompt: 'hello', quiet: true });
+    await waitFor(() => idle(store, desk) && store.list('run').every(run => run.state === 'finished'), 'both chats');
+    const chat = store.get('specialist', dev.id).runId, at = new Date().toISOString();
+    store.put('team-task', 'open', { id: 'open', managerId: 'main', managerRunId: rex.id, workerId: dev.id, workerName: 'Dev', title: 'Waits for a build', text: 'Build it', state: 'working', ownTurn: true, runId: chat, startedAt: at, createdAt: at });
+    store.put('run', chat, { ...store.get('run', chat), compactTurn: 'idle' });
+    void desk.resume(chat, { prompt: '/compact', silent: true });
+    await waitFor(() => tidied, 'the tidying');
+    assert.equal(desk.team.wakeTurn(chat, 'The build ended'), true); tidied();
+    await waitFor(() => store.get('team-task', 'open').state === 'done', 'the task that waited for the build');
+    assert.equal(store.get('team-task', 'open').answer, 'The build is good.'); assert.ok(!store.get('run', chat).teamWake?.length);
+    await waitFor(() => idle(store, desk), 'everything to settle');
+  } finally { await desk.shutdown?.(); store.close(); }
+});
+
+test('what the person writes to Rex Agent from the welcome page or Telegram stands in its chat, once; a report of an agent does not', async () => {
+  const { store, desk, turns } = setup(() => 'Hello.');
+  try {
+    const rex = await desk.startMain({ prompt: 'hi' }), free = () => waitFor(() => idle(store, desk) && store.get('run', rex.id).state === 'finished', 'a free chat');
+    const lines = () => store.events(rex.id, { visible: true }).filter(event => event.kind === 'human-message').map(event => [event.text, Boolean(event.person), Boolean(event.greeting)]);
+    await free();
+    await desk.welcome.send('Make me a shopping list', {}); await free();
+    await new TelegramBridge(desk, { fetcher: async () => { throw new Error('no network here'); } }).routeToAgent('main', 'And one for Sunday', null, '', { person: true }); await free();
+    await desk.specialistTurn('main', { prompt: 'Say hello first', greeting: true }); await free();
+    await desk.specialistTurn('main', { prompt: 'REPORT the page is built', quiet: true }); await free();
+    const told = lines(); assert.equal(told.length, 4, JSON.stringify(told));
+    assert.deepEqual(told[1], ['Make me a shopping list', true, false]);
+    assert.match(told[2][0], /And one for Sunday$/); assert.equal(told[2][1], true);
+    assert.deepEqual(told[3], ['Say hello first', false, true], 'a greeting of the app is not taken for words of the person');
+    for (const words of ['shopping list', 'for Sunday', 'REPORT']) assert.equal(turns.filter(turn => turn.prompt.includes(words)).length, 1, `${words}: read once`);
   } finally { await desk.shutdown?.(); store.close(); }
 });

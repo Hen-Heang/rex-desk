@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { Desk } from '../src/coordinator.js';
 import { Store } from '../src/store.js';
 import { temporary } from './helpers.js';
 import { accountApp, browser, fakeTurso } from './fake-cloud.js';
@@ -35,6 +36,37 @@ test('accounts gate the dashboard, the first account is superadmin, and each acc
     assert.equal((await admin('/api/auth/login', { method: 'POST', data: { email: 'owner@example.com', passphrase } })).body.current.role, 'superadmin');
     assert.equal((await admin('/api/auth/logout', { method: 'POST' })).status, 200);
     assert.equal((await admin('/api/state')).status, 401);
+  } finally { await app.close(); }
+});
+
+test('a sign-in tried again while the desk still opens waits for it: one desk works on the database, never two', async t => {
+  const app = await accountApp(temporary('accounts-twice')), window = browser(app), again = browser(app), other = browser(app);
+  const login = (who, email) => who('/api/auth/login', { method: 'POST', data: { email, passphrase } });
+  try {
+    for (const email of ['owner@example.com', 'qa@example.com']) await window('/api/auth/create', { method: 'POST', data: { email, passphrase } });
+    await window('/api/auth/logout', { method: 'POST' });
+    const opened = t.mock.method(Desk.prototype, 'reattachHosts'), closed = t.mock.method(Desk.prototype, 'shutdown');
+    const same = await Promise.all([login(window, 'owner@example.com'), login(again, 'owner@example.com')]);
+    assert.deepEqual(same.map(one => [one.status, one.body.current?.email]), [[200, 'owner@example.com'], [200, 'owner@example.com']]);
+    assert.equal(opened.mock.callCount(), 1);
+    assert.equal((await again('/api/state')).status, 200);
+
+    const both = await Promise.all([login(other, 'qa@example.com'), login(again, 'owner@example.com')]);
+    assert.ok(both.some(one => one.status === 200));
+    assert.equal(opened.mock.callCount() - closed.mock.callCount(), 1, 'the desk of the first is closed before the next one opens');
+  } finally { await app.close(); }
+});
+
+test('a sign-in while the desk is still being closed waits until it is closed', async t => {
+  const app = await accountApp(temporary('accounts-closing')), window = browser(app), again = browser(app), data = { email: 'owner@example.com', passphrase };
+  try {
+    await window('/api/auth/create', { method: 'POST', data });
+    const steps = [], { shutdown, reattachHosts } = Desk.prototype;
+    const began = new Promise(resolve => t.mock.method(Desk.prototype, 'shutdown', async function () { resolve(); await new Promise(done => setTimeout(done, 1500)); await shutdown.call(this); steps.push('closed'); }));
+    t.mock.method(Desk.prototype, 'reattachHosts', function () { steps.push('opened'); return reattachHosts.call(this); });
+    const out = window('/api/auth/logout', { method: 'POST' }); await began;
+    assert.equal((await again('/api/auth/login', { method: 'POST', data })).status, 200); await out;
+    assert.deepEqual(steps, ['closed', 'opened']);
   } finally { await app.close(); }
 });
 
@@ -113,7 +145,7 @@ test('the Tailscale https address (tailscale serve) is treated like another devi
   } finally { await app.close(); }
 });
 
-test('a phone through the relay waits for its 6-digit code to be approved on the desk, and cannot approve itself', async () => {
+test('a phone through the relay waits with its number for a yes on the desk, and cannot say yes itself', async () => {
   const http = await import('node:http');
   const app = await accountApp(temporary('phone-relay'));
   const owner = browser(app);
@@ -129,25 +161,24 @@ test('a phone through the relay waits for its 6-digit code to be approved on the
     const off = await ask('/');
     assert.equal(off.status, 503);
     assert.match(off.text, /Phone link is off on /);
-    assert.match(off.text, /action="\/__app\/leave"/, 'a button opens the picker to choose another computer');
+    assert.match(off.text, /action="\/__rd\/"/, 'a button opens the picker to choose another computer');
     app.desk.phoneRelay.save({ enabled: true });
-    const waiting = await ask('/');
+    const waiting = await ask('/', { accept: 'text/html' });
     const code = /(\d{3}) (\d{3})/.exec(waiting.text)?.slice(1).join('');
-    assert.match(code, /^\d{6}$/, 'the phone shows a 6-digit code');
+    assert.match(code, /^\d{6}$/, 'the phone shows a 6-digit number');
     assert.equal((await ask('/api/state')).status, 403, 'no data before the OK');
     assert.equal((await ask('/api/state', { 'x-rex-relay': 'forged' })).status, 403, 'a forged relay mark is turned away');
     assert.equal((await ask('/api/phone-relay', {}, 'POST', { action: 'approve', device: 'phone-1', code })).status, 403, 'the phone cannot approve itself');
     const listed = await owner('/api/phone-relay');
-    assert.equal(listed.body.pending[0].code, code, 'the desk shows the same code');
+    assert.equal(listed.body.pending[0].code, code, 'the desk shows the same number');
     assert.ok(!JSON.stringify(listed.body).includes('phone-1'), 'the desk lists a reference, never the phone id');
     await owner('/api/phone-relay', { method: 'POST', data: { action: 'approve', device: listed.body.pending[0].id, code } });
     assert.equal((await ask('/api/state')).status, 200, 'after the OK the phone gets in');
     assert.equal((await ask('/api/state', { 'x-rex-relay-device': 'phone-2' })).status, 403, 'another phone still waits');
-    assert.equal((await ask('/api/state', { 'x-rex-relay-account': 'user-3' })).status, 403, 'the approved phone id under another account waits for its own code');
+    assert.equal((await ask('/api/state', { 'x-rex-relay-account': 'user-3' })).status, 403, 'the approved phone id under another account waits for its own yes');
     assert.equal((await ask('/api/state', { 'x-rex-relay-account': '' })).status, 400, 'a phone the relay names no account for is refused');
     app.desk.phoneRelay.account = 'user-1';
-    assert.equal((await ask('/api/state', { 'x-rex-relay-device': 'phone-3', 'x-rex-relay-account': 'user-1' })).status, 200, 'a phone on the same account gets straight in');
-    assert.equal((await ask('/api/state', { 'x-rex-relay-device': 'phone-4', 'x-rex-relay-account': 'user-2' })).status, 403, 'another account still waits for the code');
+    assert.equal((await ask('/api/state', { 'x-rex-relay-device': 'phone-3', 'x-rex-relay-account': 'user-1' })).status, 403, 'being signed in to the same account is not enough');
   } finally { await app.close(); }
 });
 

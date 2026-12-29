@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { criteriaGate, setCriteria } from './criteria.js';
+import { agentNamed } from './shadow-clone.js';
 
 const LOCAL_STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'blocked', 'done'];
 export const STATUS_NAMES = { backlog: 'Backlog', todo: 'To do', in_progress: 'In progress', in_review: 'In review', blocked: 'Blocked', done: 'Done' };
@@ -46,7 +47,7 @@ export class LocalTasks {
   project(slug) { const value = text(slug, 80).toLowerCase(); return value; }
   agentId(value) {
     if (!value) return '';
-    const key = String(value).replace(/^@/, '').toLowerCase(), agent = this.store.list('specialist').find(item => [item.id, item.name, item.slug].some(field => String(field || '').toLowerCase() === key));
+    const agent = agentNamed(this.store.list('specialist'), value);
     if (!agent) throw new Error(`No agent "${value}". Use an agent's name or handle.`);
     return agent.id;
   }

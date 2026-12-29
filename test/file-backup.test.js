@@ -32,7 +32,7 @@ function home({ fake, saveUrl = '', rows = [], off = false }) {
   const account = new AccountLink(store, { fetcher: fake.fetcher, base: API });
   account.save({ token: 'session', expiresAt: new Date(Date.now() + 86400000).toISOString(), user: { id: 'u1' } }, { url: saveUrl });
   const client = { execute: async () => ({ rows }) };
-  const sync = { store, client, workspace: 'w1', account, ready: true, connection: { url: URL_DB } };
+  const sync = { store, client, workspace: 'w1', account, ready: true, connection: { url: URL_DB }, cloudCards: async () => (await sync.client.execute()).rows };
   sync.files = new FileBackup(sync);
   return { store, account, files: sync.files, sync };
 }
@@ -241,4 +241,124 @@ test('a missing file named by a chat on another computer shows a plain note, nev
   const files = new Files({ store });
   const far = path.join(temporary('files-gone'), 'report.png');
   assert.throws(() => files.open(far, 'far'), error => /on another computer/.test(error.message) && !error.message.includes(path.dirname(far)));
+});
+
+test('files taken out while the account does not answer are taken out later, also after a restart, and are not sent again', async () => {
+  const fake = service(), { store, files, sync } = home({ fake, saveUrl: URL_DB }), folder = path.join(store.media('artifacts'), 'r1'); mkdirSync(folder, { recursive: true }); writeFileSync(path.join(folder, 'one.png'), 'one');
+  sync.notify = () => {}; const { account } = sync; let away = true; const cloud = () => [...fake.files.keys()];
+  account.listFiles = async () => { if (away) throw new Error('fetch failed'); return cloud().map(name => ({ path: name })); }; account.deleteFile = async name => { fake.files.delete(name); };
+  files.saveIndex({ files: {}, inFolder: true }); await files.run(); assert.deepEqual(cloud(), ['w1/data/artifacts/r1/one.png']);
+  const rows = []; sync.client.execute = async () => ({ rows }); sync.flush = async () => {};
+  files.kept = key => key === 'data/artifacts/r1/'; files.forget(['data/artifacts/r1/'], 'mai'); await files.run(); assert.match(files.error, /fetch failed/); assert.equal(cloud().length, 1);
+  away = false; const again = sync.files = new FileBackup(sync); again.kept = files.kept; await again.run(); assert.deepEqual(cloud(), []); assert.deepEqual(again.gone(), []);
+  again.kept = () => false; await again.run(); assert.equal(cloud().length, 1, 'back in the cloud: sent again');
+  away = true; again.forget(['data/artifacts/r1/'], 'mai'); again.forget(['data/artifacts/r2/'], 'bo'); await again.run(); again.comesBack('mai'); assert.deepEqual(again.gone(), [{ prefix: 'data/artifacts/r2/', owner: 'bo' }]); away = false; await again.run(); assert.equal(cloud().length, 1, 'back before it was taken out: it stays');
+  store.close();
+});
+
+// Many small files in front of a pretend server that refuses what `refuse` says.
+// off: nothing answers any more, whatever is asked.
+function many(t, count, refuse, off = () => false) {
+  const fake = service(), tried = []; let clock = Date.now(); t.mock.method(Date, 'now', () => clock);
+  const fetcher = async (url, options = {}) => { if (options.method !== 'PUT') { if (off()) throw new TypeError('fetch failed'); return fake.fetcher(url, options); } const name = decodeURIComponent(String(url).split('/').at(-1)); tried.push(name); if (off()) throw new TypeError('fetch failed'); const status = refuse(name, tried.length); return status ? reply(status, { error: { code: 'busy', message: 'The server is busy.' } }) : fake.fetcher(url, options); };
+  const made = home({ fake: { ...fake, fetcher }, saveUrl: URL_DB }), folder = path.join(made.store.media('artifacts'), 'run-1'); mkdirSync(folder, { recursive: true });
+  const names = Array.from({ length: count }, (_, n) => `${String(n).padStart(2, '0')}.png`); for (const name of names) writeFileSync(path.join(folder, name), name);
+  made.sync.notify = () => {}; made.files.saveIndex({ files: {}, inFolder: true }); t.after(() => made.store.close());
+  const run = async (minutes = 0) => { clock += minutes * 60000; const from = tried.length; await made.files.run(); return tried.slice(from); };
+  // Only what stands on the disk is left.
+  const restart = () => { made.files = made.sync.files = new FileBackup(made.sync); };
+  return { ...made, names, fake, tried, run, restart, folder, error: () => made.files.error, index: () => JSON.parse(readFileSync(made.files.indexFile, 'utf8')) };
+}
+
+test('one refused file does not hold up the others, and is tried again after a pause that grows', async t => {
+  let bad = 503; const app = many(t, 30, name => name === '03.png' && bad);
+  assert.deepEqual(await app.run(), app.names, 'every file is tried once'); assert.equal(app.fake.files.size, 29); assert.equal(app.error(), 'The server is busy.');
+  assert.deepEqual(await app.run(2), [], 'not at once'); assert.equal(app.error(), 'The server is busy.', 'and it is still said'); app.restart(); assert.deepEqual(await app.run(1), [], 'also not after a restart');
+  writeFileSync(path.join(app.folder, '03.png'), 'changed meanwhile'); assert.deepEqual(await app.run(1), [], 'also not when it changes');
+  assert.deepEqual(await app.run(1), ['03.png'], 'after 5 minutes'); assert.deepEqual(await app.run(6), []); assert.deepEqual(await app.run(4), ['03.png'], 'then after 10');
+  bad = 0; assert.deepEqual(await app.run(20), ['03.png']); assert.equal(app.fake.files.size, 30); assert.equal(app.error(), ''); assert.deepEqual(app.index().later, {}); assert.deepEqual(await app.run(600), []);
+});
+
+test('when the server refuses many in a row the round pauses, and goes on where it was once the server answers', async t => {
+  let down = false; const app = many(t, 40, (name, count) => (down ||= count === 11) && 503);
+  assert.equal((await app.run()).length, 15, '10 went up, 5 were refused, the other 25 were not tried'); assert.equal(app.fake.files.size, 10);
+  assert.deepEqual(await app.run(4), []); app.restart(); assert.deepEqual(await app.run(0), [], 'the pause outlives a restart'); assert.equal(app.error(), 'The server is busy.');
+  assert.equal((await app.run(2)).length, 5, 'again no more than 5'); assert.deepEqual(await app.run(6), [], 'and the pause is longer');
+  const tries = app.tried.length; for (let n = 0; n < 24 * 30; n++) await app.run(2); assert.ok(app.tried.length - tries <= 26 * 5, `${app.tried.length - tries} tries in a day of 720 rounds`);
+  app.fake.calls.length = 0; const from = app.tried.length; app.restart(); down = null; const answered = app.fake.files.size; assert.equal(answered, 10);
+  t.mock.method(app.account, 'putFile', async key => { app.tried.push(key.split('/').at(-1)); app.fake.files.set(key, Buffer.from('up')); }); for (let n = 0; n < 7; n++) await app.run(60);
+  const last = app.tried.slice(from); assert.equal(app.fake.files.size, 40); assert.equal(last.length, 30); assert.equal(new Set(last).size, 30, 'each of the others once'); assert.equal(app.error(), '');
+});
+
+test('told to go slower (429), it stops at once', async t => {
+  let slow = true; const app = many(t, 10, (name, count) => slow && count > 2 && 429); assert.equal((await app.run()).length, 3); assert.deepEqual(await app.run(4), []); slow = false; assert.equal((await app.run(2)).length, 8); assert.equal(app.fake.files.size, 10);
+});
+
+test('stopped at any file, the ones that went up are not sent again after the restart', async t => {
+  let stopped = false; const app = many(t, 12, (name, count) => { if (count === 8) { stopped = true; throw new Error('the computer went off'); } return 0; }, () => stopped), save = app.files.saveIndex.bind(app.files);
+  app.files.saveIndex = index => { if (!stopped) save(index); }; await app.run(); assert.equal(app.fake.files.size, 7);
+  stopped = false; app.restart(); assert.deepEqual(await app.run(), app.names.slice(7)); assert.equal(app.fake.files.size, 12);
+});
+
+const silent = () => { throw new DOMException('The operation was aborted due to timeout', 'TimeoutError'); };
+test('one file that gets no answer does not hold up the others, and comes last when it is tried again', async t => {
+  let bad = true; const app = many(t, 12, name => (name === '03.png' && bad ? silent() : 0));
+  assert.deepEqual(await app.run(), app.names); assert.equal(app.fake.files.size, 11); assert.match(app.error(), /could not reach/); assert.equal(app.index().pause, undefined);
+  assert.deepEqual(await app.run(4), []); app.restart(); writeFileSync(path.join(app.folder, '07.png'), 'changed meanwhile'); assert.deepEqual(await app.run(2), ['07.png', '03.png']);
+  bad = false; assert.deepEqual(await app.run(11), ['03.png']); assert.equal(app.fake.files.size, 12); assert.equal(app.error(), '');
+});
+
+test('when nothing answers any more, the backup pauses after the first file', async t => {
+  let off = false; const app = many(t, 40, (name, count) => { if (count === 11) { off = true; silent(); } return 0; }, () => off);
+  assert.equal((await app.run()).length, 11); assert.equal(app.fake.files.size, 10); assert.deepEqual(app.index().later || {}, {}, 'the file itself is not to blame');
+  assert.deepEqual(await app.run(4), []); app.restart(); assert.deepEqual(await app.run(), [], 'also after a restart'); assert.match(app.error(), /could not reach/);
+  assert.equal((await app.run(2)).length, 1); assert.deepEqual(await app.run(9), [], 'and the pause is longer');
+  off = false; assert.equal((await app.run(2)).length, 30); assert.equal(app.fake.files.size, 40); assert.equal(app.error(), '');
+});
+
+test('when only the uploads get no answer, the backup pauses after five', async t => {
+  let bad = true; const app = many(t, 20, () => (bad ? silent() : 0)); assert.equal((await app.run()).length, 5); assert.deepEqual(await app.run(4), []);
+  bad = false; for (let n = 0; n < 3; n++) await app.run(6); assert.equal(app.fake.files.size, 20);
+});
+
+// Files of an old backup, which stand in the database, in front of the same pretend server.
+function older(t, count, refuse, off) {
+  const app = many(t, 0, refuse, off), { store, fake, sync, account } = app, made = Date.now() - 86400000, rows = new Map(), uploaded = new Map(), bytes = text => store.encryptBytes(Buffer.from(text));
+  const names = Array.from({ length: count }, (_, n) => `data/uploads/${n}.png`); for (const name of names) rows.set(name, { data: bytes(`old ${name}`), updated_at: new Date(made).toISOString() });
+  sync.client.execute = async ({ sql, args }) => {
+    const [, key] = args; if (/^SELECT path/.test(sql)) return { rows: [...rows].map(([name, row]) => ({ path: name, updated_at: row.updated_at })) };
+    if (/^SELECT data/.test(sql)) return { rows: rows.has(key) ? [{ data: rows.get(key).data }] : [] };
+    assert.match(sql, /^DELETE FROM rex_files/); assert.ok(fake.files.has(`w1/${key}`), 'its new copy is there before the old one goes'); rows.delete(key); return { rows: [] };
+  };
+  account.listFiles = async () => [...fake.files.keys()].map(name => ({ path: name, uploaded: new Date(uploaded.get(name) ?? Date.now()).toISOString() })); app.files.saveIndex({ files: {} });
+  const text = key => (fake.files.has(`w1/${key}`) ? store.decryptBytes(fake.files.get(`w1/${key}`).toString('base64')).toString() : null);
+  return { ...app, names, rows, uploaded, bytes, text, made };
+}
+
+for (const [what, answer] of [['is refused', () => 503], ['gets no answer', silent]]) test(`one file of an old backup that ${what} does not hold up the others, nor the new files`, async t => {
+  let bad = true; const app = older(t, 6, name => (name === '2.png' && bad ? answer() : 0)); writeFileSync(path.join(app.folder, 'new.png'), 'new');
+  assert.equal((await app.run()).length, 7); assert.deepEqual([...app.rows.keys()], [app.names[2]], 'only that one is still in the old place'); assert.equal(app.text(app.names[5]), `old ${app.names[5]}`); assert.equal(app.text('data/artifacts/run-1/new.png'), 'new');
+  assert.ok(app.error()); assert.equal(app.index().inFolder, undefined); assert.deepEqual(await app.run(4), []); app.restart(); assert.deepEqual(await app.run(2), ['2.png']); assert.deepEqual(await app.run(9), [], 'the wait is longer'); assert.equal(app.rows.size, 1);
+  bad = false; assert.deepEqual(await app.run(2), ['2.png']); assert.equal(app.rows.size, 0); assert.equal(app.text(app.names[2]), `old ${app.names[2]}`); assert.equal(app.error(), ''); assert.equal(app.index().inFolder, true); assert.equal(app.index().old, undefined);
+});
+
+test('a file of an old backup that is too big stays where it is, and the others go', async t => {
+  const app = older(t, 3, () => 0), put = app.account.putFile.bind(app.account); app.account.putFile = async (name, bytes) => { if (name.endsWith('/0.png')) throw Object.assign(new Error('Too big.'), { status: 413, code: 'too_big' }); return put(name, bytes); };
+  await app.run(); assert.deepEqual([...app.rows.keys()], [app.names[0]]); assert.equal(app.fake.files.size, 2); assert.equal(app.error(), 'Too big.');
+});
+
+test('when nothing answers, the move of an old backup pauses too, and keeps every file', async t => {
+  let off = true; const app = older(t, 30, () => 0, () => off); assert.equal((await app.run()).length, 1); assert.equal(app.rows.size, 30); assert.deepEqual(await app.run(4), []);
+  off = false; assert.equal((await app.run(2)).length, 30); assert.equal(app.rows.size, 0); assert.equal(app.fake.files.size, 30);
+});
+
+test('an old file never takes the place of a newer one, and a newer one in the old place still goes up', async t => {
+  const app = older(t, 2, () => 0); for (const name of app.names) app.fake.files.set(`w1/${name}`, Buffer.from(app.bytes('in the folder'), 'base64'));
+  app.uploaded.set(`w1/${app.names[0]}`, app.made + 60000); app.uploaded.set(`w1/${app.names[1]}`, app.made - 60000);
+  assert.deepEqual(await app.run(), ['1.png']); assert.equal(app.text(app.names[0]), 'in the folder'); assert.equal(app.text(app.names[1]), `old ${app.names[1]}`); assert.equal(app.rows.size, 0);
+});
+
+test('files of an old backup never go to an account that signed in meanwhile', async t => {
+  const app = older(t, 4, (name, count) => { if (count === 2) app.account.save({ token: 'session-2', expiresAt: new Date(Date.now() + 86400000).toISOString(), user: { id: 'u2' } }, { url: 'libsql://rd-other.example.invalid' }); return 0; });
+  assert.equal((await app.run()).length, 2); assert.equal(app.rows.size, 2); assert.match(app.error(), /account changed/);
 });

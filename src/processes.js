@@ -29,6 +29,8 @@ export async function git(cwd, args, { env, limit = gitLimit(args) } = {}) {
     throw error;
   }
 }
+// One argument the way Windows programs read it from a line of text.
+export const winArg = value => (/^[\w\-.:\\/=]+$/.test(value) ? value : `"${String(value).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`);
 export function slug(value, maximum = 48) {
   return String(value).normalize('NFKD').replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, maximum).toLowerCase() || 'issue';
 }
@@ -94,7 +96,8 @@ export function shellCommand(command, { cwd, env = {}, onData = () => {}, timeou
   const child = spawn(shell, args, { cwd, env: { ...process.env, ...env }, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   let timedOut = false;
-  const receive = data => { const chunk = data.toString(); output = (output + chunk).slice(-2000000); onData(chunk); };
+  child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
+  const receive = chunk => { output = (output + chunk).slice(-2000000); onData(chunk); };
   child.stdout.on('data', receive); child.stderr.on('data', receive);
   const timer = timeout ? setTimeout(() => { timedOut = true; stopTree(child); }, timeout) : undefined;
   const abort = () => stopTree(child);

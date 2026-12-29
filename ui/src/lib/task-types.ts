@@ -1,4 +1,7 @@
 import type { MemoryCheckItem } from './chat';
+import type { LostWait, SignInAsk } from './signing';
+import type { OutsideAsk } from './outside';
+import type { WaitsThere } from './waits-there';
 import type { Agent as BaseAgent, Run as BaseRun, Snapshot as BaseSnapshot } from './types';
 
 // The /api/state fields the Tasks and Needs you pages read, kept here so the shared types stay small.
@@ -61,10 +64,12 @@ export type Interaction = {
   createdAt?: string;
   memoryCheck?: { items: MemoryCheckItem[] };
   answer?: { action?: string; content?: Record<string, unknown> };
-  request?: { command?: unknown; input?: unknown; allowAlways?: boolean; questions?: unknown[]; pictures?: Picture[]; requestedSchema?: { properties?: Record<string, Field>; required?: string[] } };
+  request?: { command?: unknown; purpose?: unknown; input?: unknown; allowAlways?: boolean; questions?: unknown[]; pictures?: Picture[]; requestedSchema?: { properties?: Record<string, Field>; required?: string[] } };
 };
 export type Wake = { id: string; runId?: string; roomId?: string; from?: string; text?: string; at?: string; createdAt?: string };
-export type PhoneAsk = { id: string; name: string; code?: string; createdAt?: string };
+export type PhoneAsk = { id: string; name: string; place?: string; code?: string; createdAt?: string; /** In use here before phones needed a yes. */ known?: boolean; since?: string };
+/** A computer that asks an old one for the key of the locked cloud copy. number: six digits that stand on its screen. */
+export type ComputerAsk = { id: string; name: string; place?: string; number: string; at?: string };
 export type Expired = { id: string; name: string; label?: string; at?: string; elsewhere?: boolean };
 export type TelegramRow = { id: string; chatName?: string; text?: string; at?: string; read?: boolean; roomId?: string; agentId?: string; runId?: string };
 /** Someone online who waits for the person: a talk of one of our agents, or an agent that asks to link. */
@@ -88,9 +93,17 @@ export type Snapshot = Omit<BaseSnapshot, 'tasks' | 'interactions' | 'specialist
   sync?: { sourceId: string; at?: string; error?: string }[];
   wakes?: Wake[];
   phones?: { pending?: PhoneAsk[] } | null;
+  signing?: { asks: SignInAsk[]; waits: LostWait[] } | null;
+  computerAsks?: ComputerAsk[];
   telegramInbox?: TelegramRow[];
   mcpExpired?: Expired[];
   netWaiting?: NetWaiting[];
+  /** What the person's other AIs, or a chat that read outside words, wait for (lib/outside.ts adds it). */
+  outside?: OutsideAsk[];
+  /** The same on a phone without a yes from the computer, which gets no words of it. */
+  waitsThere?: WaitsThere | null;
+  /** The person's other computers. outsideWaiting: a question waits there that only that computer can take an answer for. */
+  devices?: { peers?: { id: string; name: string; online?: boolean; outsideWaiting?: boolean }[] };
   /** Our agents that other people can reach now. */
   netOnline?: string[];
 };

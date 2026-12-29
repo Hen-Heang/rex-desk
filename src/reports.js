@@ -45,7 +45,7 @@ export class Reports {
   remember(key, state, extra = {}) { this.store.put('report-state', key, { id: key, state, at: now(), ...extra }); }
 
   // Everyone waiting on the person, by chat: looked up once for a whole list instead of through every question for every chat.
-  asksByRun() { const asks = new Map(); for (const item of this.store.list('interaction')) if (item.state === 'pending') asks.set(item.runId, [...(asks.get(item.runId) || []), item]); return asks; }
+  asksByRun() { const asks = new Map(); for (const item of this.store.list('interaction')) if (item.state === 'pending' && item.runId) asks.set(item.runId, [...(asks.get(item.runId) || []), item]); return asks; }
   askOf(runId, since = '', asks = null) {
     if (asks) return (asks.get(runId) || []).find(item => String(item.createdAt || '') >= String(since || '')) || null; return runId ? this.store.list('interaction').find(item => item.runId === runId && item.state === 'pending' && String(item.createdAt || '') >= String(since || '')) || null : null; }
   outcome(task, asks = null) {
@@ -96,7 +96,7 @@ export class Reports {
     if (run.resumeAt && !this.limited.has(run.id)) {
       this.limited.add(run.id);
       const work = (Number(run.limitTries) || 1) <= 1 ? this.workOf(run.id) : null;
-      if (work) this.add({ ...work, state: 'limit', runId: run.id, line: `It carries on by itself at ${clock(run.resumeAt)}.`, until: run.resumeAt });
+      if (work) this.add({ ...work, state: 'limit', runId: run.id, line: run.signInWait ? 'Its Claude sign-in has ended. It carries on by itself after a new sign-in.' : `It carries on by itself at ${clock(run.resumeAt)}.`, until: run.signInWait ? '' : run.resumeAt });
     } else if (!run.resumeAt) this.limited.delete(run.id);
     if (run.state === 'failed' && before && before !== 'failed' && !run.resumeAt) {
       const work = this.workOf(run.id);
@@ -164,7 +164,7 @@ export class Reports {
       this.send({ kind: note.state === 'done' ? 'work' : 'failed', title: `${WORD[note.state]} · ${note.agent}`, body: `${note.title}: ${note.line}${still ? ` (${still} still running)` : ''}`, target: note.taskId ? { type: 'task', id: note.taskId } : { type: 'tasks', id: '' }, agentId: note.agentId, agent: note.agent, source: `report:${note.teamId || note.taskId}:${note.state}`, quiet });
     } else if (notes.length) {
       const still = this.running([...new Set(notes.flatMap(note => note.managerId ? this.batch(note.managerId) : []))]).length;
-      this.send({ kind: notes.every(note => note.state === 'done') ? 'work' : 'failed', title: `${notes.length} updates from your agents${still ? ` · ${still} still running` : ''}`, body: notes.map(note => `${WORD[note.state]}: ${note.title} (${note.agent})`).join(' · '), target: { type: 'tasks', id: '' }, agentId: notes[0].agentId, source: `report:group:${notes.map(note => `${note.teamId || note.taskId}:${note.state}`).join(',')}`, quiet });
+      this.send({ kind: notes.every(note => note.state === 'done') ? 'work' : 'failed', title: `${notes.length} updates from your agents${still ? ` · ${still} still running` : ''}`, body: notes.map(note => `${WORD[note.state]}: ${note.title} (${note.agent})`).join(' · '), target: { type: 'tasks', id: '' }, agentId: notes[0].agentId, about: notes.map(note => note.agentId), source: `report:group:${notes.map(note => `${note.teamId || note.taskId}:${note.state}`).join(',')}`, quiet });
     }
     this.endBatches();
   }
@@ -177,7 +177,7 @@ export class Reports {
       const failed = tasks.filter(item => FAILED.has(item.state)), titles = tasks.map(item => item.title).join(', ');
       const title = failed.length ? `All finished: ${tasks.length - failed.length} done, ${failed.length} failed` : 'All done';
       this.chatLine(record.id, { state: 'batch', title, line: titles, failed: failed.length, done: tasks.length - failed.length, taskId: '' });
-      this.send({ kind: failed.length ? 'failed' : 'work', title: `${title} · ${this.desk.team.nameOf(record.id)}'s team`, body: titles, target: { type: 'tasks', id: '' }, agentId: record.id, source: `report:batch:${record.ids.join(',')}` });
+      this.send({ kind: failed.length ? 'failed' : 'work', title: `${title} · ${this.desk.team.nameOf(record.id)}'s team`, body: titles, target: { type: 'tasks', id: '' }, agentId: record.id, about: tasks.map(item => item.workerId), source: `report:batch:${record.ids.join(',')}` });
     }
   }
   // An agent this desk no longer has (deleted, or on a computer not synced yet) keeps the name the report was made with, never "an agent".
@@ -198,7 +198,7 @@ export class Reports {
     return lastLine(event?.text);
   }
   stepOf(taskId, books) {
-    const task = taskId && this.store.get('task', taskId); if (!task?.local) return null;
+    const task = taskId && this.store.peek('task', taskId); if (!task?.local) return null;
     const slug = `${task.projectSlug || ''}\u0000${task.playbook || 'task'}`;
     if (!books.has(slug)) books.set(slug, this.desk.memory.playbook(task.projectSlug || '', task.playbook).steps || []);
     const step = this.desk.localTasks.taskStep(task, books.get(slug));
@@ -222,12 +222,13 @@ export class Reports {
       const place = task.state === 'queued' ? (queued.get(task.workerId) || 0) + 1 : 0; if (place) queued.set(task.workerId, place);
       const outcome = this.outcome(task, asks);
       if (outcome === 'canceled' || (outcome && at - Date.parse(task.endedAt || task.createdAt) > DAY)) continue;
-      const run = task.runId ? this.store.get('run', task.runId) : null, until = !outcome && task.state === 'working' ? this.limitOf(task, run) : '';
+      // Every change in a chat works this list out again: from the kept lists, never from the disk for each job of the day.
+      const run = task.runId ? this.store.peek('run', task.runId) : null, until = !outcome && task.state === 'working' ? this.limitOf(task, run) : '';
       const asking = !outcome && (task.state === 'done' || (task.state === 'working' && this.askOf(task.runId, task.startedAt, asks)));
       const state = outcome || (asking ? 'waiting' : task.state === 'queued' ? 'queued' : task.state === 'needs-manager' ? 'manager' : until ? 'limit' : 'working');
       const taskId = task.boardTaskId || task.deskTaskId || '';
       for (const id of [task.boardTaskId, task.deskTaskId]) if (id) covered.add(id);
-      items.push({ id: `team:${task.id}`, title: task.title, agentId: task.workerId, agentName: task.workerName, managerName: task.managerName || this.desk.team.nameOf(task.managerId), state, position: place, until,
+      items.push({ id: `team:${task.id}`, title: task.title, agentId: task.workerId, agentName: task.workerName, managerName: task.managerName || this.desk.team.nameOf(task.managerId), state, position: place, until: run?.signInWait ? '' : until,
         since: task.startedAt || task.createdAt, endedAt: outcome ? task.endedAt || '' : '', step: this.stepOf(taskId, books), taskId, runId: task.runId || '',
         line: state === 'done' || state === 'failed' ? resultLine(task.answer) : state === 'manager' ? resultLine(task.question) : this.said(task.runId, task.startedAt) });
     }
@@ -237,7 +238,7 @@ export class Reports {
       if (!task || task.status === 'done' || task.active === false) continue;
       covered.add(taskId);
       const agentId = this.desk.runAgentId(run.id) || task.assignee || '', state = run.resumeAt ? 'limit' : this.askOf(run.id, '', asks) ? 'waiting' : 'working';
-      items.push({ id: `board:${taskId}`, title: task.title, agentId, agentName: this.desk.team.nameOf(agentId), managerName: '', state, position: 0, until: run.resumeAt || '', since: run.turnStartedAt || task.startedAt || run.createdAt, endedAt: '',
+      items.push({ id: `board:${taskId}`, title: task.title, agentId, agentName: this.desk.team.nameOf(agentId), managerName: '', state, position: 0, until: run.signInWait ? '' : run.resumeAt || '', since: run.turnStartedAt || task.startedAt || run.createdAt, endedAt: '',
         step: this.stepOf(taskId, books), taskId, runId: run.id, line: this.said(run.id, run.turnStartedAt) });
     }
     for (const record of this.store.list('report-state')) {

@@ -1,5 +1,6 @@
 import { randomInt, randomUUID } from 'node:crypto';
-import { fromTelegram } from './telegram.js';
+import { fromTelegram, relayed } from './telegram.js';
+import { outsideName, outsideText } from './outside.js';
 import { SKIPPED, assertBotFree, botReader, endBotRead, noteBotAnswer, readBot } from './bot-use.js';
 
 const API = 'https://api.telegram.org';
@@ -111,7 +112,7 @@ export class AgentBots {
     const record = this.record(id);
     if (!record || !this.token(id)) throw new Error('Connect this agent’s Telegram bot first.');
     const group = (record.groups || []).find(item => String(item.id) === gid);
-    if (!group) throw new Error('Allow this Telegram group in the agent’s Connectors tab first.');
+    if (!group) throw new Error('Allow this Telegram group in the agent first: open About, then Connectors.');
     const occupied = this.desk.rooms.list().find(item => item.id !== roomId && String(item.telegramSync?.groupId) === gid);
     if (occupied) throw new Error('This Telegram group is already linked to another room.');
     this.store.put('room', roomId, { ...room, telegramSync: { agentId: id, groupId: gid, groupTitle: group.title || gid, botUsername: record.botUsername || '' } });
@@ -259,12 +260,12 @@ export class AgentBots {
           this.store.emit?.('change', { kind: 'connector' });
           return say(chat.id, `Linked. You can talk to ${agentName} here.`);
         }
-        return say(chat.id, 'This bot is not set up yet. Send the code shown in Rex Desk, in the agent\'s Connectors tab.');
+        return say(chat.id, 'This bot is not set up yet. Send the code shown in Rex Desk, in the agent\'s About tab under Connectors.');
       }
       if (String(chat.id) !== String(record.ownerChatId)) return say(chat.id, 'This agent only talks to its owner.');
       if (!text) return this.textOnly(agentId, message, say);
       if (text.startsWith('/')) return say(chat.id, `You are talking with ${agentName}. Write a message and it goes to them.`);
-      return this.route(agentId, chat, text, record.ownerName || 'the person');
+      return this.route(agentId, chat, text, record.ownerName || 'the person', { relayed: relayed(message) });
     }
     if (!['group', 'supergroup'].includes(chat.type)) return;
     if (message.from?.is_bot || String(message.from?.id || '') === String(record.botId)) return;
@@ -272,6 +273,7 @@ export class AgentBots {
     const me = record.botUsername ? `@${record.botUsername}`.toLowerCase() : '';
     const mentionRe = record.botUsername ? new RegExp(`(?<![\\w@])@${record.botUsername.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\$&')}\\b`, 'ig') : null;
     const caption = String(message.caption || '').trim();
+    const outside = String(message.from?.id ?? '') !== String(record.ownerChatId ?? '') || !record.ownerChatId;
     const addressed = (me && (text || caption).toLowerCase().includes(me)) || String(message.reply_to_message?.from?.id) === String(record.botId);
     const roomsList = this.desk.rooms?.list?.() || [];
     const groupRoom = roomsList.find(item => String(item.telegramSync?.groupId) === String(chat.id) && item.members.includes(item.telegramSync?.agentId));
@@ -299,15 +301,15 @@ export class AgentBots {
         : botMentioned ? [agentId]
         : ['you'];
       const to = targetIds.map(id => id === 'you' ? 'you' : (this.desk.rooms.member(id).handle || this.desk.rooms.member(id).name));
-      const senderLabel = nameOf(message.from) || 'Telegram member';
-      await this.desk.rooms.post(groupRoom.id, { text: postedText, replyTo: replyToId, telegramSender: { agentId, groupId: String(chat.id), messageId: msgId, id: String(message.from?.id || ''), label: senderLabel }, to });
+      const senderLabel = (outside ? outsideName(nameOf(message.from)) : nameOf(message.from)) || 'Telegram member';
+      await this.desk.rooms.post(groupRoom.id, { text: outside || relayed(message) ? outsideText(postedText) : postedText, replyTo: replyToId, telegramSender: { agentId, groupId: String(chat.id), messageId: msgId, id: String(message.from?.id || ''), label: senderLabel }, to });
       this.desk.telegram?.noteInbox(agentId, { values: { chatName: `${groupRoom.name}: ${chat.title || 'Telegram group'}` } }, `agentbot:${agentId}:${chat.id}`, `${senderLabel}: ${postedText}`, { roomId: groupRoom.id });
       return;
     }
     if (!addressed) return;
     if (!text) return this.textOnly(agentId, message, say);
     const stripped = (mentionRe ? text.replace(mentionRe, '').trim() : text) || text;
-    return this.route(agentId, chat, stripped, `${nameOf(message.from) || 'Someone'} in ${chat.title || 'a group'}`, { outside: String(message.from?.id ?? '') !== String(record.ownerChatId ?? '') || !record.ownerChatId });
+    return this.route(agentId, chat, stripped, `${nameOf(message.from) || 'Someone'} in ${outsideName(chat.title) || 'a group'}`, { outside, relayed: relayed(message) });
   }
   textOnly(agentId, message, say, { replyTo = '', text = TEXT_ONLY } = {}) {
     if (!MEDIA.some(kind => message[kind])) return;
@@ -325,7 +327,8 @@ export class AgentBots {
     this.store.put('agentbot', agentId, { ...record, pending: [...(record.pending || []), { id: String(chat.id), title: String(chat.title || '').slice(0, 80) }].slice(-20) });
     this.store.emit?.('change', { kind: 'connector' });
   }
-  async route(agentId, chat, text, who, { outside = false } = {}) {
+  async route(agentId, chat, said, from, { outside = false, relayed: forwarded = false } = {}) {
+    const text = outside || forwarded ? outsideText(said) : said, who = outside ? outsideName(from, 120) : from;
     const bridge = this.desk.telegram, link = linkOf(agentId);
     if (agentId === 'main') this.desk.specialists.ensureMain();
     const tag = bridge.chatTag(link, chat.id), key = randomUUID().replaceAll('-', '').slice(0, 12);
@@ -334,21 +337,21 @@ export class AgentBots {
     const prompt = fromTelegram(text, key, `Telegram, ${String(who).replace(/\s+/g, ' ').slice(0, 40)}. ${how} (${tag})`);
     const replyTo = { agentId, linkId: link, chatId: String(chat.id), at: new Date().toISOString(), keys: [key] };
     this.store.put('tgqueued', key, { id: key, ...replyTo, keys: undefined });
-    try { await this.desk.specialistTurn(agentId, { prompt, telegram: replyTo, ...(outside ? { outside } : {}) }); } catch (error) { this.store.delete('tgqueued', key); throw error; }
+    try { await this.desk.specialistTurn(agentId, { prompt, telegram: replyTo, ...(outside ? { outside } : {}), person: !outside && !forwarded }); } catch (error) { this.store.delete('tgqueued', key); throw error; }
     bridge.noteInbox(agentId, { values: { chatName: `${this.agent(agentId)?.name || 'Agent'} bot: ${who}` } }, tag, text);
   }
   async send(agentId, text, to = 'owner', { runId = '' } = {}) {
     const record = this.record(agentId), token = this.token(agentId);
-    if (!record || !token) throw new Error('This agent has no Telegram bot. Connect one in its Connectors tab.');
+    if (!record || !token) throw new Error('This agent has no Telegram bot. Connect one in its About tab under Connectors.');
     const turn = runId ? this.store.get('tgturn', runId) : null;
     if (turn && !(turn.linkId === linkOf(agentId) && record.ownerChatId && String(turn.chatId) === String(record.ownerChatId))) throw new Error("Only the bot owner can ask you to text someone. Answer in the chat the message came from.");
     const body = String(text ?? '').trim(); if (!body) throw new Error('Write the message first.');
     let chatId = record.ownerChatId;
     if (to !== 'owner') {
       const group = (record.groups || []).find(item => String(item.id) === String(to) || (item.title && item.title.toLowerCase() === String(to).toLowerCase()));
-      if (!group) throw new Error('That group is not allowed for this bot. The person allows groups in the Connectors tab.');
+      if (!group) throw new Error('That group is not allowed for this bot. The person allows groups in its About tab under Connectors.');
       chatId = group.id;
-    } else if (!chatId) throw new Error('The owner has not linked this bot yet. They send the code from the Connectors tab to the bot.');
+    } else if (!chatId) throw new Error('The owner has not linked this bot yet. They send the bot the code that its About tab shows under Connectors.');
     await this.call(token, 'sendMessage', { chat_id: chatId, text: clip(body) });
     return { sent: true, to: to === 'owner' ? 'owner' : String(chatId) };
   }

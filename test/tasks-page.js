@@ -62,10 +62,22 @@ export const sendNow = async page => { await page.locator('.yd-undo button').wai
 export const settle = page => page.waitForTimeout(600);
 export const asks = (page, text) => page.locator('.yd-say', { hasText: text }).waitFor({ timeout: 20000 });
 
+// A new phone asks in front of the page: put aside, it waits in the line with the rest.
+export const aside = async page => { const box = page.locator('[data-feature=phone-door]'); await box.waitFor({ timeout: 20000 }); while (await box.count()) { await page.keyboard.press('Escape'); await page.waitForTimeout(100); } };
 export const bring = async (page, text) => {
   if (await page.locator('.yd-say', { hasText: text }).count()) return;
   await page.getByRole('button', { name: /^\d+ in line$/ }).click();
   await settle(page); await page.locator('.yd-all button', { hasText: text }).click(); await asks(page, text); await page.waitForTimeout(600);
+};
+// An answer that lets somebody in weighs what the other one weighs, and no number key presses it, however often.
+export const onlyByHand = async page => {
+  await page.waitForTimeout(700);
+  const [yes, no] = await page.locator('.yd-tile').evaluateAll(nodes => nodes.map(node => { const { backgroundColor, color } = getComputedStyle(node); return { look: `${backgroundColor} ${color}`, key: node.querySelector('.yd-key')?.textContent || '' }; }));
+  assert.equal(yes.look, no.look, 'both answers weigh the same'); assert.deepEqual([yes.key, no.key], ['', '2']);
+  for (let times = 0; times < 3; times++) { await page.keyboard.press('1'); await page.waitForTimeout(600); }
+  assert.equal(await page.locator('.yd-code').count(), 1, 'key 1 answers nothing');
+  const [picture, words, front] = await page.evaluate(() => { const at = name => document.querySelector(name).getBoundingClientRect(), picture = at('.yd-device svg'), words = at('.yd-device span'); return [picture.right <= words.left && picture.top < words.bottom && picture.bottom > words.top, words.width > 0, document.querySelectorAll('.yd-agent.front').length]; });
+  assert.deepEqual([picture, words, front], [true, true, 0], 'the picture stands beside the title');
 };
 export const oneAsk = (kind, request, title = 'The ask') => desk({ interactions: [{ id: 'z1', runId: 'r1', kind, state: 'pending', title, createdAt: at(1), request }] });
 export const write = async (page, words) => { const box = page.locator('.yd-on .composer textarea'); await box.fill(words); await box.press('Enter'); };

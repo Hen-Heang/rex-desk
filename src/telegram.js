@@ -1,6 +1,7 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { outsideText } from './outside.js';
 import { SKIPPED, botIdOf, botReader, endBotRead, noteBotAnswer, readBot, savedBot } from './bot-use.js';
 
 const API = 'https://api.telegram.org';
@@ -26,8 +27,12 @@ export function splitReply(text, size = 3800, maxParts = 4) {
 export const OWN_BOT = "Nothing was sent: this is a chat of an agent's own Telegram bot, and desk_telegram only uses the personal bot. If you are answering a message from your bot, just reply: your final answer is sent back to that chat by itself. To send your bot's owner another message, use desk_text_person.";
 export const ANSWER_FAILED = 'I could not use that answer. Please answer it in Rex Desk.';
 export const TURN_FAILED = "I couldn't answer just now. Please send your message again in a little while.";
+export const TURN_WAITS = "I can't answer yet: the Claude sign-in on your computer has ended. Your message is kept and I go on by myself after a new sign-in.";
 export const fromTelegram = (text, key, source = '') => source ? `[Telegram #${key}] ${source}\n${text}` : `[Telegram #${key}] ${text}`;
 export const hideTelegramTag = text => String(text ?? '').replace(/^(\[Telegram #[0-9a-f]{12}\]) Telegram, [^\n]*\(tg:\d+\)\n/gm, '$1 ');
+// Only what the person typed: without the tag of Telegram in front and without the list of attached files.
+export const typedWords = text => String(text ?? '').replace(/^\[Telegram #[0-9a-f]{12}\] ?(?:Telegram, [^\n]*\([^()\n]*\)\n)?/gm, '').replace(/\n\nAttached files \(read them from these paths\):(?:\n- [^\n]*)+/g, '');
+export const relayed = message => Boolean(message?.forward_origin || message?.forward_date || message?.forward_from);
 export const telegramKey = entry => String(entry ?? '').match(/^\[Telegram #([0-9a-f]{12})\]/)?.[1] || '';
 // Telegram lets a bot download files up to 20 MB.
 const MAX_DOWNLOAD = 20 * 1024 * 1024;
@@ -153,9 +158,10 @@ export class TelegramBridge {
     return last.agentId === 'main' || this.store.get('specialist', last.agentId) ? last.agentId : 'main';
   }
 
-  async onTurnResult(runId, text) {
+  // waits: this is not the answer yet, so where the answer goes is kept.
+  async onTurnResult(runId, text, { waits = false } = {}) {
     const turn = this.store.get('tgturn', runId); if (!turn) return;
-    this.store.delete('tgturn', runId);
+    if (!waits) this.store.delete('tgturn', runId);
     if (turn.sent || Date.now() - Date.parse(turn.at) > TURN_TTL_MS || !String(text || '').trim()) return;
     if (String(turn.linkId).startsWith('agentbot:')) { try { await this.desk.agentBots?.reply(turn, text); } catch (error) { this.store.event?.('', 'telegram-error', { message: `agent bot reply: ${error.message}` }, true); } return; }
     const found = telegramLink(this.store);
@@ -163,6 +169,13 @@ export class TelegramBridge {
     const name = turn.agentId === 'main' ? 'Rex Agent' : this.store.get('specialist', turn.agentId)?.name || 'Agent';
     try { await this.sendParts(found, turn.agentId, name, text); }
     catch (error) { this.store.event?.('', 'telegram-error', { message: `reply: ${error.message}` }, true); }
+  }
+
+  // A yes to an outside AI cannot be given from Telegram, and the question's texts never go there.
+  async onOutside(interaction) {
+    const found = telegramLink(this.store);
+    if (!found?.values?.chatId) return;
+    await this.call(found.values.botToken, 'sendMessage', { chat_id: found.values.chatId, text: `${interaction.title} on ${this.desk.peers?.self?.name || 'your computer'}. Answer it in Rex Desk.` });
   }
 
   async onAsk(interaction) {
@@ -267,12 +280,12 @@ export class TelegramBridge {
     if (String(message.chat?.id) !== String(found.values.chatId)) return;
     if (message.voice || message.audio) return this.handleVoice(message, found);
     if (message.photo || message.document || message.video || message.animation) return this.handleFile(message, found);
-    const text = String(message.text || '').trim();
+    const typed = String(message.text || '').trim(), text = relayed(message) ? outsideText(typed) : typed;
     if (!text) return;
     const context = this.sentMessage(found, message.reply_to_message?.message_id);
     if (context?.kind === 'ask') return this.answerAsk(context.interactionId, context.field, text, found, message.message_id);
     if (text.startsWith('/')) return this.handleCommand(text, found);
-    return this.routeToAgent(this.targetFor(message, found), text, found);
+    return this.routeToAgent(this.targetFor(message, found), text, found, text, { person: !relayed(message) });
   }
 
   targetFor(message, found) {
@@ -361,13 +374,13 @@ export class TelegramBridge {
   }
   answerError(error) { this.store.event?.('', 'telegram-error', { message: `answer: ${error.message}` }, true); }
 
-  async routeToAgent(agentId, text, found = telegramLink(this.store), preview = text) {
+  async routeToAgent(agentId, text, found = telegramLink(this.store), preview = text, { person = false } = {}) {
     if (agentId === 'main') this.desk.specialists.ensureMain();
     const tag = found?.values?.chatId ? this.chatTag(found.link.id, found.values.chatId) : '';
     const key = randomUUID().replaceAll('-', '').slice(0, 12), prompt = fromTelegram(text, key, tag ? `Telegram, ${String(found.values.chatName || 'the person').replace(/\s+/g, ' ').slice(0, 40)} (${tag})` : '');
     const replyTo = found?.values?.chatId ? { agentId, linkId: found.link.id, chatId: String(found.values.chatId), at: new Date().toISOString(), keys: [key] } : null;
     if (replyTo) this.store.put('tgqueued', key, { id: key, ...replyTo, keys: undefined });
-    try { await this.desk.specialistTurn(agentId, { prompt, ...(replyTo ? { telegram: replyTo } : {}) }); }
+    try { await this.desk.specialistTurn(agentId, { prompt, ...(replyTo ? { telegram: replyTo } : {}), person }); }
     catch (error) { this.store.delete('tgqueued', key); throw error; }
     this.noteLastAgent(found, agentId);
     if (found?.values?.chatId) this.noteInbox(agentId, found, tag, preview);
@@ -453,11 +466,11 @@ export class TelegramBridge {
     const kind = photo ? 'a photo' : message.document ? 'a file' : 'a video';
     const name = photo ? `photo-${message.message_id || Date.now()}.jpg` : item.file_name || `${message.document ? 'file' : 'video'}-${message.message_id || Date.now()}`;
     const saved = await this.download(found, item.file_id, name, item.file_size || 0);
-    const caption = String(message.caption || '').trim();
+    const written = String(message.caption || '').trim(), caption = relayed(message) ? outsideText(written) : written;
     const said = `The person sent ${kind}${caption ? ` with this caption: ${caption}` : ' (no caption)'}.`;
     const prompt = saved.path ? `${said}${attachedBlock([saved.path])}` : `${said} It could not be saved: ${saved.error}.`;
     const label = photo ? 'Photo' : message.document ? 'File' : 'Video';
-    return this.routeToAgent(agentId, prompt, found, caption ? `${label}: ${caption}` : label);
+    return this.routeToAgent(agentId, prompt, found, caption ? `${label}: ${caption}` : label, { person: !relayed(message) });
   }
 
   async handleVoice(message, found) {
@@ -470,12 +483,13 @@ export class TelegramBridge {
       try {
         const result = await this.transcribe(saved.buffer, this.store.config().control?.language || 'en');
         text = String(result?.text || '').trim();
+        if (relayed(message)) text = outsideText(text);
         if (!text) why = result?.error || 'the transcriber returned no words';
       } catch (error) { why = error.message; }
     }
     const files = attachedBlock(saved.path ? [saved.path] : []);
     const prompt = text ? `Voice note from the person (transcribed): ${text}${files}` : `The person sent a voice note. It was not transcribed: ${why}.${files}`;
-    return this.routeToAgent(agentId, prompt, found, text ? `Voice note: ${text}` : 'Voice note');
+    return this.routeToAgent(agentId, prompt, found, text ? `Voice note: ${text}` : 'Voice note', { person: !relayed(message) });
   }
 
   agentForRun(runId) {

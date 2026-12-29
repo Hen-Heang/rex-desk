@@ -1,9 +1,10 @@
 import { AI_PROVIDERS, aiProvider, providerTitle, profileKey } from './codex.js';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { resolveCommand, stopTree } from './processes.js';
+import { resolveCommand, stopTree, winArg } from './processes.js';
+import { personEnvironment } from './person-env.js';
 import { agyCommand, antigravityMcpInstalled, antigravityModels, parseAgyModels } from './antigravity.js';
 import { checkOpenRouterKey, openrouterEnvironment, openrouterHome } from './openrouter.js';
 
@@ -11,7 +12,7 @@ import { checkOpenRouterKey, openrouterEnvironment, openrouterHome } from './ope
 export const cli = provider => provider === 'gemini' ? { command: agyCommand(), args: [] } : resolveCommand(provider);
 const statusArgs = { claude: ['auth', 'status', '--json'], codex: ['login', 'status'], gemini: ['models'] };
 const loginArgs = { claude: ['auth', 'login'], codex: ['login'], gemini: ['acp', '--login'] };
-// Antigravity has no sign-out command (type /logout in the agy prompt), so Rex Desk opens agy in a window and says so.
+// Antigravity has no sign-out command (type /logout in the agy prompt), so agy runs in a terminal of the person and Rex Desk says so.
 const logoutArgs = { claude: ['auth', 'logout'], codex: ['logout'] };
 const CODEX_WINDOWS_INSTALL = "$rexArch = if (($env:PROCESSOR_ARCHITEW6432, $env:PROCESSOR_ARCHITECTURE) -contains 'ARM64') { 'Arm64' } else { 'X64' }; "
   + "iex ([string](irm https://chatgpt.com/codex/install.ps1)).Replace('[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture', \"'$rexArch'\")";
@@ -34,11 +35,11 @@ export const cliFound = ({ command, args = [] }, exists = existsSync) => {
   if (path.isAbsolute(command)) return exists(command);
   try { execFileSync(process.platform === 'win32' ? 'where' : 'which', [command], { windowsHide: true, stdio: 'ignore', timeout: 10000 }); return true; } catch { return false; }
 };
-// The person's own terminal for a sign-in: without the markers of an AI agent, which make CLIs refuse to ask questions.
-const terminalEnvironment = (env, keep) => Object.fromEntries(Object.entries(env).filter(([key]) => key === keep || !/^(CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_AGENT.*|ANTHROPIC_.*|REX_.*|AI_AGENT|AGENT|CI|NODE_TEST_CONTEXT)$/i.test(key)));
+// A sign-in is the person's own: their settings, on the folder of the chosen account.
+const signInEnvironment = (provider, profile, settings) => { const { REX_AI_PROVIDER: _ours, ...env } = profileEnvironment(provider, profile, settings); return env; };
 const psQuote = value => `'${String(value).replace(/'/g, "''")}'`;
 const shQuote = value => `'${String(value).replace(/'/g, `'\\''`)}'`;
-const signedInLine = 'When the browser says you are signed in, close this window and go back to Rex Desk.';
+const signedInLine = 'When the browser says you are signed in, you are done here.';
 const notFoundLine = name => `${name} sign-in failed: ${name} was not found. Press Set up or Sign in in Rex Desk again to install it.`;
 const exitLine = name => `${name} sign-in failed. Read the message above, then press Sign in again in Rex Desk.`;
 const runFile = ({ command, args = [] }) => args.find(arg => /\.(c|m)?js$/i.test(String(arg))) || command;
@@ -50,7 +51,6 @@ export function signInWindowScript({ name, found, install, executable, bare, arg
     ? `if (Test-Path -LiteralPath ${psQuote(file)}) { ${call}; $rexCode = $LASTEXITCODE } else { $rexCode = 127 }`
     : `try { ${call}; $rexCode = $LASTEXITCODE } catch { $rexCode = 127 }`;
   return [
-    "$Host.UI.RawUI.WindowTitle = 'Rex Desk sign-in'",
     `Write-Host ${psQuote(`Rex Desk: signing in to ${name}. Your browser opens next.`)}`, "Write-Host ''",
     ...(found ? [] : [`Write-Host ${psQuote(`${name} is not on this computer yet. Installing it first...`)}`, install,
       "$env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + $env:Path",
@@ -58,7 +58,7 @@ export function signInWindowScript({ name, found, install, executable, bare, arg
     run, "Write-Host ''",
     `if ($rexCode -eq 0) { Write-Host ${psQuote(signedInLine)} }`,
     `elseif ($rexCode -eq 127) { Write-Host ${psQuote(notFoundLine(name))}; Write-Host 'Or run its official installer in PowerShell:'; Write-Host ${psQuote(install)} }`,
-    `else { Write-Host ${psQuote(exitLine(name))} }`
+    `else { Write-Host ${psQuote(exitLine(name))} }`, 'exit $rexCode'
   ].join('\n');
 }
 export function signInShellLine({ name, found, install, executable, bare, args }) {
@@ -66,7 +66,7 @@ export function signInShellLine({ name, found, install, executable, bare, args }
   const file = found && runFile(executable);
   const run = file && file.startsWith('/') ? `if [ -e ${shQuote(file)} ]; then ${call}; rc=$?; else rc=127; fi` : `${call}; rc=$?`;
   return `echo ${shQuote(`Rex Desk: signing in to ${name}.`)}; ${found ? '' : `${install}; export PATH="$HOME/.local/bin:$PATH"; `}${run}; echo; `
-    + `if [ $rc -eq 0 ]; then echo ${shQuote(signedInLine)}; elif [ $rc -eq 127 ]; then echo ${shQuote(notFoundLine(name))}; echo 'Or run its official installer:'; echo ${shQuote(install)}; else echo ${shQuote(exitLine(name))}; fi`;
+    + `if [ $rc -eq 0 ]; then echo ${shQuote(signedInLine)}; elif [ $rc -eq 127 ]; then echo ${shQuote(notFoundLine(name))}; echo 'Or run its official installer:'; echo ${shQuote(install)}; else echo ${shQuote(exitLine(name))}; fi; exit $rc`;
 }
 
 const home = os.homedir();
@@ -121,26 +121,48 @@ export function discoverProfiles(provider, { configured = '', env = process.env,
   return [...found.values()];
 }
 
-// On a move to another account the conversation is copied first (never a sign-in), or it fails with "No conversation found".
-export function carrySession(sessionId, cwd, profile, { roots = { home, appData }, profiles } = {}) {
+const written = file => { try { return statSync(file, { bigint: true }); } catch { return null; } };
+// A copy keeps the time of its first file, some drives only to two seconds.
+const sameFile = (left, right) => (left.ino && left.ino === right.ino && left.dev === right.dev) || (left.size === right.size && Math.abs(Number(left.mtimeMs - right.mtimeMs)) < 2100);
+// The newer file takes the older one's place; the older one stays beside it, for it may hold steps the newer one lacks.
+// One file under two names: a talk of a gigabyte needs no wait and no space, and both accounts go on in the same one. A copy only where that is not possible, like on another drive.
+function bring(from, to, link) {
+  const source = written(from), there = written(to), fresh = `${to}.new`, aside = to.replace(/(\.[^.\\/]+)?$/, '.older$1');
+  if (!source || (there && (sameFile(source, there) || there.mtimeNs > source.mtimeNs))) return false;
+  mkdirSync(path.dirname(to), { recursive: true });
+  try {
+    rmSync(fresh, { force: true });
+    try { link(from, fresh); } catch { copyFileSync(from, fresh); utimesSync(fresh, new Date(Number(source.atimeMs)), new Date(Number(source.mtimeMs))); }
+    if (there) renameSync(to, aside);
+    renameSync(fresh, to);
+  } catch (error) {
+    rmSync(fresh, { force: true });
+    if (there && !written(to)) renameSync(aside, to);
+    throw error;
+  }
+  return true;
+}
+function bringAll(from, to, link) {
+  let files = []; try { files = readdirSync(from, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()); } catch { return; }
+  for (const { parentPath, name } of files) try { bring(path.join(parentPath, name), path.join(to, path.relative(from, parentPath), name), link); } catch { /* the talk itself is there */ }
+}
+
+// On a move to another account the conversation comes along (never a sign-in), or it fails with "No conversation found".
+// An account that had this conversation before still holds it as it was then: the one written last counts, or the agent forgets everything since.
+export function carrySession(sessionId, cwd, profile, { roots = { home, appData }, profiles, link = linkSync } = {}) {
   if (!sessionId || !cwd) return false;
   const projects = value => path.join(value || path.join(roots.home, '.claude'), 'projects');
-  const folder = path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-');
-  const target = path.join(projects(profile), folder, `${sessionId}.jsonl`);
-  if (existsSync(target)) return false;
+  const folder = path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-'), talk = value => path.join(projects(value), folder, sessionId), target = talk(profile);
   const all = profiles || discoverProfiles('claude', { roots });
+  const newest = talks => talks.map(item => ({ item, at: written(`${item}.jsonl`)?.mtimeNs })).filter(({ at }) => at !== undefined).sort((left, right) => Number(right.at - left.at))[0]?.item;
   // A moved data folder changes the chat's working folder, so the conversation sits under the old folder's name.
-  const elsewhere = item => { try { return readdirSync(projects(item.profile), { withFileTypes: true }).filter(entry => entry.isDirectory() && entry.name !== folder).map(entry => path.join(projects(item.profile), entry.name, `${sessionId}.jsonl`)); } catch { return []; } };
-  const sources = [...all.map(item => path.join(projects(item.profile), folder, `${sessionId}.jsonl`)), ...all.flatMap(elsewhere)];
-  for (const source of sources) {
-    if (!existsSync(source) || canonical(source) === canonical(target)) continue;
-    mkdirSync(path.dirname(target), { recursive: true });
-    cpSync(source, target);
-    const extras = source.slice(0, -'.jsonl'.length);
-    if (directory(extras)) cpSync(extras, target.slice(0, -'.jsonl'.length), { recursive: true });
-    return true;
-  }
-  return false;
+  const elsewhere = item => { try { return readdirSync(projects(item.profile), { withFileTypes: true }).filter(entry => entry.isDirectory() && entry.name !== folder).map(entry => path.join(projects(item.profile), entry.name, sessionId)); } catch { return []; } };
+  const source = newest(all.map(item => talk(item.profile))) || (written(`${target}.jsonl`) ? '' : newest(all.flatMap(elsewhere)));
+  const came = Boolean(source) && bring(`${source}.jsonl`, `${target}.jsonl`, link);
+  // The helpers of a chat write files of their own beside it. A new one moves the time of their folder.
+  const helpers = value => written(path.join(value, 'subagents'))?.mtimeNs ?? 0n, mine = helpers(target);
+  for (const from of new Set([...came ? [source] : [], ...all.map(item => talk(item.profile)).filter(value => helpers(value) > mine)])) bringAll(from, target, link);
+  return came;
 }
 
 export function conversationHere(sessionId, { roots = { home, appData }, profiles } = {}) {
@@ -195,9 +217,10 @@ const LOCAL_ADDRESS = /^(https?:\/\/)?(localhost|127(\.\d{1,3}){3}|\[::1\]|0\.0\
 const CODE_QUIET = 'Nothing came back yet. If the browser page still shows a code, paste the whole code again.';
 const SIGN_IN_HOSTS = { codex: ['openai.com', 'chatgpt.com'], claude: ['anthropic.com', 'claude.ai', 'claude.com'], gemini: ['google.com'] };
 
+const NO_FILE_MS = 30 * 60000;
 const accountKey = status => status?.loggedIn && status.account ? `${String(status.account).toLowerCase()}|${status.organization || ''}` : '';
 export class AgentProfiles {
-  constructor(store, { run = capture, ttl = 120000, spawnHidden = spawn, stopProcessTree = stopTree, checkKey = checkOpenRouterKey, openWindow = null, roots = { home }, found = cliFound } = {}) { this.openWindow = openWindow; this.roots = roots; this.found = found; this.store = store; this.run = run; this.spawnHidden = spawnHidden; this.stopTree = child => { try { stopProcessTree(child); } catch {} }; this.checkKey = checkKey; this.ttl = ttl; this.cache = new Map(); this.pending = new Map(); this.standIn = new Map(); }
+  constructor(store, { run = capture, ttl = 120000, spawnHidden = spawn, stopProcessTree = stopTree, checkKey = checkOpenRouterKey, roots = { home }, found = cliFound } = {}) { this.roots = roots; this.found = found; this.store = store; this.run = run; this.spawnHidden = spawnHidden; this.stopTree = child => { try { stopProcessTree(child); } catch {} }; this.checkKey = checkKey; this.ttl = ttl; this.cache = new Map(); this.pending = new Map(); this.standIn = new Map(); }
   openrouterKey() { const saved = this.store.get?.('secret', 'openrouter'); try { return saved ? this.store.decrypt(saved) : process.env.OPENROUTER_API_KEY || ''; } catch { return ''; } }
   withKey(provider, env) { return provider === 'openrouter' ? openrouterEnvironment(env, this.openrouterKey(), this.store.directory ? openrouterHome(this.store.directory) : '') : env; }
   here(profile) { return profile && directory(profile) ? profile : ''; }
@@ -210,15 +233,38 @@ export class AgentProfiles {
   environment(provider, env = process.env) { return this.withKey(provider, profileEnvironment(provider, this.use(provider), env)); }
   environmentFor(provider, profile, env = process.env) { return this.withKey(provider, profileEnvironment(provider, this.use(provider, profile), env)); }
   environmentOn(provider, account, env = process.env) { return this.withKey(provider, profileEnvironment(provider, account || '', env)); }
+  // A sign-in that has run out: the program still says "signed in", so it is remembered here until somebody signs in there again.
+  // A new sign-in is seen by the time and size of its file; nobody reads what is in it. On a Mac it stands in the keychain, not in a file: there the account is tried again after a while.
+  endKey(provider, profile) { return `${provider}:${canonical(profile || path.join(this.roots.home, `.${aiProvider(provider)}`))}`; }
+  signOf(provider, profile) { if (provider !== 'claude') return ''; const file = written(path.join(profile || path.join(this.roots.home, '.claude'), '.credentials.json')); return file ? `${file.mtimeNs}:${file.size}` : ''; }
+  endedMarks() { return this.store.get?.('accounts', 'ended')?.of || {}; }
+  signInEnded(provider, profile) { return Boolean(this.endedMarks()[this.endKey(provider, profile)]); }
+  markEnded(provider, profile) { this.store.put('accounts', 'ended', { id: 'ended', of: { ...this.endedMarks(), [this.endKey(provider, profile)]: { provider, profile: profile || '', at: Date.now(), sign: this.signOf(provider, profile) } } }); }
+  clearEnded(provider, profile) { const { [this.endKey(provider, profile)]: gone, ...of } = this.endedMarks(); if (gone) this.store.put('accounts', 'ended', { id: 'ended', of }); }
+  async stillEnded(provider, profile) {
+    const mark = this.endedMarks()[this.endKey(provider, profile)]; if (!mark) return false;
+    const sign = this.signOf(provider, profile);
+    if (sign ? sign === mark.sign : mark.sign || Date.now() - mark.at < NO_FILE_MS) return true;
+    if (!(await this.status(provider, profile, { refresh: true }).catch(() => null))?.loggedIn) return true;
+    this.clearEnded(provider, profile); return false;
+  }
+  switchingOff() { return Boolean(this.store.get?.('accounts', 'auto')?.off); }
+  standFor(provider, profile, other) { this.standIn.set(`${provider}:${canonical(this.here(profile) || this.selected(provider) || '')}`, other); }
+  // What decides whether a chat that waits for a sign-in can go on.
+  signInSigns(provider) {
+    const limited = Object.entries(this.store.get('accounts', 'limited')?.until || {}).filter(([, until]) => until > Date.now()).map(([folder]) => folder);
+    return JSON.stringify([this.profiles(provider, { configured: this.selected(provider) }).map(item => [item.profile, this.signOf(provider, item.profile)]), Object.keys(this.endedMarks()), limited, this.selected(provider), this.switchingOff()]);
+  }
   async alternative(provider, current) {
     if (provider === 'openrouter') return null;
     const record = this.store.get('accounts', 'limited') || {}, limited = record.until || {}, key = value => canonical(value || '');
     const now = await this.status(provider, current).catch(() => null);
-    const blocked = new Set([accountKey(now) || (!now || (!now.loggedIn && now.error) ? this.lastAccount(provider, current) : '')]);
+    // The same account signed in in another folder has the same limit, but a sign-in of its own.
+    const blocked = new Set(this.signInEnded(provider, current) ? [] : [accountKey(now) || (!now || (!now.loggedIn && now.error) ? this.lastAccount(provider, current) : '')]);
     for (const [folder, until] of Object.entries(limited)) if (until > Date.now()) blocked.add(record.accounts?.[`${provider}:${folder}`] || '');
     blocked.delete('');
     for (const item of this.profiles(provider, { configured: current })) {
-      if (key(item.profile) === key(current) || (limited[key(item.profile)] || 0) > Date.now()) continue;
+      if (key(item.profile) === key(current) || (limited[key(item.profile)] || 0) > Date.now() || await this.stillEnded(provider, item.profile)) continue;
       const status = await this.status(provider, item.profile, { refresh: true }).catch(() => null);
       if (status?.loggedIn && blocked.has(accountKey(status))) continue;
       if (status?.loggedIn) return { profile: item.profile, label: status.label, account: status.account, plan: status.plan };
@@ -248,7 +294,7 @@ export class AgentProfiles {
       if (provider === 'openrouter') {
         const key = this.openrouterKey(), result = key ? await this.checkKey(key) : { ok: false, error: '' };
         const status = { provider, profile: '', label: 'OpenRouter key', checkedAt: new Date().toISOString(), checkedAtMs: Date.now(), installed: true, hasKey: Boolean(key), loggedIn: Boolean(result.ok),
-          method: 'API key', account: result.label || '', organization: '', plan: result.ok ? (result.freeTier ? 'Free tier' : 'Pay as you go') : '', error: key && !result.ok ? result.error : '' };
+          method: 'API key', account: result.label || '', organization: '', plan: result.ok ? (result.freeTier ? 'Free tier' : 'Pay as you go') : '', credit: result.credit || null, error: key && !result.ok ? result.error : '' };
         this.cache.set(`${provider}:`, status); return status;
       }
       const executable = cli(provider), env = profileEnvironment(provider, profile);
@@ -303,8 +349,25 @@ export class AgentProfiles {
     }));
     return Object.fromEntries(providers);
   }
-  async ensureSignedIn(provider, requested = this.selected(provider)) {
+  // attempt: a turn is about to start, so without a file that could show a new sign-in it is tried now, not after NO_FILE_MS.
+  async ensureSignedIn(provider, requested = this.selected(provider), { attempt = false } = {}) {
     const profile = this.here(requested) || this.selected(provider), key = `${provider}:${canonical(profile || '')}`;
+    if (await this.stillEnded(provider, profile)) {
+      const now = this.standIn.get(key), limited = this.store.get('accounts', 'limited')?.until || {};
+      if (!this.switchingOff()) {
+        if (now !== undefined && this.endKey(provider, now) !== this.endKey(provider, profile) && !((limited[canonical(now || '')] || 0) > Date.now()) && !await this.stillEnded(provider, now)) {
+          const status = await this.status(provider, now); if (status.loggedIn) return status;
+        }
+        const other = await this.alternative(provider, profile).catch(() => null);
+        if (other) { this.standIn.set(key, other.profile); return this.status(provider, other.profile); }
+      }
+      this.standIn.delete(key);
+      if (attempt && !this.signOf(provider, profile)) {
+        const status = await this.status(provider, profile, { refresh: true }).catch(() => null);
+        if (status?.loggedIn) { this.clearEnded(provider, profile); return status; }
+      }
+      throw Object.assign(new Error('The sign-in of this Claude account has ended. Sign in again, then continue.'), { signInEnded: true });
+    }
     const status = await this.status(provider, profile);
     if (status.loggedIn) { this.standIn.delete(key); return status; }
     const fresh = await this.status(provider, profile, { refresh: true });
@@ -316,31 +379,37 @@ export class AgentProfiles {
     throw new Error(fresh.error && !fresh.installed ? fresh.error
       : `${name} profile ${fresh.label} is not signed in. Open Setup and choose a signed-in ${name} profile, then continue this run. No agent turn was started.`);
   }
-  login(provider, profile, { background = false } = {}) {
+  // home: a sign-in of its own in this folder, beside the person's (Codex answering an AI from outside).
+  signInParts(provider, profile, { home = '', settings = personEnvironment() } = {}) {
     if (provider === 'openrouter') throw new Error('OpenRouter has no sign-in: add your OpenRouter key instead.');
-    const executable = cli(provider), env = profileEnvironment(provider, profile), found = cliFound(executable), name = providerTitle(provider);
+    const executable = cli(provider), env = { ...signInEnvironment(provider, profile, settings), ...(home ? { [profileKey(provider)]: home } : {}) }, found = this.found(executable), name = providerTitle(provider);
     const install = (installCommands[process.platform === 'win32' ? 'win32' : 'other'] || {})[provider] || '';
     if (!found && !install) throw new Error(`${name} is not installed on this computer, and Rex Desk cannot install it here. Install it, then press Sign in again.`);
     // Codex keeps the saved account when it is asked to log in again, so a person who changed plan or account must be signed out first.
     if (provider === 'codex' && found) { try { execFileSync(executable.command, [...executable.args, 'logout'], { env, windowsHide: true, timeout: 15000, stdio: 'ignore' }); } catch {} }
-    const terminalEnv = terminalEnvironment(env, profileKey(aiProvider(provider))), args = loginArgs[provider];
-    if (background) return this.loginHidden({ provider, profile, executable, found, install, name, env: terminalEnv, args });
-    let child;
-    if (process.platform === 'win32') {
-      const script = signInWindowScript({ name, found, install, executable, bare: bareName[provider], args });
-      // `start` gives a console its own window, and the encoded script passes through cmd untouched. Works from the home folder:
-      // an open window in Rex Desk's own folder blocks an update rename.
-      child = spawn('cmd.exe', ['/c', 'start', 'Rex Desk sign-in', 'powershell.exe', '-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { env: terminalEnv, windowsHide: false, cwd: os.homedir(), detached: true, stdio: 'ignore' });
-    } else {
-      const key = profileKey(aiProvider(provider)), profileSet = env[key] ? `export ${key}=${shQuote(env[key])}; ` : '';
-      const line = profileSet + signInShellLine({ name, found, install, executable, bare: bareName[provider], args });
-      child = process.platform === 'darwin'
-        ? spawn('osascript', ['-e', `tell application "Terminal" to do script ${JSON.stringify(line)}`, '-e', 'tell application "Terminal" to activate'], { env: terminalEnv, detached: true, stdio: 'ignore' })
-        : spawn('x-terminal-emulator', ['-e', 'bash', '-lc', `${line}; exec bash`], { env: terminalEnv, detached: true, stdio: 'ignore' });
+    return { executable, found, install, name, env, args: loginArgs[provider] };
+  }
+  login(provider, profile, { home = '' } = {}) { return this.loginHidden({ provider, profile, ...this.signInParts(provider, profile, { home }) }); }
+  // What a terminal of the person starts for an AI account (src/terminals.js): its sign-in, installed first when it is missing, or
+  // Antigravity's own prompt to sign out. The page names one of the accounts of this computer, never another folder.
+  terminalJob({ provider: asked, profile: wanted = '', act = 'in' }, settings) {
+    const provider = aiProvider(asked || 'claude'), chosen = this.profiles(provider).find(item => (item.profile ? canonical(item.profile) : '') === (wanted ? canonical(String(wanted)) : ''));
+    if (!chosen) throw new Error('This account is not on this computer any more.');
+    const { profile } = chosen, name = providerTitle(provider), about = { kind: act === 'out' ? 'ai-out' : 'ai-in', what: { claude: 'Claude', gemini: 'Antigravity' }[provider] || name };
+    const ended = good => { if (good && act !== 'out') this.clearEnded(provider, profile); this.invalidate(provider); return false; };
+    if (act === 'out') {
+      if (provider !== 'gemini') throw new Error(`${name} signs out by itself. Press Sign out.`);
+      const executable = cli(provider);
+      if (!this.found(executable)) throw new Error(`${name} is not installed on this computer, so there is nothing to sign out of.`);
+      return { about, ended, cwd: home, env: signInEnvironment(provider, profile, settings), file: executable.command, args: executable.args };
     }
-    child.on('error', error => { this.loginError = { provider, message: `Rex Desk could not open the sign-in window: ${error.message}`, at: Date.now() }; this.invalidate(provider); });
-    child.unref(); this.invalidate(provider);
-    return { started: true, installing: !found, profile, label: profileLabel(provider, profile) };
+    const { env, ...parts } = this.signInParts(provider, profile, { settings }), say = { ...parts, bare: bareName[provider] };
+    this.invalidate(provider);
+    const [file, args] = process.platform === 'win32'
+      ? [path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(signInWindowScript(say), 'utf16le').toString('base64')].map(winArg).join(' ')]
+      // The person's own profile file runs first and could name another account.
+      : ['/bin/bash', ['-lc', `${Object.entries(signInEnvironment(provider, profile, {})).map(([key, value]) => `export ${key}=${shQuote(value)}; `).join('')}${signInShellLine(say)}`]];
+    return { about: { ...about, ...(parts.found ? {} : { installs: true }) }, ended, cwd: home, env, file, args };
   }
   loginHidden({ provider, profile, executable, found, install, name, env, args }) {
     this.jobs ||= new Map();
@@ -391,7 +460,7 @@ export class AgentProfiles {
     child.on('error', error => fail(`Rex Desk could not start the ${name} sign-in: ${error.message}`));
     child.on('exit', code => {
       if (job.done) return;
-      if (code === 0) { job.done = true; job.state = 'finished'; clearTimeout(job.timer); this.invalidate(provider); return; }
+      if (code === 0) { job.done = true; job.state = 'finished'; clearTimeout(job.timer); this.clearEnded(provider, profile); this.invalidate(provider); return; }
       if (job.output.includes('REXDESK-INSTALL-FAILED') || job.state === 'installing') fail(`${name} could not be installed. Check that this computer is online, then try again.`);
       else if (job.codeSent) fail(CODE_FAILED);
       else fail(`The ${name} sign-in did not finish. Try again, and finish it in the browser page that opens.`);
@@ -452,12 +521,12 @@ export class AgentProfiles {
     const config = canonical(path.join(roots.home, '.config')), folder = canonical(profile), name = folder.slice(config.length + 1);
     return folder.startsWith(`${config}/`) && !name.includes('/') && name.startsWith(`${aiProvider(provider)}-`) && name.length > aiProvider(provider).length + 1 && !/shared-history/i.test(name);
   }
-  // Gemini (Antigravity) only signs out inside its prompt: a window opens with agy and the line to type.
+  // Gemini (Antigravity) only signs out inside its prompt: in a terminal of the app (terminalJob), elsewhere by hand.
   async signOut(provider, profile) {
     if (provider === 'openrouter') throw new Error('OpenRouter has no sign-in: remove the key instead.');
     const name = providerTitle(provider), executable = cli(provider), env = profileEnvironment(provider, profile);
     if (!this.found(executable)) throw new Error(`${name} is not installed on this computer, so there is nothing to sign out of.`);
-    if (provider === 'gemini') { this.openLogoutWindow(executable, env); this.invalidate(provider); return { window: true }; }
+    if (provider === 'gemini') { this.invalidate(provider); return { byHand: bareName[provider] }; }
     const result = await this.run(executable.command, [...executable.args, ...logoutArgs[provider]], env, 30000).catch(error => ({ code: -1, stdout: '', stderr: '', error }));
     this.invalidate(provider);
     const check = await this.run(executable.command, [...executable.args, ...statusArgs[provider]], env, 30000).catch(error => ({ code: -1, stdout: '', stderr: '', error }));
@@ -471,21 +540,6 @@ export class AgentProfiles {
     if (result.code !== 0 || result.error || !confirmedOut) throw new Error('Rex Desk could not confirm the sign-out. Press Check again to see if this account is still signed in.');
     for (const [key, value] of this.standIn) if (canonical(value || '') === canonical(profile || '')) this.standIn.delete(key);
     return { signedOut: true };
-  }
-  openLogoutWindow(executable, env) {
-    const line = 'Rex Desk: to sign out of Antigravity, type /logout and press Enter, then close this window.';
-    if (this.openWindow) return this.openWindow({ executable, env, line });
-    let child;
-    if (process.platform === 'win32') {
-      const script = ["$Host.UI.RawUI.WindowTitle = 'Rex Desk sign-out'", `Write-Host ${psQuote(line)}`, "Write-Host ''", `& ${[executable.command, ...executable.args].map(psQuote).join(' ')}`].join('\n');
-      child = spawn('cmd.exe', ['/c', 'start', 'Rex Desk sign-out', 'powershell.exe', '-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { env, windowsHide: false, cwd: os.homedir(), detached: true, stdio: 'ignore' });
-    } else {
-      const shell = `echo ${shQuote(line)}; ${[executable.command, ...executable.args].map(shQuote).join(' ')}`;
-      child = process.platform === 'darwin'
-        ? spawn('osascript', ['-e', `tell application "Terminal" to do script ${JSON.stringify(shell)}`, '-e', 'tell application "Terminal" to activate'], { env, detached: true, stdio: 'ignore' })
-        : spawn('x-terminal-emulator', ['-e', 'bash', '-lc', `${shell}; exec bash`], { env, detached: true, stdio: 'ignore' });
-    }
-    child.on('error', () => {}); child.unref();
   }
   invalidate(provider) { for (const key of this.cache.keys()) if (!provider || key.startsWith(`${provider}:`)) this.cache.delete(key); }
   mcpInstalled(provider, profile = this.selected(provider)) {

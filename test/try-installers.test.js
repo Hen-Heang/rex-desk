@@ -51,7 +51,7 @@ test('a run for one system builds only that one, is refused early when it has th
 });
 
 test('each system is tried as soon as its own build is ready', () => {
-  for (const name of Object.keys(jobs).filter(name => /^(try|click)-/.test(name))) assert.deepEqual(needs(name), [name.replace(/^(try|click)-/, 'build-')]);
+  for (const name of Object.keys(jobs).filter(name => /^(try|held|click)-/.test(name))) assert.deepEqual(needs(name), [name.replace(/^(try|held|click)-/, 'build-')]);
 });
 
 test('the pictures of a click test never go out with a release', () => {

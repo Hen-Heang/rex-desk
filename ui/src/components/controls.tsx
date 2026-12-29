@@ -23,6 +23,7 @@ export const ICONS = {
   folder: line(<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />, 16, 1.8),
   warn: line(<><path d="M12 4 2.8 20h18.4z" /><path d="M12 10v4.5M12 17.3v.1" /></>, 24),
   step: line(<path d="M5 12h13M13 7l5 5-5 5" />),
+  out: line(<path d="M8 16 16 8M9.5 8H16v6.5" />, 14),
   link: line(<path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1" />),
 };
 
@@ -130,7 +131,7 @@ export function MenuButton({ label, title = label, className = '', button, rows,
 }
 
 /** A panel of its own under or over the button that opened it; on a phone it is a sheet from the bottom. The button keeps its own open state. */
-export function Pop({ from, title, close, back = null, side = null, className = '', page = '', children }: { from: RefObject<HTMLElement | null>; title: string; close: () => void; back?: (() => void) | null; side?: ReactNode; className?: string; /** Changes when the panel shows another page: the focus goes to its first control. */ page?: string; children: ReactNode }) {
+export function Pop({ from, title, close, back = null, side = null, className = '', page = '', beside = false, end = false, children }: { from: RefObject<HTMLElement | null>; title: string; close: () => void; back?: (() => void) | null; side?: ReactNode; className?: string; /** At the right of what opened it, their lower edges level. */ beside?: boolean; /** Under what opened it, their right edges level instead of the left ones. */ end?: boolean; /** Changes when the panel shows another page: the focus goes to its first control. */ page?: string; children: ReactNode }) {
   const phone = usePhone(), pop = useRef<HTMLDivElement>(null);
   useAway(true, [from, pop], close);
   useLayoutEffect(() => {
@@ -138,11 +139,12 @@ export function Pop({ from, title, close, back = null, side = null, className = 
     const place = () => {
       if (!at.isConnected) return; // The button gave way to another one: the panel stays where it is.
       const rect = at.getBoundingClientRect(), zoom = zoomOf(at), below = innerHeight - rect.bottom - 18, over = below < box.offsetHeight * zoom && rect.top > below;
-      Object.assign(box.style, { zoom: String(zoom), left: `${Math.max(12, Math.min(rect.left, innerWidth - box.offsetWidth * zoom - 12)) / zoom}px`, top: over ? '' : `${(rect.bottom + 6) / zoom}px`, bottom: over ? `${(innerHeight - rect.top + 6) / zoom}px` : '', '--room': `${Math.max(160, over ? rect.top - 18 : below) / zoom}px` });
+      if (beside) return void Object.assign(box.style, { zoom: String(zoom), left: `${(rect.right + 12) / zoom}px`, bottom: `${Math.max(12, innerHeight - rect.bottom) / zoom}px` });
+      Object.assign(box.style, { zoom: String(zoom), left: `${Math.max(12, Math.min(end ? rect.right - box.offsetWidth * zoom : rect.left, innerWidth - box.offsetWidth * zoom - 12)) / zoom}px`, top: over ? '' : `${(rect.bottom + 6) / zoom}px`, bottom: over ? `${(innerHeight - rect.top + 6) / zoom}px` : '', '--room': `${Math.max(160, over ? rect.top - 18 : below) / zoom}px` });
     };
     place(); addEventListener('resize', place); const watch = new ResizeObserver(place); watch.observe(box);
     return () => { removeEventListener('resize', place); watch.disconnect(); };
-  }, [phone, from]);
+  }, [phone, from, beside, end]);
   useLayoutEffect(() => { pop.current?.querySelector<HTMLElement>('[data-first], [aria-checked=true], button:not(.ctl), input')?.focus({ preventScroll: true }); }, [page]);
   const keys = (event: React.KeyboardEvent) => { if (event.key !== 'Escape') return; event.preventDefault(); event.stopPropagation(); if (back) back(); else { close(); from.current?.focus(); } };
   // A button that goes away or is switched off takes the focus with it: Escape still closes the panel.

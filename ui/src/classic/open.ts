@@ -4,7 +4,7 @@ import { useUi } from '../lib/ui-store';
 import type { Snapshot } from '../lib/types';
 
 // Light on purpose: the sidebar needs these at start, while the page drawing (view.tsx) loads only when a page opens.
-export const classicPages = new Set(['inbox', 'market', 'tasks', 'task', 'specialist', 'devices', 'monitor', 'worktrees', 'net', 'exp', 'playbooks', 'person', 'project', 'babysit']);
+export const classicPages = new Set(['inbox', 'market', 'tasks', 'task', 'specialist', 'devices', 'monitor', 'worktrees', 'net', 'exp', 'playbooks', 'person', 'project', 'babysit', 'ais']);
 export const nav: { open: ((type: string, id?: string) => void) | null } = { open: null };
 
 export function useClassicOpen() {
@@ -12,7 +12,7 @@ export function useClassicOpen() {
   const open = (type: string, id = '') => {
     if (type === 'main') return void go({ to: '/chat' });
     if (type === 'room-new') return void import('../components/rooms/classic').then(module => module.newRoomDialog(queryClient.getQueryData<Snapshot>(['state'])!, roomId => open('room', roomId)));
-    if (type === 'agent-new') return void import('../features/agents/actions').then(module => module.newAgent()).catch((error: Error) => useUi.getState().say(error.message, true));
+    if (type === 'agent-new') return void import('../features/agents/actions').then(module => module.newAgent(id)).catch((error: Error) => useUi.getState().say(error.message, true));
     if (type === 'run') return void go({ to: '/chat/$runId', params: { runId: id } });
     if (type === 'room' && id) return void go({ to: '/room/$roomId', params: { roomId: id } });
     if (type === 'specialist' && !id) return open('agent-new');

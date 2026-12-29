@@ -154,7 +154,7 @@ test('an account an agent is working on, or a queued turn will use, is not remov
 });
 
 test('sign out is reported only when the CLI\'s sign-out worked and its status says signed out outright (L123)', async () => {
-  const calls = [], opened = [];
+  const calls = [];
   let signedIn = true;
   const run = async (command, args, env) => {
     calls.push({ args, profile: env.CLAUDE_CONFIG_DIR || env.CODEX_HOME || '' });
@@ -162,15 +162,14 @@ test('sign out is reported only when the CLI\'s sign-out worked and its status s
     if (args.includes('status')) return args.includes('--json') ? { code: 0, stdout: JSON.stringify({ loggedIn: signedIn }), stderr: '' } : { code: signedIn ? 0 : 1, stdout: signedIn ? 'Logged in using ChatGPT' : 'Not logged in', stderr: '' };
     return { code: 0, stdout: '', stderr: '' };
   };
-  const agents = new AgentProfiles({ config: () => ({}) }, { run, found: () => true, openWindow: options => opened.push(options) });
+  const agents = new AgentProfiles({ config: () => ({}) }, { run, found: () => true });
   const work = temporary('acct-work');
   assert.deepEqual(await agents.signOut('claude', work), { signedOut: true });
   assert.ok(calls.some(call => call.args.join(' ').endsWith('auth logout') && path.resolve(call.profile) === path.resolve(work)), 'claude auth logout, on that account folder');
   signedIn = true;
   assert.deepEqual(await agents.signOut('codex', work), { signedOut: true });
   assert.ok(calls.some(call => call.args.at(-1) === 'logout' && !call.args.includes('auth')), 'codex logout');
-  assert.deepEqual(await agents.signOut('gemini', ''), { window: true });
-  assert.match(opened[0].line, /type \/logout/);
+  const asked = calls.length; assert.deepEqual(await agents.signOut('gemini', ''), { byHand: 'agy' }); assert.equal(calls.length, asked, 'only its own prompt can do it');
   await assert.rejects(agents.signOut('openrouter', ''), /remove the key/);
   const fake = respond => new AgentProfiles({ config: () => ({}) }, { run: async (command, args) => respond(args), found: () => true });
   const logoutOk = { code: 0, stdout: '', stderr: '' };
@@ -189,10 +188,9 @@ test('Gemini adds a second account in its own .gemini folder, and the rows say R
   const agents = new AgentProfiles({ config: () => ({}) }, { roots: { home: temporary('acct-gem') } });
   const added = agents.addProfile('gemini', 'work');
   assert.ok(existsSync(path.join(added.profile, '.gemini')));
-  const chat = readFileSync(new URL('../ui/src/components/accounts.tsx', import.meta.url), 'utf8');
-  assert.doesNotMatch(chat, /acct-one muted/);
-  assert.match(chat, /signed \? <button type="button" className="or-link" onClick=\{event => \{ event\.preventDefault\(\); signOut\(item\.profile\); \}\}>/);
-  assert.match(chat, /item\.removable \? <button type="button" className="or-link bad" onClick=\{event => \{ event\.preventDefault\(\); remove\(item\.profile\); \}\}>/);
+  const read = name => readFileSync(new URL(`../ui/src/features/ais/${name}`, import.meta.url), 'utf8'), chat = read('acts.ts'), card = read('detail.tsx');
+  assert.match(card, /here \? <button type="button" className="ctl text" onClick=\{\(\) => desk\.signOut\(seat\)\}>/);
+  assert.match(card, /item\.removable \? <button type="button" className="ctl text" onClick=\{\(\) => desk\.remove\(seat\)\}>/);
   assert.match(chat, /Nothing on this computer is deleted: its folder, with its chats and sign-in, stays at \$\{profile\}\./);
   assert.match(chat, /signed \? t`To sign it out, press Sign out first\.`/);
   assert.match(chat, /Removed from Rex Desk only\. Nothing was deleted: its folder, with its chats and sign-in, stays at \$\{done\.folder \|\| profile\}\. To sign out now, add this account again, then choose Sign out\./);

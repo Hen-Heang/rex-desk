@@ -25,8 +25,14 @@ import { AgentId, Bubble, PinChat, RowView, toRows } from './items';
 import { useChatOptions, type OptionRun } from './options';
 import { PinFloat, pinChatKey } from './pins';
 import { SetupChecklist, showSetup } from './setup';
+import { FirstJobs, HabitOffer } from '../../features/welcome/starters';
+import { AgentHabit } from '../../features/new-agent/habit';
+import { showWeek } from '../../features/welcome/week';
+import { beginFirstJob } from '../../features/welcome/first-job';
 import { PhoneCard } from '../webpush';
-import { ClassicSide, useSideTab } from '../../classic/side';
+import { ChatSide } from '../../side/side';
+import { useSideTab } from '../../classic/side-tab';
+import { WhatItDoes } from '../../classic/side-activity';
 import { Terminal } from './activity';
 import { CloneStrip, cloneInfo } from './clones';
 import { BabysitPill, openBabysit, turnOff, useBabysit } from './babysit';
@@ -157,7 +163,7 @@ function Chat({ snap, run }: { snap: Snapshot; run: Run }) {
 
 ${t('The agent starts fresh and keeps a summary. Messages stay on screen.')}`, t('Clear'), t('Cleared. Your next message starts a fresh session.')) },
     ...(agent && agent.kind !== 'main' ? [{ name: 'loop', hint: t('Check its own tasks now and start on one'), run: async () => { await api(`/specialists/${agent.id}/loop`, { method: 'POST', data: {} }); say(t('Checking its tasks now.')); await refresh(); } }] : []),
-    ...(run.main ? [{ name: 'setup', hint: t('Show the setup checklist'), run: () => showSetup() }] : []),
+    ...(run.main ? [setupCommand(snap)] : []),
     ...[cloneSlash(snap, { type: 'run', id: run.id }, () => {})].filter(item => item !== null),
     { name: 'voice', hint: t('Voice engine and language'), run: () => openVoiceSettings() },
     { name: 'sync', hint: t('Get the newest tasks from your task app'), run: async () => { say(t('Syncing issues…')); await api('/sync', { method: 'POST', data: {} }); say(t('Issues synced.')); await refresh(); } },
@@ -220,9 +226,9 @@ ${t('The agent starts fresh and keeps a summary. Messages stay on screen.')}`, t
   const avatar = clone ? <span className="ch-clone">{face}<span className="ch-shadow" title={clone.parent ? t`Clone of ${clone.parent.name}` : t`Clone`} aria-label={clone.parent ? t`Clone of ${clone.parent.name}` : t`Clone`} /></span> : face;
   const headEl = <ChatHead title={title} avatar={avatar} badge={doing ? badgeOf(doing) : ''} badgeText={doing ? nowText(doing) : ''} sub={sub} plan={planOf(headTask, book)} trail={trail}
     working={stopping} onStop={() => void stop()} onProfile={run.main ? () => openProfile('main') : agent && !agent.remote ? () => openProfile(agent.id) : undefined} menu={menu}
-    pill={sitter ? <BabysitPill sitter={sitter} /> : null} app={inAppOf(run)} />;
+    pill={<>{sitter ? <BabysitPill sitter={sitter} /> : null}{agent && !sideOn ? <WhatItDoes face={face} asks={run.state === 'waiting' || pending.length > 0} /> : null}</>} app={inAppOf(run)} />;
   const ring = <ContextRing run={run} working={working} />;
-  const banner = run.main ? <><SetupChecklist onAsk={text => void send(text, [])} onSettings={() => void go({ to: '/$section', params: { section: 'settings' } })} onAction={action => void go(action === 'new-room' ? { to: '/$section', params: { section: 'rooms' } } : { to: '/$section', params: { section: 'settings' } })} /><PhoneCard /></> : null;
+  const banner = run.main ? <>{snap.welcome ? null : <SetupChecklist onAsk={text => void send(text, [])} onSettings={() => void go({ to: '/$section', params: { section: 'settings' } })} onAction={action => void go(action === 'new-room' ? { to: '/$section', params: { section: 'rooms' } } : { to: '/$section', params: { section: 'settings' } })} />}<PhoneCard /></> : null;
   const typingName = provider(run.provider);
   // Rows are memoized: stable handlers keep a streamed word from redrawing (and re-reading the markdown of) every row.
   const latest = useRef({ unsend, sideOn }); latest.current = { unsend, sideOn };
@@ -235,14 +241,14 @@ ${t('The agent starts fresh and keeps a summary. Messages stay on screen.')}`, t
     <PinChat.Provider value={pinChat}><AgentId.Provider value={agent?.id}>
       <Stage feature="chat" title={title} float head={headEl} banner={banner} feedRef={scroller} onScroll={onScroll}
         composer={<Composer chatKey={run.id} placeholder={placeholder} working={live} commands={commands} onSend={(text, files) => send(text, files)} onStop={() => void stop()} options={options} run={run as OptionRun} ring={ring} />}
-        side={agent ? <ClassicSide key={snap.kept ? 'kept' : 'desk'} snap={snap} run={run} agent={run.main ? { ...agent, name: agent.name || t('Rex Agent'), main: true, status: { ...agent.status, label: agent.status?.label || stateLabel(run) } } : agent} events={events} shells={shells} close={() => { if (usePanes.getState().side) togglePane('side'); }} /> : shells.length ? <Terminal entries={shells} onClose={() => togglePane('side')} /> : null}
-        sideClass={agent ? 'info' : ''}
+        side={agent ? <ChatSide key={snap.kept ? 'kept' : 'desk'} snap={snap} run={run} agent={run.main ? { ...agent, name: agent.name || t('Rex Agent'), main: true, status: { ...agent.status, label: agent.status?.label || stateLabel(run) } } : agent} events={events} shells={shells} task={headTask} plan={planOf(headTask, book)} close={() => { if (usePanes.getState().side) togglePane('side'); }} /> : shells.length ? <Terminal entries={shells} onClose={() => togglePane('side')} /> : null}
+        sideClass={agent ? 'info wk' : ''}
         toEnd={<button type="button" className="to-end" id="to-end" hidden={atEnd} onClick={toEnd} aria-label={t('Go to the newest messages')}><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 5v14M5 12l7 7 7-7" /></svg><span className="to-end-new">{t('New messages')}</span></button>}>
         <div ref={content} className="feed-flow" aria-busy={loading}>
           <span className="md-in" onClick={event => { const open = (event.target as Element).closest<HTMLElement>('[data-open]'); if (!open) return; event.preventDefault(); const clone = snap.specialists?.find(item => item.id === open.dataset.id); if (open.dataset.open === 'specialist' && clone?.runId) void go({ to: '/chat/$runId', params: { runId: clone.runId } }); else nav.open?.(open.dataset.open || '', open.dataset.id || ''); }}><CloneStrip snap={snap} run={run} /></span>
           {older ? <div ref={olderMark} className="load-earlier"><button type="button" className="btn small quiet" onClick={() => void near.run()}>{near.busy ? t('Loading…') : t('Load earlier messages')}</button></div> : null}
           {loading ? <LiveWait plan={planOf(headTask, book)} doing={live && activity?.verb ? nowText(activity) : ''} idle={doing ? nowText(doing) : ''} parentId={clone?.parent?.id} cloneId={clone ? agent?.id : undefined} /> : messages.isError && quietError(messages.error) ? <Waiting error={messages.error} retry={() => void messages.refetch({ cancelRefetch: false })} /> : messages.isError && !events.length ? <ErrorView error={messages.error} reset={() => void messages.refetch()} />
-            : !rows.length && !waiting.length ? <div className="empty"><h2>{title}</h2><p>{t('Nothing recorded yet.')}</p></div> : null}
+            : !rows.length && !waiting.length && !live && run.state !== 'queued' ? <div className="empty"><h2>{title}</h2><p>{t('Nothing recorded yet.')}</p></div> : null}
           {rows.map(row => <RowView key={row.key} row={row} agentName={typingName} live={live} provider={run.provider} onUnsend={rowUnsend} onSteps={rowSteps} onShowEarlier={rowEarlier} onTerm={rowTerm} onSignIn={rowSignIn} />)}
           {hasEarlier && !rows.some(row => row.kind === 'item' && row.item.role === 'cleared') ? <div className="cleared"><span /><button type="button" className="btn small quiet" onClick={() => setShowEarlier(true)}>{t('Show earlier messages')}</button></div> : null}
           {waiting.map(item => {
@@ -253,6 +259,7 @@ ${t('The agent starts fresh and keeps a summary. Messages stay on screen.')}`, t
             return <div key={item.at} className={`msg mine sending${local && old ? ' stuck' : ''}`}><div className="avatar" /><div className="bubble"><div className="md"><span className="md-in" dangerouslySetInnerHTML={{ __html: markdown(words(item.text)) }} /></div><div className="send-state">{local && old ? null : <span className="spin" aria-hidden="true" />}{state}</div></div></div>;
           })}
           {pending.map(item => <div key={item.id} className="msg qfloat"><div className="avatar">{initialsOf(typingName)}</div><DecisionCard item={item} runTitle={((snap.tasks || []).find(task => task.id === (run as any).taskId) as any)?.titleEn as string || run.title || (run as any).branch || t`Run ${String(run.id).slice(0, 8)}`} note={item === pending.find(other => other.babysit?.learn) ? t('Your answers here become rules, so I can answer your agents the way you would.') : ''} onDone={() => void refresh()} /></div>)}
+          {live || liveText || loading || waiting.length || pending.length ? null : run.main ? <HabitOffer /> : agent ? <AgentHabit agent={agent} events={events} /> : null}
           <SplitCard run={run} />
           {liveText ? <Bubble name={typingName} html={markdown(liveText)} /> : live && !loading && !messages.isError ? <div className="msg" aria-live="polite" aria-label={t`${typingName} is typing`}><div className="avatar">{initialsOf(typingName)}</div><div className="bubble typing"><span className="dots"><i /><i /><i /></span><span className="cap">{run.state === 'starting' ? t('Preparing…') : nowText((run as any).activity?.verb ? (run as any).activity : { verb: 'Thinking' })}</span></div></div>
             : !loading && ((run as any).waitingOn || run.state === 'queued') ? <div className="msg" aria-live="polite"><div className="avatar">{initialsOf(typingName)}</div><div className="bubble typing"><span className="cap">{run.state === 'queued' ? t('Queued') : nowText({ wait: (run as any).waitingOn })}</span></div></div> : null}
@@ -265,6 +272,11 @@ ${t('The agent starts fresh and keeps a summary. Messages stay on screen.')}`, t
   );
 }
 
+// /setup: the first week of somebody who was welcomed, else the old checklist.
+const setupCommand = (snap: Snapshot): Command => snap.welcome
+  ? { name: 'setup', hint: t('Show your first week'), run: () => showWeek() }
+  : { name: 'setup', hint: t('Show the setup checklist'), run: () => showSetup() };
+
 // No main chat yet: say what Rex Agent does and let the first message start it.
 function Welcome({ snap }: { snap: Snapshot }) {
   const client = useQueryClient();
@@ -272,14 +284,17 @@ function Welcome({ snap }: { snap: Snapshot }) {
   const say = useUi(state => state.say);
   const start = async (text: string, files: string[]) => {
     if (options.localNeedsSetup) { say(t('Open Settings, Local AI, and press Set up: it installs Ollama and a starter model.'), true); return false; }
-    await api('/main', { method: 'POST', data: { prompt: `${text || t('See the attached files.')}${attachmentText(files)}`, ...options.payload() } });
+    const prompt = `${text || t('See the attached files.')}${attachmentText(files)}`;
+    // The first thing a new person asks for is their first job.
+    if (snap.welcome?.began && !snap.welcome.started && !snap.welcome.list.job) await beginFirstJob({ ...options.payload(), say: prompt });
+    else await api('/main', { method: 'POST', data: { prompt, ...options.payload() } });
     options.sent();
     await client.invalidateQueries({ queryKey: ['state'] });
     return true;
   };
   // The first chat has the same slash menu as any chat, minus what needs a chat to exist.
   const commands: Command[] = [
-    { name: 'setup', hint: t('Show the setup checklist'), run: () => showSetup() },
+    setupCommand(snap),
     { name: 'voice', hint: t('Voice engine and language'), run: () => openVoiceSettings() },
     { name: 'sync', hint: t('Get the newest tasks from your task app'), run: async () => { say(t('Syncing issues…')); await api('/sync', { method: 'POST', data: {} }); say(t('Issues synced.')); await client.invalidateQueries({ queryKey: ['state'] }); } },
   ];
@@ -287,7 +302,7 @@ function Welcome({ snap }: { snap: Snapshot }) {
     <>
       <Stage feature="chat" title={t('Rex')} meta={t('Rex Agent')} start composer={<span className="md-in"><Composer chatKey="main" placeholder={t('Message, / for commands, hold Space to talk')} working={false} commands={commands} onSend={start} onStop={() => {}} options={options} /></span>}>
         <div className="welcome"><RexCore size="xl" agents={(snap.specialists || []).filter(agent => agent.kind !== 'main').length} /><h2>{t('Hi, I am Rex')}</h2><p>{t('Tell me what you work on and I set everything up for you. Pick a start, or just type.')}</p>
-          <div className="starters">{STARTERS.map(item => <Starter key={item.label} item={item} go={text => void start(text, [])} />)}</div></div>
+          {snap.welcome ? <FirstJobs go={text => void start(text, [])} picked={options.payload} /> : <div className="starters">{STARTERS.map(item => <Starter key={item.label} item={item} go={text => void start(text, [])} />)}</div>}</div>
       </Stage>
       <Viewer />
     </>

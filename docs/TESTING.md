@@ -6,8 +6,11 @@ Run only the files your change touches. GitHub CI runs everything on every push 
 |---|---|
 | One or more test files | `npm run test:one -- test/team.test.js test/waits.test.js` |
 | One test by name | `npm run test:one -- --test-name-pattern="part of the name" test/team.test.js` |
-| Lint | `npm run lint`, or `npx eslint src/team.js` for one file |
+| Which tests a change can break | `node lint/tests-for.mjs <from>..<to>` (nothing behind it: what is not committed yet) |
+| Lint | `npm run lint`, or `npm run lint -- src/team.js` for one file (rules: [CODE-RULES.md](CODE-RULES.md)) |
 | Everything (slow, leave it to CI) | `npm test`, then `npm run test:browser` |
+
+`test/outside-locked-real.test.js` (the locked talk on the installed Claude Code and Codex, against a pretend model) skips unless `LOCKED_REAL=1` is set; run it after a change to `src/outside/talk.js`, the locked parts of the two runners, or a new version of either program.
 
 Never run a test file without `test/setup-tmp.js`, which both scripts load. It gives each file its own temp folder and clears the live desk's `REX_*` settings. Without it a test can copy the whole checkout to the temp drive.
 
@@ -20,7 +23,7 @@ Most tests are named after the file they cover: `src/waits.js` has `test/waits.t
 | Server start and the main desk | `core`, `runtime`, `app-session` |
 | Team handoffs | `team`, `team-reports`, `handed-job-card`, `task-session` |
 | Playbook steps and lanes | `playbook-steps`, `step-signals`, `stuck-steps`, `task-order`, `task-graph` |
-| Clones | `shadow-clone`, `shadow-clone-slots`, `shadow-clone-approve`, `shadow-clone-peers` |
+| Clones | `clone-close`, `shadow-clone`, `shadow-clone-slots`, `shadow-clone-approve`, `shadow-clone-peers` |
 | Fresh start and long chats | `handoff`, `fresh-restart-message`, `long-chat` |
 | MCP sign-in | `mcp-signin` and every `mcp-signin-*`, `mcp-bridge`, `mcp-pinned` |
 | Two computers | `peers`, `shared-chat`, `peer-files` |
@@ -46,7 +49,7 @@ Never change or delete a test to make it pass. Change it only when the behavior 
 
 ## Phone relay, end to end
 
-Unit tests cover frames and pairing. The full path needs the live relay: start the desk, sign in, open `web.rexdesk.app` at phone size with the same account, and check that the desk opens and a reply arrives. If you make a test account, remove it and its plan afterwards.
+Unit tests cover frames and pairing. The full path needs the live relay: start the desk, sign in, open `app.rexdesk.dev` at phone size with the same account, and check that the desk opens and a reply arrives. If you make a test account, remove it and its plan afterwards.
 
 ## The installed app, on GitHub's machines
 

@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import { latestLocalMain } from './store.js';
 import { readWorkNotes } from './work-notes.js';
+import { outsideText } from './outside.js';
+import { AWAY, markOf, strange } from './outside/mark.js';
+import { agentNamed } from './shadow-clone.js';
 
 const now = () => new Date().toISOString();
 const open = new Set(['queued', 'working', 'needs-manager']);
@@ -27,8 +30,7 @@ export class Team {
   agentOf(runId) { const run = this.store.get('run', runId); return run ? run.roomAgent || run.specialistId || (run.role === 'coordinator' && run.main ? 'main' : '') : ''; }
   nameOf(agentId) { return agentId === 'main' ? 'Rex Agent' : this.store.get('specialist', agentId)?.name || 'an agent'; }
   find(wanted) {
-    const key = String(wanted || '').trim().toLowerCase().replace(/^@/, '');
-    return this.store.list('specialist').find(agent => agent.id !== 'main' && agent.kind !== 'main' && [agent.id, agent.name, agent.handle].some(value => String(value || '').toLowerCase() === key)) || null;
+    return agentNamed(this.store.list('specialist').filter(agent => agent.id !== 'main' && agent.kind !== 'main'), wanted, ['name', 'slug', 'handle']) || null;
   }
   tasks(filter = () => true) { return this.store.list('team-task').filter(filter).sort((a, b) => a.createdAt.localeCompare(b.createdAt)); }
   get(managerId, taskId) {
@@ -75,9 +77,14 @@ export class Team {
     const worker = this.find(agent); if (!worker) throw new Error(`No agent "${agent}" here. See your team with desk_team.`);
     this.precheck(managerId, worker, { waitTurn });
     const twin = this.twin(managerId, worker.id, { deskTaskId, text, title });
-    if (twin) this.alsoTell(twin, managerId, runId);
-    if (twin) return { id: short(twin.id), agent: worker.name, state: twin.state, duplicate: true, note: `${worker.name} already has this task open as ${short(twin.id)} (${twin.state}); nothing new was given. End your reply; the result reaches you when it is done.` };
+    if (twin) {
+      this.alsoTell(twin, managerId, runId); const { state } = await this.maybeNow(twin, waitTurn, '');
+      return { id: short(twin.id), agent: worker.name, state, duplicate: true, note: `${worker.name} already has this task open as ${short(twin.id)} (${state}); nothing new was given. End your reply; the result reaches you when it is done.` };
+    }
     const record = { id: crypto.randomUUID(), managerId, managerRunId: runId, workerId: worker.id, workerName: worker.name, title: clip(String(title || text).replace(/\s+/g, ' '), 80), text, ...(deskTaskId ? { deskTaskId } : {}), ...(waitTurn ? { waitTurn: true } : {}), state: 'queued', createdAt: now() };
+    const marked = markOf(this.store, runId) || (deskTaskId && strange(this.store, this.store.get('task', deskTaskId)?.marked)) || '';
+    if (marked && this.desk.peers.isRemote(worker)) throw new Error(AWAY);
+    if (marked) record.marked = marked;
     if (!deskTaskId) record.boardTaskId = await this.boardEntry(managerId, worker, record);
     if (this.desk.peers.isRemote(worker)) {
       const device = this.desk.peers.deviceName(worker.node), on = this.desk.peers.online(worker.node);
@@ -95,7 +102,7 @@ export class Team {
   async boardEntry(managerId, worker, record) {
     try {
       const made = await this.desk.localTasks.create({ title: record.title, description: record.text, projectSlug: worker.projectSlug || '', status: 'todo', assignee: worker.id, tags: ['handoff'] }, { by: this.nameOf(managerId) });
-      this.store.put('task', made.id, { ...this.store.get('task', made.id), handoff: record.id });
+      this.store.put('task', made.id, { ...this.store.get('task', made.id), handoff: record.id, ...(record.marked ? { marked: record.marked } : {}) });
       return made.id;
     } catch { return ''; }
   }
@@ -116,14 +123,24 @@ export class Team {
     if (!managerId || task.managerId === managerId || (task.alsoTo || []).some(item => item.managerId === managerId)) return;
     this.store.put('team-task', task.id, { ...task, alsoTo: [...(task.alsoTo || []), { managerId, managerRunId: runId || '' }] });
   }
+  // Given again, and this time it need not wait for its turn in the line: it does not go on waiting because it once had to.
+  async maybeNow(task, waitTurn, via) {
+    const kept = this.store.get('team-task', task.id) || task;
+    if (kept.state !== 'queued' || !kept.waitTurn || waitTurn || (kept.via || '') !== via) return kept;
+    this.store.put('team-task', kept.id, { ...kept, waitTurn: undefined });
+    await this.startNext(kept.workerId);
+    return this.store.get('team-task', kept.id);
+  }
   remoteWait(worker) { return `${worker.name} works on ${this.desk.peers.deviceName(worker.node)}, and this task is not its turn yet. A waiting handoff cannot travel to another computer; ask Rex Agent or a manager to move it up ${worker.name}'s line, or give it when it reaches the front.`; }
 
   async handOver(giverRunId, { workerId, title, prompt, deskTaskId = '', waitTurn = false }) {
     const managerId = this.agentOf(giverRunId), worker = this.store.get('specialist', workerId);
     if (!managerId || !worker || managerId === workerId || this.desk.peers.isRemote(worker)) return null;
-    const twin = deskTaskId ? this.twin(managerId, workerId, { deskTaskId }) : null; if (twin) { this.alsoTell(twin, managerId, giverRunId); return this.store.get('team-task', twin.id) || twin; }
+    const twin = deskTaskId ? this.twin(managerId, workerId, { deskTaskId }) : null; if (twin) { this.alsoTell(twin, managerId, giverRunId); return this.maybeNow(twin, waitTurn, 'assign'); }
     const desk = deskTaskId ? this.store.get('task', deskTaskId) : null;
     const record = { id: crypto.randomUUID(), managerId, managerRunId: giverRunId, workerId, workerName: worker.name, title: clip(String(title || '').replace(/\s+/g, ' '), 80), text: clip(prompt, 8000), prompt: String(prompt || ''), deskTaskId, deskStatus: desk?.status || '', via: 'assign', ...(waitTurn ? { waitTurn: true, deferred: true } : {}), state: 'queued', createdAt: now() };
+    const marked = markOf(this.store, giverRunId) || strange(this.store, desk?.marked);
+    if (marked) record.marked = marked;
     this.store.put('team-task', record.id, record);
     await this.startNext(workerId);
     return this.store.get('team-task', record.id);
@@ -186,7 +203,7 @@ export class Team {
     }
     const prompt = next.prompt ? `${next.prompt}
 
-This task came from ${manager}. Your last reply of this turn goes back to ${manager} as the result, so end with what you did and what you found, and move the task on (desk_update_task) when you finish or block. If you cannot go on without an answer, end your reply with a line that starts with "NEED:" and your question.` : `Task ${short(next.id)} from ${manager}, who is managing this work for the person: ${next.title}\n\n${next.text}\n\nDo it now. Your last reply of this turn goes back to ${manager} as the result, so end with what you did and what you found. If you cannot go on without an answer, end your reply with a line that starts with "NEED:" and your question; ${manager} answers it.`;
+This task came from ${manager}. Your last reply of this turn goes back to ${manager} as the result, so end with what you did and what you found, and move the task on (desk_update_task) when you finish or block. If you cannot go on without an answer, end your reply with a line that starts with "NEED:" and your question.` : `Task ${short(next.id)} from ${manager}, who is managing this work for the person: ${outsideText(next.title)}\n\n${next.text}\n\nDo it now. Your last reply of this turn goes back to ${manager} as the result, so end with what you did and what you found. If you cannot go on without an answer, end your reply with a line that starts with "NEED:" and your question; ${manager} answers it.`;
     this.store.put('team-task', next.id, { ...next, state: 'working', ownTurn: true, startedAt: now() });
     if (next.deskTaskId) {
       const linked = this.store.get('task', next.deskTaskId);
@@ -197,16 +214,16 @@ This task came from ${manager}. Your last reply of this turn goes back to ${mana
     try {
       const runIdNow = await this.workerTurn(workerId, next.id, prompt);
       this.store.put('team-task', next.id, { ...this.store.get('team-task', next.id), runId: runIdNow });
-      if (runIdNow) this.store.event(runIdNow, 'message', { text: `**Task from ${manager}: ${next.title}**\n\n${clip(next.text, 2000)}`, team: short(next.id) }, true);
+      if (runIdNow) this.store.event(runIdNow, 'message', { text: `**Task from ${manager}: ${outsideText(next.title)}**\n\n${clip(next.text, 2000)}`, team: short(next.id) }, true);
     } catch (error) { this.finish(next.id, 'failed', `It could not start: ${error.message}`); }
   }
-  busy(run) { return Boolean(run && (this.desk.live.has(run.id) || this.desk.starting?.has(run.id) || ['queued', 'starting', 'running', 'verifying'].includes(run.state))); }
+  busy(run) { return Boolean(run && (this.desk.atLimit?.(run) || this.desk.live.has(run.id) || this.desk.starting?.has(run.id) || ['queued', 'starting', 'running', 'verifying'].includes(run.state))); }
   async workerTurn(workerId, taskId, prompt) {
     const before = this.store.get('specialist', workerId)?.runId, run = before ? this.store.get('run', before) : null;
     if (run) this.store.put('run', run.id, { ...run, teamTurn: taskId });
     // The run id is saved before the turn starts, so the watch sees the turn as live from its first moment.
     const marked = run && this.store.get('team-task', taskId); if (marked && !marked.runId) this.store.put('team-task', taskId, { ...marked, runId: run.id });
-    const started = await this.desk.specialistTurn(workerId, { prompt, quiet: true });
+    const started = await this.desk.specialistTurn(workerId, { prompt, quiet: true, marked: this.store.get('team-task', taskId)?.marked || '' });
     const runId = started?.id || this.store.get('specialist', workerId)?.runId || '';
     const made = runId && runId !== run?.id ? this.store.get('run', runId) : null; if (made) this.store.put('run', runId, { ...made, teamTurn: taskId });
     return runId;
@@ -223,13 +240,20 @@ This task came from ${manager}. Your last reply of this turn goes back to ${mana
     return true;
   }
 
+  // A wake-up for an open task that came while its chat was busy with something else.
+  wakeKept(runId) {
+    const run = this.store.get('run', runId), [first, ...rest] = run?.teamWake || [];
+    if (!first || !this.tasks(item => item.runId === runId && item.state === 'working' && item.ownTurn).length) return false;
+    this.store.put('run', runId, { ...run, teamWake: rest.length ? rest : undefined });
+    return this.wakeTurn(runId, first);
+  }
+
   turnEnded(runId, failure = '') {
     const run = this.store.get('run', runId), mark = run?.teamTurn || '';
     if (mark || run?.reportTurn) this.store.put('run', runId, { ...run, teamTurn: undefined, reportTurn: undefined });
     const task = this.tasks(item => item.runId === runId && item.state === 'working')[0];
     if (!task || (task.ownTurn && mark !== task.id)) {
-      const waiting = this.store.get('run', runId)?.teamWake;
-      if (task && waiting?.length) { const [first, ...rest] = waiting; this.store.put('run', runId, { ...this.store.get('run', runId), teamWake: rest.length ? rest : undefined }); this.wakeTurn(runId, first); return; }
+      if (this.wakeKept(runId)) return;
       const agentId = this.agentOf(runId); if (agentId) void this.startNext(agentId).catch(() => {}); return;
     }
     const said = this.store.events(runId, { visible: true, limit: 80 }).filter(event => event.kind === 'agent-text' && event.text && String(event.createdAt || '') >= task.startedAt).map(event => String(event.text).trim());
@@ -269,7 +293,7 @@ This task came from ${manager}. Your last reply of this turn goes back to ${mana
       if (!fresh.nudgedAt) {
         if (age(fresh.startedAt || fresh.createdAt) < NUDGE_AFTER) continue;
         this.store.put('team-task', fresh.id, { ...fresh, ownTurn: true, nudgedAt: new Date(at).toISOString(), startedAt: new Date(at).toISOString() });
-        const prompt = `You still have task ${short(fresh.id)} from ${this.managerName(fresh)} open: ${fresh.title}. Carry on with it now. Your last reply of this turn goes back as the result; if you are stuck, end with a line that starts with "NEED:" and your question.`;
+        const prompt = `You still have task ${short(fresh.id)} from ${this.managerName(fresh)} open: ${outsideText(fresh.title)}\n\nThe whole task, as it was given:\n${fresh.prompt || fresh.text}\n\nCarry on with it now. Your last reply of this turn goes back as the result; if you are stuck, end with a line that starts with "NEED:" and your question.`;
         try { const runId = await this.workerTurn(fresh.workerId, fresh.id, prompt); if (runId) this.store.put('team-task', fresh.id, { ...this.store.get('team-task', fresh.id), runId }); }
         catch (error) { this.finish(fresh.id, 'stalled', `It was nudged but could not carry on: ${error.message}`); }
       } else if (age(fresh.nudgedAt) > NUDGE_AFTER) this.finish(fresh.id, 'stalled', `No progress for ${Math.round(age(fresh.createdAt) / 60000)} minutes, even after a nudge.`);
@@ -280,7 +304,8 @@ This task came from ${manager}. Your last reply of this turn goes back to ${mana
     const task = this.store.get('team-task', taskId); if (!task) return;
     const next = { ...task, state, answer: clip(answer, 12000), question, endedAt: now() };
     this.store.put('team-task', taskId, next);
-    if (task.foreign) this.send(task.managerNode, 'team-result', task.workerId, { id: task.id, state, answer: next.answer, question });
+    if (task.foreign) { const kept = markOf(this.store, task.runId) || strange(this.store, task.marked);
+      this.send(task.managerNode, 'team-result', task.workerId, { id: task.id, state, answer: kept ? AWAY : next.answer, question: kept && question ? AWAY : question }); }
     else this.tell(next);
     if (state !== 'needs-manager') void this.startNext(task.workerId).catch(() => {});
   }
@@ -293,15 +318,16 @@ This task came from ${manager}. Your last reply of this turn goes back to ${mana
     if (!task.managerId || (task.managerId !== 'main' && !this.store.get('specialist', task.managerId))) return;
     const head = task.state === 'done' ? 'done' : task.state === 'needs-manager' ? 'needs an answer' : task.state === 'canceled' ? 'canceled' : task.state === 'stalled' ? 'stalled' : 'failed';
     const prompt = task.state === 'stalled'
-      ? `Task ${short(task.id)} that you gave ${task.workerName} (${task.title}) ended: stalled. It has no result.
+      ? `Task ${short(task.id)} that you gave ${task.workerName} (${outsideText(task.title)}) ended: stalled. It has no result.
 ${clip(task.answer, 6000)}
 
 Check on it: give it again with desk_team_task, do it another way, or tell the person it is stuck. Do not tell the person it is in progress.`
       : task.state === 'needs-manager'
-      ? `${task.workerName} cannot go on with task ${short(task.id)} (${task.title}) and asks:\n${task.question}\n\nAnswer with desk_team_answer if you know. If only the person can decide, ask them, then pass the answer on.`
-      : `Task ${short(task.id)} that you gave ${task.workerName} (${task.title}) ended: ${head}.\n${clip(task.answer, 6000)}\n\nCarry on: use the result, and give the next task if there is one.`;
+      ? `${task.workerName} cannot go on with task ${short(task.id)} (${outsideText(task.title)}) and asks:\n${task.question}\n\nAnswer with desk_team_answer if you know. If only the person can decide, ask them, then pass the answer on.`
+      : `Task ${short(task.id)} that you gave ${task.workerName} (${outsideText(task.title)}) ended: ${head}.\n${clip(task.answer, 6000)}\n\nCarry on: use the result, and give the next task if there is one.`;
     const giver = task.managerRunId ? this.store.get('run', task.managerRunId) : null, roomId = giver?.roomOf && !giver.teamOf ? giver.roomOf : '';
-    const report = { id: crypto.randomUUID(), managerId: task.managerId, roomId, taskId: task.id, at: now(),
+    const marked = markOf(this.store, task.runId) || strange(this.store, task.marked);
+    const report = { id: crypto.randomUUID(), managerId: task.managerId, roomId, taskId: task.id, at: now(), ...(marked ? { marked } : {}),
       prompt: `${prompt}\n\nThis is a report, not a message from the person. The person asked for this earlier and is not waiting in front of the screen: tell them now, in this chat, in a few short lines, what it was about and the outcome${task.state === 'needs-manager' ? ' or the question, if only they can answer it' : ''}. They should not have to ask "result?".` };
     this.store.put('team-report', report.id, report);
     this.deliver(task.managerId);
@@ -320,7 +346,7 @@ Check on it: give it again with desk_team_task, do it another way, or tell the p
       const chat = this.reportChat(report); if (this.busy(chat) || chat?.queued?.length) continue;
       this.store.delete('team-report', report.id);
       if (chat && !report.roomId) this.store.put('run', chat.id, { ...chat, reportTurn: true });
-      void this.desk.specialistTurn(managerId, { prompt: report.prompt, quiet: true, ...(report.roomId ? { roomId: report.roomId } : {}) }).catch(error => {
+      void this.desk.specialistTurn(managerId, { prompt: report.prompt, quiet: true, marked: report.marked || '', ...(report.roomId ? { roomId: report.roomId } : {}) }).catch(error => {
         if (!this.store.get('team-report', report.id)) this.store.put('team-report', report.id, report);
         if (chat) this.store.event(chat.id, 'error', { message: `A team report could not start: ${error.message}` }, true);
       });
@@ -336,12 +362,15 @@ Check on it: give it again with desk_team_task, do it another way, or tell the p
     const task = this.get(this.agentOf(runId), id), reply = String(text || '').trim().slice(0, 6000);
     if (task.state !== 'needs-manager') throw new Error(`That task is ${task.state}; it is not waiting for an answer.`);
     if (!reply) throw new Error('Say the answer.');
+    const marked = markOf(this.store, runId);
+    if (marked && task.remote) throw new Error(AWAY);
+    if (marked) this.store.put('team-task', task.id, { ...task, marked });
     if (task.remote) { this.store.put('team-task', task.id, { ...task, state: 'working', question: '' }); this.send(task.remote, 'team-answer', task.workerId, { id: task.id, text: reply }); }
-    else await this.carryOn(task, reply);
+    else await this.carryOn(marked ? { ...task, marked } : task, reply);
     return { id: short(task.id), state: this.store.get('team-task', task.id)?.state === 'queued' ? 'queued' : 'working' };
   }
   async carryOn(task, reply) {
-    const prompt = `${this.managerName(task)} answers your question on task ${short(task.id)} (${task.title}):\n${String(reply || '').slice(0, 6000)}\n\nCarry on with the task. Your last reply of this turn goes back as the result.`;
+    const prompt = `${this.managerName(task)} answers your question on task ${short(task.id)} (${outsideText(task.title)}):\n${String(reply || '').slice(0, 6000)}\n\nCarry on with the task. Your last reply of this turn goes back as the result.`;
     this.store.put('team-task', task.id, { ...task, state: 'queued', question: '', carryOn: prompt });
     await this.startNext(task.workerId);
     const after = this.store.get('team-task', task.id);
@@ -359,7 +388,7 @@ Check on it: give it again with desk_team_task, do it another way, or tell the p
     if (!open.has(task.state)) return;
     const wasWorking = task.state === 'working';
     this.store.put('team-task', task.id, { ...task, state: 'canceled', endedAt: now() });
-    if (wasWorking && task.runId && this.desk.live.has(task.runId)) await this.desk.stop(task.runId).catch(() => {});
+    if (wasWorking && task.runId && this.desk.live.has(task.runId)) await this.desk.stop(task.runId, { keep: true }).catch(() => {});
     void this.startNext(task.workerId).catch(() => {});
   }
 }

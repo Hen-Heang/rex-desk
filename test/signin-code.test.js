@@ -41,13 +41,14 @@ if (mode === 'picky') {
 `;
 const folder = mkdtempSync(path.join(os.tmpdir(), 'rex-desk-signin-code-')), script = path.join(folder, 'stand-in.cjs');
 writeFileSync(script, STAND_IN);
-const until = async (check, ms = 20000) => { const end = Date.now() + ms; while (Date.now() < end) { if (check()) return true; await new Promise(resolve => setTimeout(resolve, 100)); } return false; };
+// The first hidden window takes long on a busy test machine (over 20 seconds, 12-27), so the wait is long; it ends the moment the check is true.
+const until = async (check, ms = 60000) => { const end = Date.now() + ms; while (Date.now() < end) { if (check()) return true; await new Promise(resolve => setTimeout(resolve, 100)); } return false; };
 const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 function start(agents, mode, extra = {}) {
   return agents.loginHidden({ provider: 'claude', profile: '', executable: { command: process.execPath, args: [script] }, found: true, install: '', name: 'Claude', env: { ...process.env, STAND_IN_MODE: mode, ...extra }, args: ['auth', 'login'] });
 }
 
-test('a new user pastes the code the browser page shows, through the real hidden sign-in, and is signed in', { timeout: 60000 }, async () => {
+test('a new user pastes the code the browser page shows, through the real hidden sign-in, and is signed in', { timeout: 240000 }, async () => {
   const store = new Store(mkdtempSync(path.join(folder, 'data-'))), agents = new AgentProfiles(store);
   try {
     assert.equal(start(agents, 'code').started, true);
@@ -60,7 +61,7 @@ test('a new user pastes the code the browser page shows, through the real hidden
   } finally { store.close(); }
 });
 
-test('a wrong or old code gets a plain message and Start again works', { timeout: 60000 }, async () => {
+test('a wrong or old code gets a plain message and Start again works', { timeout: 240000 }, async () => {
   const store = new Store(mkdtempSync(path.join(folder, 'data-'))), agents = new AgentProfiles(store);
   try {
     start(agents, 'code');
@@ -77,7 +78,7 @@ test('a wrong or old code gets a plain message and Start again works', { timeout
   } finally { store.close(); }
 });
 
-test('part of the code, a web address or a short code: the field comes back for the same running sign-in, and the whole code signs in', { timeout: 60000 }, async () => {
+test('part of the code, a web address or a short code: the field comes back for the same running sign-in, and the whole code signs in', { timeout: 240000 }, async () => {
   const store = new Store(mkdtempSync(path.join(folder, 'data-'))), agents = new AgentProfiles(store);
   const backWith = text => until(() => { const job = agents.loginJob('claude'); return job.state === 'signing-in' && !job.codeSent && job.codeProblem === text; });
   try {
@@ -97,7 +98,7 @@ test('part of the code, a web address or a short code: the field comes back for 
   } finally { store.close(); }
 });
 
-test('Cancel stops the whole sign-in, with every program it started', { timeout: 60000 }, async () => {
+test('Cancel stops the whole sign-in, with every program it started', { timeout: 240000 }, async () => {
   const store = new Store(mkdtempSync(path.join(folder, 'data-'))), agents = new AgentProfiles(store), pids = path.join(folder, `pids-${Date.now()}.json`);
   try {
     start(agents, 'hang', { STAND_IN_PIDS: pids });
@@ -143,24 +144,22 @@ test('a code turned down while the sign-in still runs, a sign-in that comes back
   } finally { store.close(); }
 });
 
-test('the first-run screen sends the code, cancels on the server, and looks at the accounts anew when an AI is picked', () => {
+test('the welcome sends the code, cancels on the server, and looks at the accounts anew when an AI is picked', () => {
   const read = file => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
   const screen = uiSource('chat-firstrun.js'), server = read('src/server.js'), km = JSON.parse(read('public/i18n/km.json'));
-  assert.match(screen, /<form className="fr-code" onSubmit=\{send\}>/);
-  assert.match(screen, /api<any>\('\/agents\/login\/code', \{ method: 'POST', data: \{ provider: fr\.ai, code \} \}\)/);
-  assert.match(screen, /api\('\/agents\/login\/cancel', \{ method: 'POST', data: \{ provider: fr\.ai \} \}\)/);
-  assert.match(screen, /const back = \(\) => \{ cancel\(fr\);/);
-  assert.match(screen, /const stop = \(\) => \{ cancel\(fr\);/);
-  assert.match(screen, /await loadTourAi\(s\)\.catch\(\(\) => \{\}\); if \(!c\.alive\(\) \|\| fr\.token !== token\) return;/, 'a pick looks again, and Back or Cancel during the look wins');
-  assert.match(screen, /catch \(error\) \{ fr\.job = \{ \.\.\.fr\.job, codeSent: false, sendError: \(error as Error\)\.message \}; \}/, 'a failed Send keeps the running sign-in and shows the field with why');
-  assert.match(screen, /if \(fr\.ai && fr\.job && !fr\.job\.checking\) void api\('\/agents\/login\/cancel'/, 'Back and Cancel always stop the sign-in on the server');
-  assert.match(screen, /sendError: job\.codeSent \|\| job\.state !== 'signing-in' \? '' : fr\.job\.sendError/, 'the next look draws the server answer after a Send');
+  assert.match(screen, /api<Job>\('\/agents\/login\/code', \{ method: 'POST', data: \{ provider: now\.current\.ai, code \} \}\)/);
+  assert.match(screen, /api\('\/agents\/login\/cancel', \{ method: 'POST', data: \{ provider: id \} \}\)/);
+  assert.match(screen, /if \(ai !== id\) cancel\(\);\r?\n {4}const mine = \+\+turn\.current;/, 'another AI stops the sign-in of the one before');
+  assert.match(screen, /put\(id, \{ state: 'checking' \}\);\r?\n {4}await load\(\); if \(!still\(mine\)\) return;/, 'a pick looks again, and Back or another pick during the look wins');
+  assert.match(screen, /catch \(error\) \{ if \(still\(mine\)\) merge\(\{ codeSent: false, sendError: \(error as Error\)\.message \}\); \}/, 'a failed Send keeps the running sign-in and shows the field with why');
+  assert.match(screen, /if \(ai && SIGN_INS\.includes\(ai\) && job && !\['checking', 'saving', 'ok', 'failed'\]\.includes\(job\.state\)\) stopSignIn\(ai\);/, 'Back always stops a sign-in that runs on the server');
+  assert.match(screen, /sendError: job\.codeSent \|\| job\.state !== 'signing-in' \? '' : now\.current\.job\?\.sendError/, 'the next look draws the server answer after a Send');
   assert.match(screen, /input\.value\.replace\(\/\[\\t\\r\\n\]\+\/g, ''\)\.trim\(\)/, 'a tab or line break from the paste goes');
   assert.match(server, /\/api\/agents\/login\/code/); assert.match(server, /\/api\/agents\/login\/cancel/);
   for (const text of ['Paste the code here', 'If the browser page shows a code, copy it and paste it here.', 'The code may be wrong or too old. Start again to get a new code.', 'That code did not work', 'Checking the code…', 'Start again', 'Checking this computer…', 'Paste the code again', 'That was only part of the code. Copy the whole code the browser page shows, including the # in the middle, and paste it again.', 'That is not the sign-in code. Copy the whole code the last browser page shows and paste it here.', 'Nothing came back yet. If the browser page still shows a code, paste the whole code again.']) assert.ok(km[text], text);
 });
 
-test('a pasted local address is never sent: the field comes back at once for the same running sign-in', { timeout: 60000 }, async () => {
+test('a pasted local address is never sent: the field comes back at once for the same running sign-in', { timeout: 240000 }, async () => {
   const store = new Store(mkdtempSync(path.join(folder, 'data-'))), agents = new AgentProfiles(store);
   try {
     start(agents, 'code');
@@ -177,15 +176,14 @@ test('a pasted local address is never sent: the field comes back at once for the
   } finally { store.close(); }
 });
 
-test('after a reload the first-run screen finds the running sign-in and goes back to its waiting screen, never starting one', () => {
+test('after a reload the welcome finds the running sign-in and opens its row again, never starting one', () => {
   const read = file => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
-  const screen = uiSource('chat-firstrun.js'), tour = uiSource('chat-tour.js'), km = JSON.parse(read('public/i18n/km.json'));
-  const resume = screen.slice(screen.indexOf('export async function firstRunResume'), screen.indexOf('function CodeBox('));
-  assert.match(resume, /api\(`\/agents\/login\?provider=\$\{item\.id\}`\)/, 'asks the server with GET');
+  const screen = uiSource('chat-firstrun.js'), km = JSON.parse(read('public/i18n/km.json'));
+  const resume = screen.slice(screen.indexOf('// A sign-in or a download left running'), screen.indexOf('type Ai = '));
+  assert.match(resume, /api\(`\/agents\/login\?provider=\$\{id\}`\)/, 'asks the server with GET');
   assert.match(resume, /\['installing', 'signing-in'\]\.includes\(job\.state\)/, 'only a sign-in still waiting');
-  assert.match(resume, /step: 'signin'/); assert.match(resume, /await follow\(c, true\)/, 'it follows the hidden sign-in');
+  assert.match(resume, /put\(SIGN_INS\[at\]!, jobs\[at\]\); void follow\(SIGN_INS\[at\]!, mine, true\)/, 'its row opens and it follows the hidden sign-in');
   assert.doesNotMatch(resume, /method: 'POST'/, 'never starts or sends anything');
-  assert.match(tour, /if \(firstRun\) void firstRunResume\(/); assert.match(tour, /s\.step = STEPS\.indexOf\('connect'\)/);
   assert.match(screen, /If the page says Too soon, wait a few seconds and press Authorize again\./);
   assert.ok(km['If the page says Too soon, wait a few seconds and press Authorize again.']);
 });

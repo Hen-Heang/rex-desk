@@ -11,7 +11,10 @@ import { spokenText, type MemoryCheckItem } from '../../lib/chat';
 import type { Interaction, Snapshot } from '../../lib/task-types';
 import { Composer, leftIn, putBack, seedFiles, type BoxHandle } from '../chat/composer';
 import { DecisionCard } from '../chat/decision';
+import { answerComputer, answerPhone, digits, phoneLine } from '../../lib/phones';
+import { dayTime, inWords, near, signing } from '../../lib/signing';
 import { useDesk } from './bits';
+import { OutsideQuestion, WaitsThereCard } from './desk-outside';
 import { PicturesPaper } from './desk-pictures';
 import { CommandPaper, NoteEditor, Sheet, useDeskLine, type SheetProps, type Tile } from './desk-sheet';
 
@@ -243,10 +246,29 @@ export function FrontAsk({ snap, entry, profile, onDone }: AskProps & { onDone?:
   const sheet = { entry, profile, text: entry.text };
   const call = (method: string, path: string, data?: unknown) => async () => { try { await api(path, { method, data }); await refresh(); return true; } catch (error) { say((error as Error).message, true); return false; } };
   if (entry.phone) {
-    const { id, code: raw } = entry.phone, code = String(raw || '');
-    return <Sheet {...sheet} more={t('Approve only if the phone shows this same code.')} paper={<div className="yd-paper yd-code" aria-label={t('Code')}>{code.slice(0, 3)} {code.slice(3)}</div>}
-      tiles={[{ key: 'yes', yes: true, label: t('Approve'), note: t('The code is the same'), press: from => desk.answer({ from, said: t('Yes'), now: true, send: call('POST', '/phone-relay', { action: 'approve', device: id, code }) }) },
-        { key: 'no', label: t('Deny'), note: t('This phone stays out'), press: from => desk.answer({ from, said: t('No'), now: true, send: call('POST', '/phone-relay', { action: 'deny', device: id }) }) }]} />;
+    const { phone } = entry, send = (yes: boolean) => async () => { try { await answerPhone(phone, yes); await refresh(); return true; } catch (error) { say((error as Error).message, true); void refresh(); return false; } };
+    return <Sheet {...sheet} text={t('Let this phone in?')} more={<><p className="yd-code">{digits(phone.code)}</p>{t('Is it in your hand and shows this same number?')}<br />{phoneLine(phone)}{phone.known ? <><br />{t('Then it can also answer other AIs for you.')}</> : null}</>}
+      tiles={[{ key: 'yes', hand: true, label: t('Let it in'), note: t('It shows the same number'), press: from => desk.answer({ from, said: t('Let it in'), now: true, send: send(true) }) },
+        { key: 'no', label: t('Not my phone'), note: t('It is signed out'), press: from => desk.answer({ from, said: t('Not my phone'), now: true, send: send(false) }) }]} />;
+  }
+  if (entry.signin) {
+    const { id, number, name, place } = entry.signin;
+    const send = (yes: boolean) => async () => { try { await signing('answer', { id, yes, number }); await refresh(); return true; } catch (error) { say(inWords(error, { not_found: t('That question is over. Look at the number on the other device again.') }), true); await signing('look').catch(() => {}); void refresh(); return false; } };
+    return <Sheet {...sheet} more={<><p className="yd-code">{number}</p>{t('Is it in front of you and shows this same number?')}<br />{phoneLine({ name, place, createdAt: entry.at })}</>}
+      tiles={[{ key: 'yes', hand: true, label: t('Let it in'), note: t('It shows the same number'), press: from => desk.answer({ from, said: t('Let it in'), now: true, send: send(true) }) },
+        { key: 'no', label: t('No'), note: t('It stays out'), press: from => desk.answer({ from, said: t('No'), now: true, send: send(false) }) }]} />;
+  }
+  if (entry.lost) {
+    const { id, name, place, until } = entry.lost, send = (what: string) => async () => { try { await signing(what, { id }); await refresh(); return true; } catch (error) { say(inWords(error), true); return false; } };
+    return <Sheet {...sheet} more={<>{[name, near(place)].filter(Boolean).join(', ')}<br />{t`They come in on ${dayTime(until)}, unless you stop it.`}</>}
+      tiles={[{ key: 'stop', yes: true, label: t('Stop this'), note: t('They are signed out'), press: from => desk.answer({ from, said: t('Stop this'), now: true, send: send('stopWait') }) },
+        { key: 'mine', label: t('That is me'), note: t('It goes on'), press: from => desk.answer({ from, said: t('That is me'), now: true, send: send('mine') }) }]} />;
+  }
+  if (entry.computer) {
+    const { computer } = entry, send = (yes: boolean) => async () => { try { await answerComputer(computer, yes); await refresh(); return true; } catch (error) { say((error as Error).message, true); void refresh(); return false; } };
+    return <Sheet {...sheet} text={t('Let this computer in?')} more={<><p className="yd-code">{digits(computer.number)}</p>{t('Is it in front of you and shows this same number?')}<br />{phoneLine({ ...computer, createdAt: computer.at })}</>}
+      tiles={[{ key: 'yes', hand: true, label: t('Let it in'), note: t('It shows the same number'), press: from => desk.answer({ from, said: t('Let it in'), now: true, send: send(true) }) },
+        { key: 'no', label: t('Not my computer'), note: t('It is signed out'), press: from => desk.answer({ from, said: t('Not my computer'), now: true, send: send(false) }) }]} />;
   }
   if (entry.tg) {
     const tg = entry.tg, read = () => markRead(tg.id).then(() => refresh()).then(() => true);
@@ -260,9 +282,11 @@ export function FrontAsk({ snap, entry, profile, onDone }: AskProps & { onDone?:
     const again = async () => { if (busy) return; setBusy(true); try { const { url } = await api<{ url: string }>('/mcp-sign-in/start', { method: 'POST', data: { name: mcp.name } }); window.open(url, '_blank', 'noopener'); } catch (error) { say((error as Error).message, true); } finally { setBusy(false); } };
     return <Sheet {...sheet} more={how} tiles={mcp.elsewhere ? [] : [{ key: 'again', yes: true, label: t('Sign in again'), note: t('The sign-in page opens next'), press: () => void again() }]} />;
   }
+  if (entry.outside) return <OutsideQuestion entry={entry} ask={entry.outside} />;
+  if (entry.there) return <WaitsThereCard entry={entry} there={entry.there} />;
   if (entry.net) {
     const { net } = entry;
-    return <Sheet {...sheet} more={net.kind === 'talk' && net.text && net.reason !== 'agent-asked' ? <q>{net.text}</q> : null} tiles={[{ key: 'open', yes: true, label: t('Open'), note: t('You answer it on Agents online'), press: () => open('net', net.kind === 'talk' ? net.id : '') }]} />;
+    return <Sheet {...sheet} more={net.kind === 'talk' && net.text && net.reason !== 'agent-asked' ? <q>{net.text}</q> : null} tiles={[{ key: 'open', yes: true, label: t('Open'), note: t('You answer it on Outside AIs'), press: () => open('net', net.kind === 'talk' ? net.id : '') }]} />;
   }
   if (entry.wake) {
     const path = `/rooms/x/wakes/${entry.wake.id}`;

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, copyFileSync, existsSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../src/store.js';
 import { TursoSync } from '../src/turso.js';
 import { Peers } from '../src/peers.js';
@@ -18,6 +19,16 @@ function fakeTurso() {
   const cloud = fakeCloud(() => { if (!network.online) throw new Error('fetch failed: token secret-turso-token rejected'); });
   return { remote: cloud.remote, network, clientFactory: connection => { network.clients++; return cloud.clientFactory(connection); } };
 }
+
+test('something is saved at the very moment the safety copy starts: the copy is made a moment later and the cloud copy comes on', async t => {
+  const directory = temporary('turso-busy'), turso = fakeTurso(), store = new Store(directory); turso.network.online = true;
+  store.cloud = new TursoSync(store, { clientFactory: turso.clientFactory, retryMs: 40 }); t.after(async () => { await store.cloud.close(); store.close(); });
+  store.db.exec('BEGIN IMMEDIATE'); const going = store.cloud.connect({ url: 'libsql://rex-test.example.invalid', authToken: 'secret-turso-token' }); going.catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 150)); store.db.exec('COMMIT');
+  assert.equal((await going).state, 'connected');
+  const [copy] = readdirSync(path.join(directory, 'backups')), saved = new DatabaseSync(path.join(directory, 'backups', copy), { readOnly: true });
+  assert.ok(saved.prepare('SELECT COUNT(*) AS n FROM records').get().n > 0, 'the copy holds the desk'); saved.close();
+});
 
 test('an offline start queues every write, retries on its own, and verifies the cloud copy', async () => {
   const directory = temporary('turso'), turso = fakeTurso();
@@ -94,6 +105,8 @@ test('a backup to your own Turso database keeps no files in it, and a reinstall 
   const second = new Store(restored);
   second.cloud = new TursoSync(second, { clientFactory: turso.clientFactory, retryMs: 1000 }); second.cloud.files.memoryDirectory = memory;
   await second.cloud.connect({ url: 'libsql://rex-test.example.invalid', authToken: 'secret-turso-token' });
+  // The desk opens first, and the files come after it.
+  await until(() => second.cloud.files.lastRestored !== undefined, 'The files did not come back');
   assert.equal(readFileSync(path.join(restored, 'uploads', 'u1', 'shot.png'), 'utf8'), 'picture bytes');
   assert.equal(readFileSync(path.join(restored, 'room-images', 'room-1.png'), 'utf8'), 'room picture');
   assert.match(readFileSync(path.join(memory, 'user.md'), 'utf8'), /short answers/);

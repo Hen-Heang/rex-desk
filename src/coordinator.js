@@ -1,7 +1,7 @@
 import { feedbackText, declineNote } from './feedback.js';
 import { aiProvider, AI_PROVIDERS, CodexRunner, codexModels, codexEffort, providerTitle } from './codex.js';
 import { safeRemoveWorktree, prepareForInstall } from './link-guard.js';
-import { ShadowClones, brainOf } from './shadow-clone.js';
+import { ShadowClones, agentNamed, brainOf } from './shadow-clone.js';
 import { Babysit } from './babysit.js';
 import { Improve } from './improve.js';
 import { IdleCheck } from './idle-check.js';
@@ -15,7 +15,10 @@ import { bridged } from './mcp-bridge.js';
 import { catalogItem, catalogItemByUrl } from './connector-catalog.js';
 import { Team } from './team.js';
 import { Waits, WAIT_CHECK_MS, WAIT_RULE } from './waits.js';
+import { doingLine, plainLine, saidLine, stepOf } from './doing-line.js';
+import { Doings } from './doings.js';
 import { Schedules } from './schedules.js';
+import { Welcome } from './welcome.js';
 import { MODEL_PROVIDERS, findModel } from './model-match.js';
 import { AgentNotes } from './agent-notes.js';
 import { LinkedMemory, mergeNotes } from './linked-memory.js';
@@ -27,7 +30,9 @@ import { VaultCopies } from './vault-copies.js';
 import { Handover } from './handover.js';
 import { Net } from './net.js';
 import { chatCaller } from './agent-control.js';
-import { answerHeldA2a } from './a2a.js';
+import { forPrompt, outsideText, saidBy, titleForPrompt } from './outside.js';
+import { AWAY, carry, freeTools, held, mark, markCard, markOf, readMarked, strange } from './outside/mark.js';
+import { answerHeldA2a, beginA2aTurn, endA2aTurn, deferA2a, deliverWaitingA2a, promptFor } from './a2a.js';
 import { Toolbox } from './toolbox.js';
 import { AgentBrowser } from './agent-browser.js';
 import { AgentReach } from './agent-reach.js';
@@ -36,12 +41,12 @@ import { changedLines } from './notes-merge.js';
 import { ENDED_STATES } from './tool-views.js';
 // Signals that prove the work got as far as their step, so they jump a task still on an earlier step forward to it.
 const JUMP_SIGNALS = new Set(['publish']);
-import { writeWorkNotes, readWorkNotes, NOTES_RULE } from './work-notes.js';
+import { writeWorkNotes, readWorkNotes, planFrom, NOTES_RULE } from './work-notes.js';
 import { OrbitReporter } from './orbit-report.js';
 import { OrbitTriage } from './orbit-triage.js';
 import { Specialists, EVIDENCE_RULE, REPORT_RULE, LEAN_RULE, HANDOFF_RULE, ELI5_RULE, NOTICE_RULE, LEARN_RULE, WORKFLOW_RULE, inHours } from './specialists.js';
 import { PROTECT_RULE, APP_GUIDE } from './app-guard.js';
-import { ClaudeRunner, existingMcpConnections } from './runners.js';
+import { ClaudeRunner, existingMcpConnections, keySource, signInOver } from './runners.js';
 import { Notifier } from './notify.js';
 import { WebPush } from './webpush.js';
 import { Reports } from './reports.js';
@@ -50,17 +55,19 @@ import { fetchModels, newestFirst } from './models.js';
 import { CliUpdates } from './cli-updates.js';
 import path from 'node:path';
 import os from 'node:os';
-import { mkdirSync, writeFileSync, existsSync, statSync, copyFileSync, readFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdirSync, writeFileSync, existsSync, statSync, copyFileSync, readFileSync, renameSync, rmSync, realpathSync } from 'node:fs';
 import { randomBytes, createHash } from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+import { execFile } from 'node:child_process';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { promptHints, currentBase } from './connectors.js';
 import { now, id, thisComputer, latestLocalMain, modelName, deskStatus, deskStatusLabels, keepLines } from './store.js';
 import { Sources } from './providers.js';
+import { mayCopy, grown, talkFile, wholeCopy } from './small-copy.js';
 import { AgentProfiles, conversationHere, codexThreadHere, canonical as canonicalProfile } from './agents.js';
 import { Evidence } from './browser.js';
 import { Monitor } from './monitor.js';
 import { Files } from './files.js';
+import { ProjectFiles } from './project-files.js';
 import { agentTools } from './agent-tools.js';
 import { toolsOff, runAgentId, filterInventory, filterSlash, hooksForAgent } from './market.js';
 import { randomUUID } from 'node:crypto';
@@ -72,11 +79,17 @@ import { ProjectRules } from './project-rules.js';
 import { ChatSplits } from './chat-split.js';
 import { Pins } from './pins.js';
 import { Storage } from './storage.js';
+import { AiUsage } from './ai-usage/desk.js';
+import { noted } from './ai-usage/notes.js';
 import { lowDiskMessage, friendlyDiskError, watchDisk } from './disk.js';
 import { workFolder, runtimeFolder } from './work-folder.js';
-import { worktreeList, removeMerged, inside, lockedFolder, waitUnlocked, busyFolders, usedBy } from './worktree-cleanup.js';
+import { worktreeList, removeMerged, inside, realPath, lockedFolder, waitUnlocked, busyFolders, usedBy } from './worktree-cleanup.js';
+import { plainCommand, startOf } from './card-command.js';
+import { settingsHere } from './terminals.js';
 import { voiceBriefing, VOICE_RULE, VOICE_REMINDER, VOICE_GREETING } from './voice-briefing.js';
-import { HostRunner, hostAlive, prepareRuntime } from './hosts.js';
+import { freeMemory } from './free-memory.js';
+import { HostRunner, forgetUntaken, hostAlive, installKey, installedGone, prepareRuntime, unreadOf, untaken } from './hosts.js';
+import { ReadyPrograms } from './ready-programs.js';
 import { LocalRunner, lightSystem, withoutRepeats } from './local-runner.js';
 import { LocalTasks } from './local-tasks.js';
 import { criteriaGate, criteriaSummary } from './criteria.js';
@@ -88,10 +101,16 @@ import { branchName, branchNameFromCli, isMostlyEnglish, sentenceCase } from './
 import { seedFlowWorktree, runtimeProfile } from './flow-runtime.js';
 import { assessRisk, automaticPrAllowed } from './risk.js';
 import { pullLiveCheckout } from './live-checkout.js';
+import { pushProblem } from './push-problem.js';
+import { publishIntent } from './push-words.js';
 import { createWorktree, git, slug, freePort, shellCommand, fingerprint, ghCommand } from './processes.js';
 import { ghProblem } from './github.js';
-import { hideTelegramTag, TURN_FAILED } from './telegram.js';
+import { hideTelegramTag, typedWords, TURN_FAILED, TURN_WAITS } from './telegram.js';
+import { boardForAll } from './side-board.js';
+import { Widgets } from './widgets.js';
+import { LivePages } from './live-pages.js';
 const RUNTIME_DELAY_MS = 60000;
+const COPY_AGAIN_MS = 10 * 60000;
 
 const exec = promisify(execFile);
 const EVIDENCE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.webm': 'video/webm', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.pdf': 'application/pdf', '.txt': 'text/plain', '.log': 'text/plain', '.json': 'application/json', '.html': 'text/html', '.zip': 'application/zip' };
@@ -115,13 +134,16 @@ function limitResetFrom(text, at = Date.now()) {
   if (when.getTime() <= at) when.setDate(when.getDate() + 1);
   return when.getTime();
 }
+// How old the limits of a Claude account may get while somebody looks at them, or when one is hit.
+const LIMITS_OLD_MS = 5 * 60000;
 const LIMIT_BACKOFF = [2, 30, 60, 120, 240].map(minutes => minutes * 60000);
-export const LIMIT_MAX_TRIES = LIMIT_BACKOFF.length;
 // The shared file a review answer is about, so the agent knows exactly which piece the person meant (L745).
 const pieceLink = item => { const urls = (item.request?.pictures || []).map(picture => picture?.url).filter(Boolean); return urls.length ? ` (${urls.join(', ')})` : ''; };
 const firstTaskReview = project => `This is the first task on ${project} whose workflow the person has not checked yet. When the work is done and verified, before your final report: write the workflow you actually followed as a short numbered list (where you branched from, how you set it up, how you tested and verified, where the pull request goes, who reviews, anything you avoided touching). Ask the person with desk_ask whether to change anything, with the options "Looks right" and "Change something" plus a text box for what to change. Save each step they confirm or correct with desk_learn_workflow (one short rule each), then call desk_confirm_workflow so every agent on ${project} follows it from now on and nobody asks again.`;
 const addTokens = (total = {}, more = {}) => Object.fromEntries(['input', 'output', 'cacheRead', 'cacheWrite'].map(key => [key, (total?.[key] || 0) + (more?.[key] || 0)]));
 // Codex on a ChatGPT plan says "The '<model>' model is not supported when using Codex with a ChatGPT account" (model_not_found).
+// No clock ends this wait, a sign-in does. As a time far away it counts everywhere a wait for a usage limit counts.
+const SIGN_IN_WAIT = '9999-12-31T00:00:00.000Z', SIGN_IN_LOOK_MS = 10 * 60000;
 const SESSION_LOST = /No conversation found with session ID/i;
 const MODEL_MISSING =/issue with the selected model|may not have access to it|model[^.]{0,40}(does not exist|not found|is not available|is not supported)|model_not_found/i;
 export const HANDOFF_HEADINGS = ['Done', 'Waiting on', 'In progress', 'Rules from the person', 'Next step'];
@@ -129,20 +151,7 @@ const MEMORY_REMINDER = '(Memory: if your last work had a decision, a correction
 const terminalStates = ENDED_STATES;
 
 export const ACTIVITY_VERBS = ['Thinking', 'Reading', 'Writing', 'Running a command', 'Waiting for a command', 'Testing', 'Checking the screen', 'Rendering', 'Opening a pull request', 'Asking another agent', 'Waiting for you'];
-const TEST_COMMAND = /\b(npm (run )?test|yarn test|pnpm test|node\s+--test|jest|vitest|pytest|go test|cargo test|mocha|playwright test|rspec|phpunit|gradle test|mvn test)\b/i;
-export function activityVerb(tool, input = {}) {
-  const name = String(tool || '').replace(/^mcp__[a-z0-9_]+?__/i, ''), n = name.toLowerCase();
-  const command = String(input?.command ?? input?.cmd ?? input?.script ?? '').slice(0, 400);
-  if (n === 'desk_verify' || (command && TEST_COMMAND.test(command))) return 'Testing';
-  if (/(^|_)(write|edit|multiedit|notebookedit|create|replace|insert)(_|$)/.test(n) || /apply_?patch|str_replace/.test(n)) return 'Writing';
-  if (/(^|_)(read|glob|grep|ls|list|cat|find|search|view|fetch|open)(_|$)/.test(n) || /websearch|webfetch|list_?dir|readfile/.test(n)) return 'Reading';
-  if (/browser|screenshot|computer|screen|snapshot/.test(n)) return 'Checking the screen';
-  if (n === 'desk_publish' || /pull.?request|pr[_-]?create|\bgh\b/.test(n)) return 'Opening a pull request';
-  if (/(^|_)(task|agent)(_|$)/.test(n) || /desk_team_task|desk_assign|desk_meeting|desk_background|desk_room|desk_agent_say/.test(n)) return 'Asking another agent';
-  if (/desk_ask|desk_elicit|desk_edit_file|desk_sign_in|desk_share_evidence|desk_show/.test(n)) return 'Waiting for you';
-  if (/render|show_page|three|animate/.test(n)) return 'Rendering';
-  return 'Running a command';
-}
+export const activityVerb = (tool, input) => stepOf(tool, input).verb;
 
 const toolName = tool => String(tool || '').replace(/^mcp__[a-z0-9_-]+?__/i, '').slice(0, 40);
 
@@ -157,6 +166,8 @@ ${feedback}` : '';
   if (entries.length === 1) return `${entries[0][1]}${note}`;
   return `${entries.map(([key, value]) => `${key}: ${value}`).join('; ')}${note}`;
 }
+// How the tab of a sign-in is called; any other program keeps its own name.
+const SIGN_INS = { gh: 'GitHub', glab: 'GitLab', supabase: 'Supabase', vercel: 'Vercel', netlify: 'Netlify', gcloud: 'Google Cloud', firebase: 'Firebase', az: 'Azure', aws: 'AWS', docker: 'Docker', wrangler: 'Cloudflare', heroku: 'Heroku', fly: 'Fly.io', flyctl: 'Fly.io', railway: 'Railway', stripe: 'Stripe', turso: 'Turso' };
 export function validateAnswer(interaction, answer) {
   if (!['accept', 'decline', 'cancel'].includes(answer.action)) throw new Error('Choose accept, decline, or cancel.');
   if (answer.action !== 'accept') return;
@@ -203,6 +214,8 @@ Run it now: find it with desk_find ("${name}"), load the skill with desk_run (us
 const STALE_NOTES_MESSAGES = 10, STALE_NOTES_MS = 2 * 86400000;
 const FILE_PLACES = ['side', 'right', 'left', 'top', 'center', 'corner', 'big'];
 // Claude Code sometimes cancels the first command with words that sound like a Stop; a real Stop ends the turn, so agents that believed it gave up.
+const LINK_PROMPT = "Rex Desk lost its link to your last turn, so the last steps were refused and did not run. The link is back and your conversation is kept. Carry on exactly where you stopped. Steps before the refused ones may have worked: check first, and never push, send or post something a second time.";
+const LINK_TRIES = 2;
 const STUCK_PROMPT = "Several steps in a row came back cancelled by Claude Code, because a job left running in the background kept cancelling them. Rex Desk stopped that turn's own processes. Your conversation is kept. Carry on in the foreground: do the next step now. If everything asked for is already done, say so in one line and stop.";
 const STUCK_CONTINUE_PROMPT = "The person pressed Continue. Your steps kept getting cancelled by Claude Code, so Rex Desk stopped you. Carry on with the work from where you were: run each step in the foreground, stop any job you left running in the background by its own id, and do not start again a helper you already ran without saying so in one line first.";
 const STUCK_AGAIN_MS = 30 * 60000;
@@ -222,6 +235,22 @@ const TOOLS_FIRST_RULE = 'Before you script something yourself (driving a browse
 // Follows the prompt cache the chat really writes (cacheTtl, src/runners.js): the 1-hour one stays warm 50 minutes, the 5-minute one or none seen, 6.
 const IDLE_CACHE_MS = 6 * 60000, IDLE_CACHE_1H_MS = 50 * 60000;
 const COMPACT_AFTER_MS = 55 * 60000, COMPACT_BEFORE_MS = 60 * 60000, COMPACT_MIN_TOKENS = 100000;
+const TIDY = '/compact';
+// What Rex Desk itself says to a turn that was cut off. A session that never began has nothing to go on with.
+const CUT_OFF_LIMIT = 'You were cut off by a usage limit. Continue exactly where you left off.';
+const CUT_OFF_SIGN_IN = 'You were cut off because the sign-in of this Claude account ended. Continue exactly where you left off.';
+const CUT_OFF_RESTART = 'Rex Desk restarted while you were working. Continue where you left off. If you were waiting for an answer from the person, ask again.';
+const OWN_LINES = new Set([CUT_OFF_LIMIT, CUT_OFF_SIGN_IN, CUT_OFF_RESTART]);
+// Adds a message to those not read yet. Only what the list ends with counts as given again, alone or with newer words behind it: the same words said earlier can mean something new now.
+const addUnread = (list = [], text = '') => {
+  const words = String(text).split('\n').filter(line => !OWN_LINES.has(line.trim())).join('\n').trim();
+  for (let at = 0; at < list.length; at++) {
+    const last = list.slice(at).join('\n');
+    if (words === last) return list;
+    if (words.startsWith(`${last}\n`)) return [...list, words.slice(last.length).trim()];
+  }
+  return words ? [...list, words] : list;
+};
 const COMPACTED_LINE = 'Compacted to save tokens while you were away.';
 export const COMPACTED_NOW_LINE = 'Compacted to save tokens.';
 // Antigravity (Gemini) documents no compact call, and none of the three can clear old tool results, so Rex Desk does neither.
@@ -241,21 +270,10 @@ const APP_HELP_POINTER = 'When the person asks how Rex Desk itself works (restar
 const TOOLBOX_RULE = 'Your everyday Rex Desk tools are loaded and ready. The person\'s other MCP tools and skills, and Rex Desk\'s own less-common tools (computer control, sign-in, files for the person to fill in, worktrees, rooms and more), are reached through desk_find (search by plain words) and desk_run: search before saying you cannot. These are the tools and skills of the computer you run on; each of the person\'s computers has its own. When one is only on their other computer, give the task to an agent there with desk_team_task, and never say a tool is installed here because you saw it there.';
 
 const LOOP_REST = 10 * 60000;
+// How long a line the agent wrote says what it does now.
+const SAID_STEPS = 5, SAID_MS = 3 * 60000;
 const isGreeting = event => event.kind === 'human-message' && event.greeting === true;
-const publishWords = /\b(pr|prs|pull request|push|publish)\b/i;
-const publishNo = [
-  /\b(don'?t|do not|dont|never|not|no need to|needn'?t|stop|hold off( on)?|wait (to|before|with)|cancel|shouldn'?t|should not|must not|mustn'?t|won'?t|will not|can'?t|cannot|avoid|refrain from)\b[^.!?\n]{0,30}\b(push|publish|pr|prs|pull request|merge)/i,
-  /\b(no|not a|without a?)\s*(pr|pull request|push)\b[^.!?\n]{0,15}\b(yet|for now|now|today)\b/i,
-  /\bthere('?s| is| are) no (pr|pull request)/i,
-  /\b(no|nope|not)\s+(push|pushing|publish|publishing)\b/i,
-];
-const publishDirect = /\b(no (need (for |of )?)?(a )?pr|without (a )?(pr|pull request)|no pull request|push (it )?(straight|directly|direct)|direct push|push (it )?(in)?to (main|master|develop|release|global\/\S+))\b/i;
-export function publishIntent(text) {
-  const said = String(text || '');
-  if (!publishWords.test(said)) return '';
-  if (publishNo.some(pattern => pattern.test(said))) return 'no';
-  return publishDirect.test(said) ? 'direct' : 'pr';
-}
+export { publishIntent };
 // A step another owner holds. "you" in a playbook is the person, never the agent asking, so say it that way and say what to do (Orbit b4b8c4ad).
 export function stepNotYours(step, last) {
   const owner = String(step?.owner || '').trim();
@@ -265,7 +283,7 @@ export function stepNotYours(step, last) {
 
 export class Desk {
   constructor(store, { root, runnerFactory, fetcher, agentCommand, typesafeFetcher, namingFetcher, namingCommand, queryModel, imageFetcher = fetch, memoryDirectory, peerTransport, tailscale, netFetcher, netJudge, toolbox, ownRuntime = false, diskWatch = false, threadHere, waitCheck } = {}) {
-    this.threadHere = threadHere; this.store = store; this.root = root; this.runnerFactory = runnerFactory; this.namingFetcher = namingFetcher; this.namingCommand = namingCommand; this.imageFetcher = imageFetcher;
+    this.threadHere = threadHere; this.store = store; this.root = root; this.runnerFactory = runnerFactory; this.namingFetcher = (...ask) => noted(namingFetcher || fetch, this.usage.notes)(...ask); this.namingCommand = namingCommand; this.imageFetcher = imageFetcher;
     this.agents = new AgentProfiles(store, agentCommand ? { run: agentCommand } : {});
     this.localAi = new LocalAi(store);
     this.modelLoads = new Map();
@@ -275,23 +293,26 @@ export class Desk {
       this.localTimers = [setTimeout(look, 5000), setInterval(look, 120000)]; if (!process.env.NODE_TEST_CONTEXT) { const tidy = () => { if (!this.closed) this.dropOldRuntime(); }; this.localTimers.push(setInterval(() => void this.compactSweep().catch(() => {}), 60000), setTimeout(tidy, 60000), setInterval(tidy, 30 * 60000), setInterval(() => void this.tidyWhenQuiet().catch(() => {}), 10 * 60000), setInterval(() => void this.team.check().catch(() => {}), 5 * 60000)); }; for (const timer of this.localTimers) timer.unref?.();
     }
     // Until the copy is ready agents run from the app folder; it waits so the window opens on a quiet disk.
-    if (!runnerFactory && ownRuntime) setTimeout(() => { if (!this.closed) void prepareRuntime(this.runtimeDirectory(), { onLowSpace: body => this.notifier.notify({ kind: 'failed', title: "Not enough space for the agents' copy of Rex Desk", body, target: { type: 'notices', id: '' } }) }).then(runtime => { if (this.closed) return; this.runtime = runtime; this.dropOldRuntime(); }, () => {}); }, RUNTIME_DELAY_MS).unref();
-    this.typesafeFetcher = typesafeFetcher || fetch;
+    if (!runnerFactory && ownRuntime) setTimeout(() => { if (!this.closed) void this.prepareCopy(); }, RUNTIME_DELAY_MS).unref();
+    this.typesafeFetcher = (...ask) => noted(typesafeFetcher || fetch, this.usage.notes)(...ask);
     this.localTasks = new LocalTasks(store, { stepsOf: task => this.memory?.playbook(task.projectSlug || '', task.playbook).steps || [], onStep: task => this.followTracker(task) });
     this.idleCheck = new IdleCheck(this);
     this.sources = new Sources(store, { fetcher, onSynced: () => { void this.fillEnglishNames(); } }); this.live = new Map(); this.activity = new Map(); this.waiters = new Map(); this.tokens = new Map();
-    this.query = new TrackerQuery(store, this.sources, { apiKey: () => this.openRouterKey(), env: () => this.agents.environment(this.store.config().provider), cwd: path.join(store.directory, 'coordinator'), ...(queryModel ? { model: queryModel } : {}) });
+    this.readyPrograms = new ReadyPrograms(this);
+    this.query = new TrackerQuery(store, this.sources, { fetcher: (...ask) => noted(fetch, this.usage.notes)(...ask), apiKey: () => this.openRouterKey(), env: () => this.agents.environment(this.store.config().provider), cwd: path.join(store.directory, 'coordinator'), ...(queryModel ? { model: queryModel } : {}) });
     this.presence = { focused: false, at: 0 }; this.notifier = new Notifier(store, { focused: () => this.presence.focused && Date.now() - this.presence.at < 45000, viewing: () => this.presence.view || '', enabled: () => !process.env.NODE_TEST_CONTEXT && this.store.config().notify !== false, copyWins: copy => Boolean(this.peers?.copyWins(copy)) }); this.rooms = new Rooms(this); this.memory = new Memory(memoryDirectory); if (store.cloud?.files) store.cloud.files.memoryDirectory = this.memory.directory; this.specialists = new Specialists(this); this.draining = false; this.mcpUrl = ''; this.closed = false; this.mcpSessions = new Map();
     if (!runnerFactory && diskWatch) this.stopDiskWatch = watchDisk([store.directory, this.runtimeDirectory()], { notify: (title, body) => this.notifier.notify({ kind: 'failed', title, body, target: { type: 'notices', id: '' } }) });
-    this.monitor = new Monitor(this); this.files = new Files(this); this.shownFile = null; this.worktrees = new Worktrees(this);
+    this.monitor = new Monitor(this); this.files = new Files(this); this.projectFiles = new ProjectFiles(this); this.shownFile = null; this.worktrees = new Worktrees(this);
     this.evidence = new Evidence(store, runId => this.run(runId), (runId, kind, data) => {
       store.event(runId, kind, data);
     }, () => this.mcpUrl);
     this.peers = new Peers(this, { transport: peerTransport, tailscale });
     this.team = new Team(this);
+    this.doings = new Doings(this);
     this.waits = new Waits(this, waitCheck ? { checkRun: waitCheck } : {}); this.waits.start(WAIT_CHECK_MS);
     this.reports = new Reports(this); this.notifier.reports = this.reports;
     this.schedules = new Schedules(store, this);
+    this.welcome = new Welcome(this);
     this.notes = new AgentNotes(this);
     this.linked = new LinkedMemory(store, { onNote: () => this.copyMemorySoon() });
     this.memoryCopy = new MemoryCopy(this); this.vaultCopies = new VaultCopies(this); this.checkIn = new MemoryCheckIn(this); store.mergeNote = mergeNotes; if (store.cloud) store.cloud.onMemory = () => this.memoryArrived();
@@ -312,19 +333,29 @@ export class Desk {
     this.agentBrowser = new AgentBrowser(this); this.evidence.agentBrowser = () => this.agentBrowser;
     this.agentReach = new AgentReach(this);
     if (store.cloud) store.cloud.onSpace = (level, space) => {
-      const main = this.store.list('run').filter(run => run.role === 'coordinator' && run.main && run.computer === thisComputer()).at(-1) || this.store.list('run').filter(run => run.role === 'coordinator' && run.main).at(-1);
       const mb = bytes => Math.round(bytes / 1024 ** 2), gb = bytes => (bytes / 1024 ** 3).toFixed(bytes >= 1024 ** 3 ? 1 : 2);
       const text = level === 'still' ? `**Your cloud backup has not moved for ${space.minutes} minutes** (${space.waiting} changes wait). Nothing is lost: everything is on this computer, and it keeps trying by itself. Until it moves, your other computers do not see the newest changes from here. You can follow it in Settings, Account and backup.` : level === 'database' ? `**Your chats and settings take more cloud space than your plan has** (${mb(space.database.used)} of ${mb(space.database.limit)} MB). Nothing is lost: everything stays on this computer too. To make room, choose how long to keep chat history in Settings, Storage. Until then the cloud may be slow or stop taking new changes.` : level >= 95 ? `**Your cloud space is almost full** (${gb(space.files.used)} of ${gb(space.files.limit)} GB). Chats and changes keep syncing; new files wait here until there is room. Add 5 GB on rexdesk.app/pricing, or delete big files you no longer need.` : `**Your cloud space is 80% full** (${gb(space.files.used)} of ${gb(space.files.limit)} GB). Nothing to do yet; when it fills up, new files wait on this computer. You can add 5 GB on rexdesk.app/pricing.`;
-      if (main) this.store.event(main.id, 'message', { text, cloudSpace: level }, true);
+      this.tellMain(text, { cloudSpace: level });
     };
+    if (store.cloud) { store.cloud.onRepaired = text => { this.tellMain(text); }; store.cloud.onLock = text => { this.tellMain(text); }; }
+    if (store.cloud) store.cloud.onSchedulesOff = items => { for (const item of items) if (this.schedules.ours(item)) this.schedules.say(item, 'is off now, because it was off on your other computer. Turn it on again if you still need it.'); };
     this.projectRules = new ProjectRules(this);
     this.chatSplits = new ChatSplits(this);
     this.pins = new Pins(this.store);
     this.storage = new Storage(this);
+    this.usage = new AiUsage(this);
+    this.widgets = new Widgets(this);
+    this.livePages = new LivePages(this);
     this.notifier.pushClick = () => this.peers.settings().remote && this.port ? this.peers.addresses(this.port)[0] || '' : '';
     this.worktreeRoot = path.join(workFolder('', store.directory), 'worktrees');
     mkdirSync(this.worktreeRoot, { recursive: true });
     mkdirSync(path.join(store.directory, 'coordinator'), { recursive: true });
+  }
+  // What the person must know about the app itself goes to the chat of the main agent on this computer. False when there is none yet.
+  tellMain(text, more = {}) {
+    const mains = this.store.list('run').filter(run => run.role === 'coordinator' && run.main), main = mains.filter(run => run.computer === thisComputer()).at(-1) || mains.at(-1);
+    if (main) this.store.event(main.id, 'message', { text, ...more }, true);
+    return Boolean(main);
   }
   run(runId) { const run = this.store.get('run', runId); if (!run) throw new Error('Run not found.'); return run; }
   task(taskId) { const task = this.store.get('task', taskId); if (!task) throw new Error('Task not found.'); return task; }
@@ -348,7 +379,7 @@ export class Desk {
     for (const run of this.store.list('run')) {
       if (!['running', 'starting', 'verifying'].includes(run.state) || this.hiddenTurn(run)) continue;
       const agentId = this.runAgentId(run.id), act = this.activityOf(run.id);
-      const activity = act ? { verb: act.verb, tool: act.tool, at: act.at } : null;
+      const activity = act ? { verb: act.verb, tool: act.tool, says: act.says, at: act.at } : null;
       const team = this.activeTeamTask(run.id, agentId);
       const taskId = team ? (team.deskTaskId || team.boardTaskId || '') : this.sessionTask(run.id);
       const task = taskId ? this.store.get('task', taskId) : null;
@@ -392,26 +423,28 @@ export class Desk {
   }
   snapshot() {
     return { computer: thisComputer(), person: this.personName(), sidebar: this.store.get('sidebar', 'main') || {}, config: this.store.publicConfig(), detection: this.detection(), tasks: this.store.list('task').filter(task => task.active), lanes: this.laneOrders(), taskSteps: this.taskStepDots(), taskCounts: this.taskCounts(), progress: this.progress(),
-      notices: this.notifier.summary(), usage: this.store.list('usage'), schedules: this.schedules.list(), shownFile: this.shownFile, fileWindow: this.fileWindow || null, worktrees: this.worktrees.all(),
+      notices: this.notifier.summary(), usage: this.store.list('usage'), schedules: this.schedules.list(), welcome: this.welcome.view(), shownFile: this.shownFile, fileWindow: this.fileWindow || null, worktrees: this.worktrees.all(),
       runs: [...this.withWaits(this.store.list('run').filter(run => !this.peers.copyWins(this.store.peek('chatcopy', run.id))).map(run => this.withActivity(run))), ...this.peers.remoteRuns(), ...this.peers.cloudRuns()].sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt))),
-      interactions: [...this.store.list('interaction'), ...this.peers.remoteInteractions(), ...this.peers.cloudInteractions()].sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt))),
+      interactions: [...this.store.list('interaction').filter(item => item.kind !== 'outside'), ...this.peers.remoteInteractions(), ...this.peers.cloudInteractions()].sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt))),
       devices: this.peers.status(this.port), phones: this.phoneRelay?.view() || null, telegramInbox: this.telegram?.inboxView() || [], netOnline: this.net.onlineIds(), netWaiting: this.net.waiting().map(({ pending, ...item }) => ({ ...item, text: item.text.slice(0, 300) })), mcpExpired: this.mcpSignIn.expired().map(item => ({ ...item, label: catalogItem(item.name)?.name || item.name })), chatSplits: this.chatSplits.open().map(split => ({ ...split, sides: split.sides.map(side => ({ ...side, name: this.peers.deviceName(side.node), here: side.node === this.peers.self.id })) })),
       work: this.reports.list(),
       teamTasks: this.store.list('team-task').sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 200).map(task => ({ id: task.id, managerId: task.managerId, managerName: task.managerName || '', workerId: task.workerId, workerName: task.workerName, deskTaskId: task.deskTaskId || '', title: task.title, state: task.state, startedAt: task.startedAt || '', limitAt: task.limitAt || '', limitResumeAt: task.limitResumeAt || '', question: task.question || '', answer: String(task.answer || '').slice(0, 1500), remote: Boolean(task.remote), createdAt: task.createdAt, endedAt: task.endedAt || '' })),
       artifacts: this.sharedArtifacts(), pins: this.pins.list(), sync: this.store.list('sync').filter(item => this.store.config().sources.some(source => source.id === item.sourceId)), statuses: this.store.list('statuses'),
-      directories: this.store.list('directory'), catalog: this.store.list('repository').map(item => ({ id: item.id, name: item.name, path: item.path, configuredId: item.configuredId, branches: item.branches.length, scannedAt: item.scannedAt })), database: this.store.cloud.status(), syncing: this.sources.syncing, schedule: this.store.get('schedule', 'last') || null, projectRules: this.projectRules.list(), agentBrowser: this.agentBrowser.status(), agentReach: this.agentReach.status(), cli: this.cliUpdates.view(), choices: { models: modelList(this.store, this.store.config().provider), efforts: effortsFor(this.store.config().provider), modes: modesFor(this.store.config().provider), providers: Object.fromEntries(AI_PROVIDERS.map(provider => [provider, { models: pickerModels(this.store, provider), modelsError: this.modelLoads.get(provider)?.error || '', efforts: effortsFor(provider), modes: modesFor(provider) }])) }, mainAgent: (m => m && { ...m, status: this.specialists.status(m) })(this.store.get('specialist', 'main')), specialists: this.specialists.list().map(agent => ({ ...agent, status: this.specialists.status(agent), device: this.peers.deviceName(agent.node), remote: this.peers.isRemote(agent) })), shadow: { available: this.shadow.available(), ...this.shadow.limits() }, memory: { directory: this.memory.directory, projects: this.memory.list().length, scannedAt: this.memory.state().scannedAt || null, secondBrain: Boolean(this.memory.secondBrain()), brainCandidates: this.memory.secondBrain() ? [] : this.memory.secondBrainCandidates() }, ...this.rooms.snapshot() };
+      directories: this.store.list('directory'), catalog: this.store.list('repository').map(item => ({ id: item.id, name: item.name, path: item.path, configuredId: item.configuredId, branches: item.branches.length, scannedAt: item.scannedAt })), database: this.store.cloud.status(), syncing: this.sources.syncing, schedule: this.store.get('schedule', 'last') || null, projectRules: this.projectRules.list(), agentBrowser: this.agentBrowser.status(), agentReach: this.agentReach.status(), cli: this.cliUpdates.view(), choices: { models: modelList(this.store, this.store.config().provider), efforts: effortsFor(this.store.config().provider), modes: modesFor(this.store.config().provider), providers: Object.fromEntries(AI_PROVIDERS.map(provider => [provider, { models: pickerModels(this.store, provider), modelsError: this.modelLoads.get(provider)?.error || '', efforts: effortsFor(provider), modes: modesFor(provider) }])) }, sideBoard: boardForAll(this.store), widgets: this.widgets.view(), livePages: this.livePages.view(), mainAgent: (m => m && { ...m, status: this.specialists.status(m) })(this.store.get('specialist', 'main')), specialists: this.specialists.list().map(agent => ({ ...agent, status: this.specialists.status(agent), device: this.peers.deviceName(agent.node), remote: this.peers.isRemote(agent) })), shadow: { available: this.shadow.available(), ...this.shadow.limits() }, memory: { directory: this.memory.directory, projects: this.memory.list().length, scannedAt: this.memory.state().scannedAt || null, secondBrain: Boolean(this.memory.secondBrain()), brainCandidates: this.memory.secondBrain() ? [] : this.memory.secondBrainCandidates() }, ...this.rooms.snapshot() };
   }
   // Files shared in chats here, then those of chats on another computer that this one has not got a record of (L765).
   sharedArtifacts() {
     const local = this.store.list('artifact'), known = new Set(local.map(item => `${item.runId}/${item.file}`));
     return [...local, ...this.peers.copiedArtifacts().filter(item => !known.has(`${item.runId}/${item.file}`))];
   }
-  scopeToken(runId) {
-    const token = randomBytes(32).toString('base64url');
+  scopeToken(runId) { return this.keepToken(randomBytes(32).toString('base64url'), runId); }
+  keepToken(token, runId) {
     this.tokens.set(token, runId); this.store.put('token', createHash('sha256').update(token).digest('hex'), { id: createHash('sha256').update(token).digest('hex'), runId, createdAt: now() });
     return token;
   }
   forgetToken(token) { this.tokens.delete(token); this.store.delete('token', createHash('sha256').update(token).digest('hex')); }
+  // A program made ready before its turn: only for the hello of the tool servers (onlyHello in src/ready-programs.js).
+  readyScope(token) { const runId = this.readyPrograms.tokens.get(token), run = runId && this.store.get('run', runId); return run ? { role: run.role, runId } : null; }
   scope(token) {
     if (this.store.authenticate(token)) return { role: 'external' };
     const runId = this.tokens.get(token) || this.store.get('token', createHash('sha256').update(String(token || '')).digest('hex'))?.runId;
@@ -425,9 +458,9 @@ export class Desk {
     if (at >= 0) { this.store.put('run', runId, { ...run, queued: queued.filter((_, index) => index !== at) }); return { unsent: true, seen: false }; }
     return { unsent: true, seen: this.live.has(runId) || !['queued'].includes(run.state) };
   }
-  expectDelivery(id, { agentId, text }) { this.store.put('delivery', id, { id, agentId, text: String(text || '').trim(), state: 'waiting', runId: '', at: now() }); }
+  expectDelivery(id, { agentId, text, show, words }) { this.store.put('delivery', id, { id, agentId, text: String(text || '').trim(), state: 'waiting', runId: '', at: now(), ...(show ? { show } : {}), ...(words ? { words } : {}) }); }
   forgetDelivery(id) { if (id && this.store.get('delivery', id)) this.store.delete('delivery', id); }
-  setDelivery(id, patch) { const item = this.store.get('delivery', id); if (item) this.store.put('delivery', id, { ...item, ...patch }); }
+  setDelivery(id, patch) { const item = this.store.get('delivery', id); if (!item) return; this.store.put('delivery', id, { ...item, ...patch }); if (patch.state === 'taken' && item.state !== 'taken' && item.show) this.schedules.started(item); }
   waitingDeliveries(run, entries) {
     const agentId = !run || run.roomAgent || run.roomOf || run.teamOf ? '' : run.role === 'coordinator' && run.main ? 'main' : run.role === 'specialist' ? run.specialistId || '' : '';
     if (!agentId) return [];
@@ -442,7 +475,7 @@ export class Desk {
     const item = this.store.get('delivery', id); if (!item) return 'lost';
     if (item.state !== 'waiting') return item.state;
     const run = this.store.get('run', item.runId || runId);
-    if (run && (this.live.has(run.id) || ['queued', 'starting'].includes(run.state))) return 'waiting';
+    if (run && (this.live.has(run.id) || this.starting?.has(run.id) || ['queued', 'starting'].includes(run.state) || (run.signInWait && run.resumeAt))) return 'waiting';
     const at = run?.queued?.findIndex(entry => String(entry ?? '').trim() === item.text) ?? -1;
     if (at >= 0) this.store.put('run', run.id, { ...run, queued: run.queued.filter((entry, index) => index !== at) });
     this.setDelivery(id, { state: 'lost' }); return 'lost';
@@ -455,12 +488,12 @@ export class Desk {
     this.store.put('run', runId, { ...run, ...restore, queued: [...back, ...(run.queued || [])], queuedRooms: [...returned, ...(run.queuedRooms || [])] });
     this.store.event(runId, 'inbox-returned', {});
     const waiting = this.store.get('run', runId);
-    if (!this.live.has(runId) && !this.closed && ['needs_evidence', 'finished'].includes(waiting.state)) this.resumeQueued(runId, waiting);
+    if (!this.live.has(runId) && !this.closed && !this.atLimit(waiting) && ['needs_evidence', 'finished'].includes(waiting.state)) this.resumeQueued(runId, waiting);
   }
   takeInbox(runId) {
     const run = this.store.get('run', runId); if (!run?.queued?.length) return [];
     if (this.telegram?.turnChat?.(runId)) return [];
-    if (run.teamTurn) return [];
+    if (run.teamTurn || run.a2aTurn) return [];
     const taken = run.queued.filter(entry => !this.telegram?.queuedChat?.(runId, entry));
     if (!taken.length) return [];
     const { turn, used, left } = this.roomTargets(run, taken);
@@ -522,7 +555,7 @@ export class Desk {
     if (!server) throw new Error('This agent is set to a local model whose server was removed. Pick another model on its card.');
     const owner = run.roomAgent || run.specialistId || (run.role === 'coordinator' && run.main ? 'main' : '');
     const agent = owner && owner !== 'main' ? this.store.get('specialist', owner) : null;
-    const name = agent?.name || (owner === 'main' ? 'Rex Agent' : run.title || 'an agent');
+    const name = agent?.name || (owner === 'main' ? 'Rex Agent' : outsideText(run.title || 'an agent'));
     const about = agent ? `You look after ${agent.projectSlug || 'a project'}: ${String(agent.purpose || '').slice(0, 300)}` : owner === 'main' ? 'You know every project and agent on this computer, and help the person decide who does what.' : '';
     const said = this.store.events(run.id, { visible: true, limit: 80 }).filter(event => ['human-message', 'agent-text', 'message'].includes(event.kind) && (event.text || '').trim());
     const newMessage = String(run.followUp || '').trim();
@@ -577,10 +610,6 @@ export class Desk {
     return at.toISOString();
   }
   limitWait(runId, { why = 'all', title = 'Claude', profiles = null, reset = 0 } = {}) {
-    if ((Number(this.store.get('run', runId)?.limitTries) || 0) >= LIMIT_MAX_TRIES) {
-      this.patchRun(runId, { limitTries: undefined, resumeAt: '', limitReplyTo: undefined });
-      return { wait: false, gaveUp: `${title} hit its usage limit ${LIMIT_MAX_TRIES} times in a row, so Rex Desk stopped trying again by itself. Send a message to try again.` };
-    }
     const resumeAt = this.resumeAfterLimit(runId, profiles, reset), time = new Date(resumeAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const head = why === 'one' ? `This ${title} account hit its usage limit. Switch accounts at the bottom left, or wait.` : why === 'gemini' ? `${title} hit its usage limit.` : `Every signed-in ${title} account has hit its usage limit.`;
     const limited = this.store.get('run', runId)?.specialistId;
@@ -588,22 +617,77 @@ export class Desk {
     this.store.event(runId, 'account-limit', { text: `${head} It tries again by itself at ${time}, or send a message to try sooner.`, why, title, resumeAt }, true);
     return { wait: true, resumeAt };
   }
+  // The chat waits for its usage limit to end: only the person's own message tries sooner, all else would end at the same limit and add a line.
+  atLimit(run) { return Boolean(run?.resumeAt && !run.signInWait); }
   accountChanged(provider = 'claude', agentId = '') {
     const idle = run => !this.live.has(run.id) && !['starting', 'running', 'queued', 'verifying'].includes(run.state);
     const mine = run => !agentId || run.specialistId === agentId || run.roomAgent === agentId || (agentId === 'main' && run.role === 'coordinator');
     return this.resumeTick(Date.now(), run => (agentId || (run.provider || 'claude') === provider) && mine(run) && idle(run));
   }
+  // The sign-in of the account ran out: the same message goes on with another Claude account, or waits here for a new sign-in.
+  // true: it goes on. 'waits': it waits, 'waits again': as before. null: stopped meanwhile.
+  async signInLost(runId, run, { account = '', worked = false, asked = true, signal = null } = {}) {
+    const before = this.store.get('run', runId), chosen = this.accountFor(run), named = profile => this.agents.lastAccount('claude', profile).split('|')[0];
+    // Work that had begun is not done twice. A first message that failed starts its conversation anew.
+    const again = { followUp: worked ? CUT_OFF_SIGN_IN : run.followUp || '', error: '', ...(!worked && !run.followUp && !run.sessionId ? { sessionId: undefined } : {}) };
+    if (asked) {
+      const sign = this.agents.signOf('claude', account);
+      // Somebody signed in there while this turn ran on the old sign-in.
+      if (sign && before.turnSign && sign !== before.turnSign && !before.signInRetried) { this.patchRun(runId, { ...again, state: 'queued', endedAt: null, signInRetried: true }); return true; }
+      this.agents.markEnded('claude', account); this.readyPrograms.signInEnded();
+      const next = this.agents.switchingOff() ? null : await this.agents.alternative('claude', account).catch(() => null);
+      if (signal?.aborted) return null;
+      if (next) {
+        // The person's own choice stays as it is, so their account is used again after a new sign-in.
+        this.agents.standFor('claude', chosen, next.profile);
+        const who = `${next.account || next.label}${next.plan ? ` (${next.plan})` : ''}`;
+        this.store.event(runId, 'account-switched', { text: `The sign-in of this Claude account has ended. Switched to ${who} and continuing.`, why: 'signin-ended', account: who }, true);
+        this.patchRun(runId, { ...again, state: 'queued', endedAt: null, signInRetried: undefined }); return true;
+      }
+    }
+    const ended = named(asked ? account : this.agents.here(chosen) || this.agents.selected('claude'));
+    this.patchRun(runId, { ...again, followUp: '', signInWait: { text: again.followUp, account: ended }, state: 'finished', endedAt: now(), resumeAt: SIGN_IN_WAIT, resumeSetAt: now(), signInRetried: undefined });
+    // Tried again by itself with the same end: the chat and Telegram have it already.
+    if (before.signInTold && before.signInTold.account === ended) return 'waits again';
+    this.store.event(runId, 'error', { message: `The sign-in of ${ended || 'this Claude account'} has ended. Sign in again and the work goes on by itself.`, why: 'signin-ended', account: ended }, true);
+    return 'waits';
+  }
+  // Looks whether somebody signed in again, here or in a terminal of their own.
+  async signInTick(only = null) {
+    if (this.signInLooking || this.closed) return; this.signInLooking = true;
+    try {
+      for (const mark of Object.values(this.agents.endedMarks())) await this.agents.stillEnded(mark.provider, mark.profile);
+      this.signInLooks ||= new Map();
+      for (const run of this.store.list('run').filter(item => item.signInWait && item.resumeAt && (!only || only(item)))) {
+        const claude = (run.provider || 'claude') === 'claude' && !this.usesLocalModel(run), signs = claude ? this.agents.signInSigns('claude') : '', look = this.signInLooks.get(run.id);
+        if (claude && !only && look?.signs === signs && Date.now() - look.at < SIGN_IN_LOOK_MS) continue;
+        const free = !claude || await this.agents.ensureSignedIn('claude', this.accountFor(run) || this.agents.selected('claude')).then(() => true, () => false);
+        const fresh = this.store.get('run', run.id);
+        if (this.closed || !fresh?.signInWait || !fresh.resumeAt || this.live.has(run.id) || this.starting?.has(run.id) || !terminalStates.has(fresh.state)) continue;
+        if (!free) { this.signInLooks.set(run.id, { signs, at: Date.now() }); continue; }
+        this.signInLooks.delete(run.id);
+        // Without a sign-in file this is only a try: the chat hears of it when the answer really begins.
+        this.patchRun(run.id, { resumeAt: '', signInWait: undefined, signInTold: { account: fresh.signInWait.account || '' }, state: 'queued', followUp: fresh.signInWait.text || '', error: '', endedAt: null, ...(fresh.limitReplyTo ? { replyTo: fresh.limitReplyTo, limitReplyTo: undefined } : {}) });
+        void this.drain();
+      }
+    } finally { this.signInLooking = false; }
+  }
   async resumeTick(at = Date.now(), only = null) {
-    for (const run of this.store.list('run').filter(item => item.resumeAt && (only ? only(item) : Date.parse(item.resumeAt) <= at))) {
+    await this.signInTick(only);
+    for (const run of this.store.list('run').filter(item => item.resumeAt && !item.signInWait && (only ? only(item) : Date.parse(item.resumeAt) <= at))) {
       this.patchRun(run.id, { resumeAt: '' });
       if (this.store.events(run.id, { limit: 40 }).some(event => event.kind === 'human-message' && event.createdAt >= (run.resumeSetAt || '~'))) continue;
       if (this.live.has(run.id) || ['starting', 'running', 'queued', 'verifying'].includes(run.state)) continue;
       this.store.event(run.id, 'limit-resumed', { text: 'The usage limit reset. Carrying on where it stopped.' }, true);
-      await this.resume(run.id, { prompt: 'You were cut off by a usage limit. Continue exactly where you left off.', silent: true, telegram: run.limitReplyTo || undefined }).catch(error => this.store.event(run.id, 'error', { message: error.message }, true));
+      await this.resume(run.id, { prompt: run.compactTurn ? TIDY : CUT_OFF_LIMIT, silent: true, onward: true, telegram: run.limitReplyTo || undefined }).catch(error => this.store.event(run.id, 'error', { message: error.message }, true));
     }
   }
+  // This turn only tidies the chat, and it has. Claude Code then says once more what cut off an earlier try.
+  hasTidied(runId) { const run = this.store.get('run', runId); return Boolean(run?.compactTurn && run.compactedAt && run.turnStartedAt && run.compactedAt >= run.turnStartedAt); }
   async switchIfLimited(runId, message = '', turnKey = '') {
     const run = this.store.get('run', runId), provider = run?.provider || 'claude'; if (!run || !['claude', 'codex', 'gemini'].includes(provider)) return false;
+    // Those lines are old. A limit that is there now shows with the next message.
+    if (this.hasTidied(runId)) { this.patchRun(runId, { limitSeenAt: now() }); return false; }
     const title = providerTitle(provider);
     if (provider === 'gemini') {
       const since = Date.parse(run.turnStartedAt || 0) || 0;
@@ -621,6 +705,8 @@ export class Desk {
     if (!hit) return false;
     this.patchRun(runId, { limitSeenAt: now() });
     const pinned = this.accountFor(run), current = typeof run.turnAccount === 'string' ? run.turnAccount : pinned || this.agents.selected(provider);
+    // Which limit it was, and when it ends: with no page open nobody has looked for a while.
+    if (provider === 'claude') await this.refreshClaudeUsage({ only: current || '', maxAge: LIMITS_OLD_MS, wait: 3000, refused: true }).catch(() => {});
     const usage = this.store.get('usage', `${provider}:${current || 'default'}`)?.windows || {};
     const reset = Math.max(0, limitResetFrom(hit), ...Object.values(usage).filter(window => window?.status === 'rejected' || Number(window?.used) >= 100).map(window => Number(window.resetsAt) || 0));
     this.agents.markLimited(current, reset, provider);
@@ -636,7 +722,7 @@ export class Desk {
     // Only Claude accounts share history; Codex keeps it per account, so the chat moves over as a handoff.
     if (provider !== 'claude') { this.live.delete(runId); await this.freshStart(runId, { reason: `because the ${title} account hit its usage limit and the chat moved to another account`, notice: `${title} account hit its usage limit. Switched to ${next.account || next.label}${next.plan ? ` (${next.plan})` : ''} and continuing.` }); }
     const replyBack = turnKey ? this.telegram?.onTurnEnd?.(runId, turnKey) : null;
-    this.patchRun(runId, { accountSwitchedAt: now(), state: 'queued', ...(replyBack ? { replyTo: replyBack } : {}), followUp: 'You were cut off by a usage limit. Continue exactly where you left off.' });
+    this.patchRun(runId, { accountSwitchedAt: now(), state: 'queued', ...(replyBack ? { replyTo: replyBack } : {}), followUp: run.compactTurn ? TIDY : CUT_OFF_LIMIT });
     this.live.delete(runId); void this.drain(); return true;
   }
   startHelper(parentRunId, { task, title = '', model = 'haiku' }) {
@@ -648,7 +734,7 @@ export class Desk {
     const run = { id: id(), role: 'helper', parentRunId, helperFor, title: `Job · ${name.length > 60 ? `${name.slice(0, 60)}…` : name}`, provider: 'claude', model: model === 'sonnet' ? 'sonnet' : 'haiku', effort: model === 'sonnet' ? 'medium' : 'low',
       permissionMode: 'bypassPermissions', state: 'queued', phase: 'queued', createdAt: now(), execution: 'headless',
       cwd: parent.worktree || parent.projectPath || parent.cwd || path.join(this.store.directory, 'coordinator'), projectPath: parent.projectPath || '', instructions: text };
-    this.store.put('run', run.id, run);
+    this.store.put('run', run.id, run); carry(this.store, run.id, markOf(this.store, parentRunId));
     void this.drain();
     return { started: true, jobId: run.id, note: 'It runs on its own. Tell the person you are on it and end your reply; its result reaches them, and you, when it is done.' };
   }
@@ -658,6 +744,7 @@ export class Desk {
     const report = failure ? `That job did not work: ${failure}` : said.trim().slice(0, 8000) || 'That job is done.';
     const name = run.title.replace(/^Job · /, '');
     this.store.event(parent.id, 'message', { text: `**Background job: ${name}**\n\n${report}`, job: name }, true);
+    carry(this.store, parent.id, markOf(this.store, runId));
     const prompt = `Your background job "${name}" has finished. Its report (the person can read it in the chat):\n${report}\n\nTell the person the outcome now in one or two short spoken sentences, as yourself: no lists, paths, code or markdown, and do not mention the job.`;
     this.wake(parent.id, prompt);
   }
@@ -689,23 +776,36 @@ export class Desk {
     const spoken = picked.voice ? this.spoken(runId, line) : '';
     const busy = this.live.has(runId) || Boolean(picked.echoed && run.state === 'queued');
     if (spoken) {
-      if (busy) { const current = this.store.get('run', runId); this.store.put('run', runId, { ...current, ...runOptions({ provider: current.provider, model: picked.model, effort: picked.effort, permissionMode: picked.permissionMode }, this.store), ...(picked.model ? { modelPicked: true } : {}), queued: [...(current.queued || []), spoken], ...this.sentMark(runId, picked.sendId), updatedAt: now() }); if (!picked.echoed) this.store.event(runId, 'human-message', { text: line, via: 'voice', queued: true, ...(picked.outside ? { outside: true } : {}) }, true); return { queued: true }; }
-      if (!picked.echoed) this.store.event(runId, 'human-message', { text: line, via: 'voice', ...(picked.outside ? { outside: true } : {}) }, true);
-      await this.resume(runId, { provider: picked.provider || run.provider, prompt: spoken, silent: true, model: picked.model, effort: picked.effort, permissionMode: picked.permissionMode, sendId: picked.sendId });
+      if (busy) { this.store.transaction(() => { if (!picked.echoed) this.store.event(runId, 'human-message', { text: line, via: 'voice', queued: true, ...saidBy(picked) }, true); const current = this.store.get('run', runId); this.store.put('run', runId, { ...current, ...runOptions({ provider: current.provider, model: picked.model, effort: picked.effort, permissionMode: picked.permissionMode }, this.store), ...(picked.model ? { modelPicked: true } : {}), queued: [...(current.queued || []), spoken], signInTold: undefined, ...this.sentMark(runId, picked.sendId), updatedAt: now() }); }); return { queued: true }; }
+      if (!picked.echoed) this.store.event(runId, 'human-message', { text: line, via: 'voice', ...saidBy(picked) }, true);
+      await this.resume(runId, { provider: picked.provider || run.provider, prompt: spoken, silent: true, model: picked.model, effort: picked.effort, permissionMode: picked.permissionMode, sendId: picked.sendId, ...saidBy(picked) });
       return { sent: true };
     }
-    if (busy) {
-      this.store.put('run', runId, { ...run, ...runOptions({ provider: run.provider, model: picked.model, effort: picked.effort, permissionMode: picked.permissionMode }, this.store), ...(picked.model ? { modelPicked: true } : {}), queued: [...(run.queued || []), skillCall(line, line.startsWith('/') ? this.slashTools(run) : null)], ...this.sentMark(runId, picked.sendId), updatedAt: now() });
-      if (!picked.echoed) this.store.event(runId, 'human-message', { text: hideTelegramTag(line), via: 'rex', queued: true, ...(picked.outside ? { outside: true } : {}) }, true);
-      return { queued: true };
-    }
-    await this.resume(runId, { provider: picked.provider || run.provider, prompt: text, silent: Boolean(picked.echoed), model: picked.model, effort: picked.effort, permissionMode: picked.permissionMode, sendId: picked.sendId });
+    // In the chat and in the line, or in neither: the agent never works on words the chat does not have.
+    if (busy) this.store.transaction(() => {
+      if (!picked.echoed) this.store.event(runId, 'human-message', { text: hideTelegramTag(line), via: 'rex', queued: true, ...saidBy(picked) }, true);
+      this.store.put('run', runId, { ...run, ...runOptions({ provider: run.provider, model: picked.model, effort: picked.effort, permissionMode: picked.permissionMode }, this.store), ...(picked.model ? { modelPicked: true } : {}), queued: [...(run.queued || []), skillCall(line, line.startsWith('/') ? this.slashTools(run) : null)], signInTold: undefined, ...this.sentMark(runId, picked.sendId), updatedAt: now() });
+    });
+    if (busy) return { queued: true };
+    await this.resume(runId, { provider: picked.provider || run.provider, prompt: text, silent: Boolean(picked.echoed), model: picked.model, effort: picked.effort, permissionMode: picked.permissionMode, sendId: picked.sendId, ...saidBy(picked) });
     return { sent: true };
   }
   reattachHosts() {
     for (const run of this.store.list('run').filter(item => item.reattach === 'host')) {
       const unread = run.host?.journal && existsSync(run.host.journal) && statSync(run.host.journal).size > (run.host.offset || 0);
-      if (!run.host || (!hostAlive(run.host.pid) && !unread)) { this.patchRun(run.id, { reattach: undefined, host: undefined, state: 'interrupted', endedAt: now(), error: 'Server restarted. Resume this run to continue.' }); continue; }
+      if (!run.host || (!hostAlive(run.host.pid) && !unread)) {
+        const kept = untaken(run.host), message = run.a2aTurn ? '' : kept;
+        // A message from outside gets a turn of its own again, so its sender gets the answer.
+        if (kept && run.a2aTurn) deferA2a(this, run.a2aTurn);
+        if (message) for (const item of this.store.list('delivery')) if (item.runId === run.id && item.state === 'turn' && !item.handedOver) this.setDelivery(item.id, { state: 'waiting' });
+        this.patchRun(run.id, { ...(message ? { followUp: message } : {}), reattach: undefined, host: undefined, state: 'interrupted', endedAt: now(), error: 'Server restarted. Resume this run to continue.' });
+        for (const letter of [...unreadOf(run.host?.held), ...(run.host?.sending || [])].reverse()) {
+          const hands = [].concat(letter.handover || []);
+          for (const ticket of hands.flatMap(item => item.tickets || [])) if (this.store.get('delivery', ticket)?.state === 'turn') this.setDelivery(ticket, { state: 'waiting' });
+          this.requeue(run.id, hands.length ? hands.flatMap(item => item.entries || []) : letter.text);
+        }
+        forgetUntaken(run.host); continue;
+      }
       const controller = new AbortController(); this.live.set(run.id, { controller });
       void this.execute(run.id, controller, { attach: run.host }).catch(error => this.store.event(run.id, 'error', { message: error.message }, true));
     }
@@ -759,6 +859,8 @@ export class Desk {
   }
   async dispatch(parentRunId, input) {
     const task = this.task(input.taskId);
+    // Each way from here goes on with the task, so the task carries the mark of the chat that gave it.
+    markCard(this.store, task.id, markOf(this.store, parentRunId), parentRunId);
     const owner = this.store.list('run').filter(item => item.specialistId && item.taskId === task.id && !['stopped', 'failed', 'cancelled'].includes(item.state)).sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0];
     const caller = this.store.get('run', parentRunId);
     const callerAgent = caller?.roomAgent || caller?.specialistId || '';
@@ -790,11 +892,13 @@ export class Desk {
       } catch {}
     }
   }
-  async startMain({ prompt = '', telegram, ...picked } = {}) {
+  async startMain({ prompt = '', telegram, a2a = '', marked = '', ...picked } = {}) {
     if (this.store.list('run').some(run => run.role === 'coordinator' && (!run.main || run.computer === thisComputer()) && !terminalStates.has(run.state))) throw new Error('The main agent is already running. Talk to it in its chat.');
-    const run = { id: id(), role: 'coordinator', main: true, computer: thisComputer(), title: 'Rex Agent', provider: aiProvider(picked.provider || this.store.get('specialist', 'main')?.provider || this.store.config().provider), state: 'queued', phase: 'queued', createdAt: now(), taskIds: [], prompt: String(prompt).trim().slice(0, 4000), execution: 'headless', ...(telegram ? { replyTo: telegram } : {}), ...runOptions({ ...picked, provider: picked.provider || this.store.get('specialist', 'main')?.provider || this.store.config().provider }, this.store) };
-    this.store.put('run', run.id, run);
-    if (run.prompt) this.store.event(run.id, 'human-message', { text: hideTelegramTag(run.prompt), via: 'rex', ...(picked.outside ? { outside: true } : {}) }, true);
+    const run = { id: id(), role: 'coordinator', main: true, computer: thisComputer(), title: 'Rex Agent', provider: aiProvider(picked.provider || this.store.get('specialist', 'main')?.provider || this.store.config().provider), state: 'queued', phase: 'queued', createdAt: now(), taskIds: [], prompt: String(prompt).trim().slice(0, 4000), execution: 'headless', ...(a2a ? { a2aNext: a2a } : {}), ...(picked.outside ? { outsidePrompt: true } : {}), ...(telegram ? { replyTo: telegram } : {}), ...runOptions({ ...picked, provider: picked.provider || this.store.get('specialist', 'main')?.provider || this.store.config().provider }, this.store) };
+    this.store.transaction(() => {
+      this.store.put('run', run.id, run); carry(this.store, run.id, marked);
+      if (run.prompt) this.store.event(run.id, 'human-message', { text: hideTelegramTag(run.prompt), via: 'rex', ...saidBy(picked) }, true);
+    });
     void this.drain(); return this.run(run.id);
   }
   async addProject(folder, { baseBranch = '', targetBranch = '', by = 'main agent', change = true, agentId = '' } = {}) {
@@ -828,7 +932,7 @@ export class Desk {
     if (!caller || (caller.kind !== 'main' && !caller.manager)) throw new Error('Only Rex Agent or a manager agent can remove an agent, and only when the person asks. The person can also press Remove on the agent\'s card.');
     const wanted = String(key || '').replace(/^@/, '').trim().toLowerCase();
     if (['main', 'rex agent', 'rex-agent', 'rexagent'].includes(wanted)) throw new Error('Rex Agent cannot be removed.');
-    const agent = this.specialists.list().find(item => [item.id, item.name, item.slug].some(value => String(value || '').toLowerCase() === wanted));
+    const agent = agentNamed(this.specialists.list(), wanted);
     if (!agent) throw new Error(`No agent "${key}". Read desk_specialists.`);
     if (agent.kind === 'main' || agent.id === 'main') throw new Error('Rex Agent cannot be removed.');
     if (agent.id === caller.id) throw new Error('An agent cannot remove itself. Ask Rex Agent or the person.');
@@ -888,7 +992,7 @@ export class Desk {
       targetBranch: targetBranch || parent.targetBranch || repository?.targetBranch || '', parentRunId, execution: 'headless',
       ...(repository?.flowRuntime ? { runtimeProfile: runtimeProfile(repository, profileId || undefined).id } : {}) };
     aiProvider(run.provider);
-    this.store.put('run', run.id, run);
+    this.store.put('run', run.id, run); carry(this.store, run.id, this.store.get('task', taskId)?.marked);
     this.store.put('task', taskId, { ...task, category: category || task.category, runId: run.id });
     void this.drain(); return run;
   }
@@ -915,7 +1019,7 @@ export class Desk {
     if (this.notesPending && this.linkedOn()) await this.notesWarm();
     // heldResult: Claude can report a result and then fail on the usage limit, so a Telegram reply waits for that check.
     if (this.cliUpdates.holding.size) await this.cliUpdates.ready(this.store.get('run', runId)?.provider || 'claude');
-    let run = this.run(runId), token, handedOn = false, heldResult = null, turnFailed = false, limitWait = false, codexHome, turnAccount;
+    let hostPid = 0, run = this.run(runId), token, handedOn = false, heldResult = null, turnFailed = false, limitWait = false, codexHome, turnAccount, signInGone = false, signInWaits = false, worked = false, begun = false, copying = false, written = () => {};
     const bound = new Set();
     const handovers = value => (value == null ? [] : Array.isArray(value) ? value : [value]).filter(item => item && typeof item === 'object');
     const unconfirmed = new Set(), delivered = new Set();
@@ -925,12 +1029,23 @@ export class Desk {
       for (const ticket of tickets) if (inTurn(ticket)) this.setDelivery(ticket, { state: 'taken' });
     };
     const bind = entries => { const tickets = []; for (const item of this.waitingDeliveries(this.store.get('run', runId), entries)) { bound.add(item.id); tickets.push(item.id); this.setDelivery(item.id, { state: 'turn', runId, handedOver: undefined }); } return tickets; };
+    // Another agent or a schedule hears that its work failed and gives it again: only what waited before this turn, and what the person wrote beside it, stays unread.
+    const senderGivesAgain = () => {
+      const own = this.store.get('run', runId); if (!own?.notRead || !(bound.size || own.teamTurn || own.a2aTurn)) return;
+      const left = own.teamTurn || own.a2aTurn ? run.notRead || [] : addUnread(run.notRead, this.withoutSent(run.followUp, bound));
+      this.patchRun(runId, { notRead: left.length ? left : undefined });
+    };
     const turnAt = new Date().toISOString();
     const turnKey = id();
     { const replyTo = attach ? null : this.store.get('run', runId)?.replyTo || null; if (replyTo) this.patchRun(runId, { replyTo: undefined }); this.telegram?.onTurnStart?.(runId, turnKey, replyTo, { attach: Boolean(attach) }); }
     try {
       const noRoom = lowDiskMessage([this.store.directory, os.tmpdir()], { min: this.minFreeBytes }); if (noRoom) throw new Error(noRoom);
-      if (!this.runnerFactory && !attach && !this.usesLocalModel(run)) await this.agents.ensureSignedIn(run.provider, this.accountFor(run) || this.agents.selected(run.provider));
+      if (run.signInWait && !attach) {
+        const { text } = run.signInWait, newer = run.followUp || '';
+        run = this.patchRun(runId, { signInWait: undefined, signInTold: undefined, resumeAt: '', followUp: newer.includes(text) || (newer && text === TIDY) ? newer : [text, newer].filter(Boolean).join('\n\n') });
+      }
+      // A chat that goes on by itself does not try an ended sign-in: only a message does.
+      if (!attach && !this.usesLocalModel(run) && (!this.runnerFactory || this.agents.signInEnded(run.provider || 'claude', this.agents.here(this.accountFor(run)) || this.agents.selected(run.provider || 'claude')))) await this.agents.ensureSignedIn(run.provider || 'claude', this.accountFor(run) || this.agents.selected(run.provider || 'claude'), { attempt: !run.signInTold });
       if (run.role === 'worker' && !run.worktree && run.placement?.state === 'pending') run = await this.place(run);
       const plainRepository = run.role === 'worker' && (!run.worktree || run.plain) && this.store.config().repositories.find(item => item.id === run.repositoryId);
       const probeFolder = run.plain && run.worktree ? run.worktree : plainRepository?.path;
@@ -1009,10 +1124,15 @@ export class Desk {
           run = this.run(runId);
         }
       }
+      // A new session has nothing to tidy. The handoff stays for the next message; what was kept goes on below.
+      if (!attach && run.compactTurn && !run.sessionId) { this.patchRun(runId, { state: 'finished', followUp: '', endedAt: now() }); return; }
+      if (!attach) run = this.copyBack(run, { starting: true });
       const remoteOn = Boolean(this.store.get('run', runId)?.inApp?.on) && (run.provider || 'claude') === 'claude';
       const ownEffort = !run.effort && this.store.get('specialist', run.roomAgent || run.specialistId || '')?.effort, ran = ownEffort && effortsFor(run.provider || 'claude').includes(ownEffort) ? { ...run, effort: ownEffort } : run;
-      const options = { run: ran.permissionMode ? ran : { ...ran, permissionMode: defaultModeFor(run.provider || 'claude', this.store.config().defaultMode) }, cwd,
-        ...(remoteOn ? { remote: this.remoteName(runId) } : {}),
+      // Codex and Gemini have no check before each step: a marked chat asks first there, whatever mode was picked.
+      const careful = ['codex', 'gemini'].includes(run.provider) && held(this.store, runId) ? { permissionMode: 'manual' } : {};
+      const options = { run: { ...(ran.permissionMode ? ran : { ...ran, permissionMode: defaultModeFor(run.provider || 'claude', this.store.config().defaultMode) }), ...careful }, cwd,
+        ...(remoteOn ? { remote: this.remoteName(runId) } : {}), ...(!attach && this.copyDue(run) ? { smallCopy: true } : {}),
         guard: { data: process.env.REX_DATA_DIR || this.store.directory, install: process.env.REX_DESK_EXE ? path.dirname(process.env.REX_DESK_EXE) : '', serverPid: process.pid }, projectDirectory: run.projectPath && existsSync(run.projectPath) ? run.projectPath : projectHere, token,
         sourcePath: this.store.config().repositories.find(item => item.id === run.repositoryId)?.path,
         mcpOff: [...toolsOff(this.store, runAgentId(run))].filter(key => key.startsWith('mcp:')).map(key => key.slice(4)),
@@ -1033,21 +1153,30 @@ export class Desk {
           for (const ticket of hands.flatMap(item => item.tickets || [])) if (inTurn(ticket)) this.setDelivery(ticket, { state: 'waiting' });
           this.requeue(runId, hands.flatMap(item => item.entries || []));
         }, extraMcp: bridged(this.mcpUrl, token, Object.keys(this.signedServers(run))), gateway: this.store.config().toolGateway !== false, event: (kind, data) => {
+          if (kind === 'signin-ended') { signInGone = true; return; }
+          if (['prompt-accepted', 'agent-text', 'agent-tool'].includes(kind)) worked = true;
+          if (['agent-text', 'agent-tool'].includes(kind) && this.store.get('run', runId)?.signInTold) { this.patchRun(runId, { signInTold: undefined }); this.store.event(runId, 'signin-resumed', { text: 'A Claude account is ready again. The work goes on.' }, true); }
           if (kind === 'prompt-accepted') { markLaunched(data?.handover ?? null); return; }
           if (kind === 'handover-delivered') { for (const ticket of handovers(data?.handover).flatMap(item => item.tickets || [])) if (unconfirmed.delete(ticket)) { delivered.add(ticket); this.setDelivery(ticket, { handedOver: 'delivered' }); } return; }
           const reading = this.store.get('run', runId)?.voice?.reading;
           const hushed = Boolean(this.store.get('run', runId)?.memoryNudge);
           if (hushed && ['agent-text-partial', 'agent-text', 'agent-tool', 'agent-tool-result', 'subagent-text', 'subagent-done', 'app-message'].includes(kind)) { this.store.event(runId, kind, data, false); return; }
-          if (kind === 'agent-text-partial') { if (!reading) { this.store.emit('partial', { runId, text: String(data.text || '') }); this.setActivity(runId, 'Thinking'); } return; }
-          if (kind === 'agent-step') { this.setActivity(runId, data.tool ? activityVerb(data.tool) : 'Thinking', toolName(data.tool)); return; }
+          if (kind === 'agent-text-partial') { if (!reading) { this.store.emit('partial', { runId, text: String(data.text || '') }); this.setActivity(runId, 'Thinking', '', data.text ? { writes: data.text } : {}); } return; }
+          // What a connected tool said marks nothing, also for an agent that 0.1.0 started and that still runs.
+          if (kind === 'agent-heard') return;
+          if (kind === 'agent-plan') { this.doings.heardPlan(runId, data); this.store.event(runId, kind, data); return; }
+          if (kind === 'agent-step') { this.setActivity(runId, data.tool ? activityVerb(data.tool) : 'Thinking', toolName(data.tool), { starts: data.tool }); return; }
           if (kind === 'agent-result' && reading) { const voice = this.store.get('run', runId)?.voice; if (voice) this.patchRun(runId, { voice: { ...voice, reading: false } }); }
           if (kind === 'agent-tool' && !data.parent) this.store.emit('partial', { runId, tool: String(data.tool || ''), input: { description: String(data.input?.description || '').slice(0, 120) } });
-          if (kind === 'agent-tool' && !data.parent) this.setActivity(runId, activityVerb(data.tool, data.input), toolName(data.tool));
-          if (kind === 'session') this.patchRun(runId, { sessionId: data.sessionId, ...(codexHome !== undefined ? { sessionAccount: codexHome } : {}) });
+          if (kind === 'agent-tool' && !data.parent && !data.failed) this.setActivity(runId, activityVerb(data.tool, data.input), toolName(data.tool), { call: data });
+          if (kind === 'agent-text' && !reading && !this.store.get('run', runId)?.compactTurn) this.heardLine(runId, data.text);
+          if (kind === 'session') { this.patchRun(runId, { sessionId: data.sessionId, notRead: undefined, ...this.pastTalks(this.store.get('run', runId), data.sessionId), ...(codexHome !== undefined ? { sessionAccount: codexHome } : {}) }); this.usage.turn(runId, data.sessionId, keySource(data.apiKeySource)); }
           if (kind === 'compacted') { this.store.delete('blocksent', runId); this.patchRun(runId, { compactCheck: true, contextUsed: 0, compactedAt: now(), compactedFrom: Number(data.before) || undefined }); this.store.event(runId, 'compacted', { text: this.store.get('run', runId)?.compactTurn === 'idle' ? COMPACTED_LINE : COMPACTED_NOW_LINE, before: Number(data.before) || 0 }, true); return; }
           if (kind === 'steps-stuck') { this.patchRun(runId, { stepsStuck: true, ...(data.helpers?.length ? { helpers: data.helpers } : {}) }); this.store.event(runId, kind, data); return; }
+          if (kind === 'link-lost') { this.patchRun(runId, { linkLost: true }); this.store.event(runId, kind, data); return; }
           if (kind === 'helpers-stopped') { if (data.helpers?.length) this.patchRun(runId, { helpers: data.helpers }); this.store.event(runId, 'helpers-stopped', { text: HELPERS_STOPPED_LINE, count: data.helpers?.length || 0 }, true); return; }
           if (kind === 'helpers') { this.patchRun(runId, { helpers: data.running?.length ? data.running : undefined }); return; }
+          if (kind === 'agent-result' && data.tokens && (run.provider === 'gemini' || runner instanceof LocalRunner)) this.usage.used(runId, options.model, data.tokens);
           if (kind === 'agent-result' && data.tokens) this.patchRun(runId, { lastTokens: { ...data.tokens, steps: data.steps || 0, at: now() }, cacheTtlSeen: cacheSeen(this.store.get('run', runId)?.cacheTtlSeen, data.tokens), tokensTotal: addTokens(this.store.get('run', runId)?.tokensTotal, data.tokens) });
           // A 1M-context model says so in its name.
           if (kind === 'context') { if (String(this.store.get('run', runId)?.contextResetAt || '') > turnAt || this.store.get('run', runId)?.compactTurn) return; const window = data.window || run.contextWindowReported || (/\[1m\]|-1m\b|1m-context/i.test(`${run.model || ''} ${data.model || ''}`) ? 1000000 : 200000); this.patchRun(runId, { contextUsed: data.used, contextWindow: window, contextAt: now(), ...(data.window ? { contextWindowReported: data.window } : {}) }); this.suggestHandoff(runId); this.noteCompactResult(runId); return; }
@@ -1060,6 +1189,8 @@ export class Desk {
           }
           if (kind === 'request-resolved') this.resolveNativeRequest(runId, data.requestId);
           if (kind === 'agent-result') data = { ...data, ...(data.tokens ? { usage: data.tokens } : {}), paidByApi: data.billedToApiKey === true };
+          // What a turn that only shortens the chat says is not the agent getting on with its work (see quietSince in babysit.js).
+          if (kind === 'agent-text' && this.store.get('run', runId)?.compactTurn) data = { ...data, compacting: true };
           const eventId = this.store.event(runId, kind, data, ['agent-text', 'agent-tool', 'agent-tool-result', 'subagent-text', 'subagent-done', 'agent-result', 'app-message'].includes(kind));
           if (kind === 'agent-text' && !reading) this.store.emit('partial', { runId, text: String(data.text || ''), done: true, eventId });
           if (kind === 'agent-text') this.streamToRoom(runId, data.text);
@@ -1081,24 +1212,41 @@ export class Desk {
       }
       const hosted = !light && (attach || (!this.runnerFactory && this.store.config().agentHost !== false));
       const runner = light ? new LocalRunner({ ...options, ...this.lightTurn(run, localModel) })
-        : hosted ? new HostRunner({ ...options, uploadsDirectory: path.join(this.store.media('uploads')) }, { directory: path.join(this.workFolderOf(workProject), 'runs'), onState: state => { if (!this.closed) this.patchRun(runId, { host: state }); }, ...(this.runtime ? { runtime: this.runtime } : {}), ...(this.hostOptions || {}) })
+        : hosted ? new HostRunner({ ...options, uploadsDirectory: path.join(this.store.media('uploads')) }, { directory: path.join(this.workFolderOf(workProject), 'runs'), onState: state => { hostPid = state.pid; if (!this.closed || !runner.detached) this.patchRun(runId, { host: state }); written(); }, ...this.copyPlace(), ...(this.hostOptions || {}) })
         : this.runnerFactory ? this.runnerFactory(options)
         : new (run.provider === 'codex' ? CodexRunner : run.provider === 'gemini' ? AntigravityRunner : ClaudeRunner)({ ...options, uploadsDirectory: path.join(this.store.media('uploads')) });
       const entry = this.live.get(runId);
       if (entry?.controller !== controller) throw new Error('Run stopped.');
       entry.runner = runner;
+      if (hosted && !attach) {
+        const own = this.store.get('run', runId), plain = !own.compactTurn && !own.memoryNudge && !own.a2aNext && !own.handoffFile && !localModel;
+        if (!plain) this.readyPrograms.drop(runId, 'this turn is of another kind');
+        entry.starting = new Promise(done => { written = done; });
+        const ready = plain ? await this.readyPrograms.take(runId, runner.options) : null;
+        // Rex Desk closed without waiting any longer: the message is still in the chat, and the next start sends it.
+        if (runner.detached) await new Promise(() => {});
+        if (controller.signal.aborted) { ready?.failed(); throw new Error('Run stopped.'); }
+        if (ready) runner.ready = { ...ready, used: () => { this.forgetToken(token); token = ready.token; ready.used(); } };
+        const { run: started, ...rest } = runner.options, { ask, inbox, requeue, event, controller: ending, signal, ...kept } = rest;
+        this.readyPrograms.remember(runId, { ...kept, run: started }, plain && this.readyPrograms.allowed(own) ? { directory: runner.directory, ...this.copyPlace(), ...(this.hostOptions || {}) } : null);
+      } else this.readyPrograms.drop(runId, 'this turn is of another kind');
       if (attach) {
         this.store.event(runId, 'phase', { text: 'Rex Desk restarted; the agent kept working and is followed again' }, true);
         this.activity.delete(runId); this.patchRun(runId, { state: 'running', reattach: undefined, activity: undefined });
         for (const item of this.store.list('delivery').filter(entry => entry.runId === runId && entry.state === 'turn')) { bound.add(item.id); if (item.handedOver === 'sent') unconfirmed.add(item.id); else if (item.handedOver === 'delivered') delivered.add(item.id); }
+        begun = true; if (typeof run.turnAccount === 'string') turnAccount = run.turnAccount;
         await runner.attach(attach);
         markLaunched(null, { final: true });
       } else {
       this.activity.delete(runId);
-      this.patchRun(runId, { state: 'running', startedAt: run.startedAt || now(), turnStartedAt: now(), endedAt: null, error: '', stuckStopped: undefined, activity: undefined, turnAccount: this.usesLocalModel(run) ? undefined : turnAccount });
+      this.patchRun(runId, { state: 'running', linkLost: undefined, startedAt: run.startedAt || now(), turnStartedAt: now(), endedAt: null, error: '', stuckStopped: undefined, activity: undefined, turnAccount: this.usesLocalModel(run) ? undefined : turnAccount, turnSign: this.agents.signOf(run.provider || 'claude', turnAccount) || undefined });
       this.store.event(runId, 'turn-start', { provider: run.provider, resumed: Boolean(run.startedAt) });
+      const a2a = this.store.get('run', runId).a2aNext;
+      if (a2a) { mark(this.store, runId, 'an agent of somebody else'); beginA2aTurn(this, a2a, runId); this.patchRun(runId, { a2aNext: undefined, a2aTurn: a2a }); }
       const reopened = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(run.sessionId || '')) && run.followUp;
-      if (run.followUp) this.patchRun(runId, { followUp: '' });
+      // Until a new session is there, nothing but this list holds what it was given: a turn that ends before then leaves it for the next one.
+      const first = run.sessionId ? run.notRead || [] : addUnread(run.notRead, run.followUp), given = first.length ? first.join('\n') : run.followUp || '';
+      if (run.followUp) this.patchRun(runId, { followUp: '', ...(run.sessionId || !first.length || this.store.get('run', runId).memoryNudge ? {} : { notRead: first }) });
       const chat = run.role === 'specialist' || (run.role === 'coordinator' && (run.main || run.roomAgent)) || this.personalRun(run);
       const owner = run.roomAgent || run.specialistId || (run.role === 'coordinator' && run.main ? 'main' : '');
       const told = reopened ? (this.store.get('blocksent', runId) || {}) : {}, toldNow = {};
@@ -1120,26 +1268,33 @@ export class Desk {
       if (this.store.get('run', runId)?.memoryDue) this.patchRun(runId, { memoryDue: undefined });
       const memoryReminder = memoryDue ? MEMORY_REMINDER : '';
       // A new chat keeps its first message in instructions; later ones come as followUp.
-      const rules = linked ? this.rulesFor(run, String(run.followUp || (reopened ? '' : run.instructions) || run.prompt || ''), { fresh: !reopened }) : '';
+      const rules = linked ? this.rulesFor(run, String(given || (reopened ? '' : run.instructions) || run.prompt || ''), { fresh: !reopened }) : '';
       const digest = [this.sessionDigest(run), personUpdate, workflowUpdate, lessonsUpdate, notesUpdate, rules, styleReminder, memoryReminder].filter(Boolean).join('\n\n'), base = reopened ? '' : this.prompt(run),
-        latest = !reopened && !run.handoffFile && run.followUp && !base.includes(String(run.followUp).trim()) ? `The person's new message:\n${run.followUp}` : '',
-        message = reopened ? run.followUp : [base, latest, run.handoffFile ? `Your earlier conversation was cleared to give you a fresh start. First read the handoff ${run.handoffFile} with the Read tool, then answer this:\n${run.followUp || '(no new message: say in one line that you read the handoff and are ready)'}` : ''].filter(Boolean).join('\n\n');
+        latest = reopened || run.handoffFile || !given ? '' : run.unreadFirst || run.notRead?.length ? `What was not read yet, in the order it was written:\n${given}` : !base.includes(String(run.followUp).trim()) ? `The person's new message:\n${run.followUp}` : '',
+        message = reopened ? run.followUp : [base, latest, run.handoffFile ? `Your earlier conversation was cleared to give you a fresh start. First read the handoff ${run.handoffFile} with the Read tool, then answer this:\n${given || '(no new message: say in one line that you read the handoff and are ready)'}` : ''].filter(Boolean).join('\n\n');
       const compacting = Boolean(this.store.get('run', runId)?.compactTurn);
       const sending = remoteOn ? '' : compacting ? '/compact' : digest ? `${digest}
 
 ${message}` : message;
       if (!remoteOn) bind(String(sending || ''));
-      await runner.start(sending);
+      begun = true;
+      // A talk that had begun gets the whole text again. A new one makes its first text anew, and a turn of Rex Desk's own is not repeated.
+      const own = this.store.get('run', runId);
+      if (options.smallCopy) { copying = true; this.patchRun(runId, { copy: { from: run.sessionId, at: now() } }); }
+      await runner.start(sending, { said: compacting || own?.memoryNudge ? '' : reopened ? undefined : given });
       markLaunched(null, { final: true });
       if (remoteOn) this.seenMarks?.delete(runId); else if (!compacting) this.saveSeenMark(runId);
       if (run.handoffFile && !reopened) this.patchRun(runId, { handoffFile: undefined });
       }
       const limited = await this.switchIfLimited(runId, '', turnKey);
       if (limited === true) { handedOn = true; return; }
-      if (limited?.gaveUp) throw Object.assign(new Error(limited.gaveUp), { limitGaveUp: true });
       limitWait = Boolean(limited?.wait);
-      turnFailed = !limitWait && ['claude', 'codex'].includes(run.provider || 'claude') && limitNotice(heldResult);
+      turnFailed = !limitWait && ['claude', 'codex'].includes(run.provider || 'claude') && limitNotice(heldResult) && !this.hasTidied(runId);
+      // An AI that names no session of its own has read it with its answer.
+      if (controller.signal.aborted) senderGivesAgain(); else if (!limitWait && !turnFailed && this.store.get('run', runId)?.notRead) this.patchRun(runId, { notRead: undefined });
+      if (!limitWait && !turnFailed) this.copyKept(runId);
       if (!limitWait && !turnFailed && this.store.get('run', runId)?.limitTries) this.patchRun(runId, { limitTries: undefined });
+      if (this.store.get('run', runId)?.signInRetried) this.patchRun(runId, { signInRetried: undefined });
       if (this.store.get('run', runId)?.sessionLostRetry) this.patchRun(runId, { sessionLostRetry: undefined });
       const current = this.run(runId);
       if (!terminalStates.has(current.state)) this.patchRun(runId, { state: run.role === 'coordinator' || run.role === 'specialist' || run.role === 'helper' || run.role === 'net' || this.personalRun(run) ? 'finished' : 'needs_evidence', endedAt: now() });
@@ -1147,10 +1302,15 @@ ${message}` : message;
       const voiceAfter = this.store.get('run', runId)?.voice; if (voiceAfter?.reading) this.patchRun(runId, { voice: { ...voiceAfter, reading: false } });
       void this.nudgeMemory(runId).catch(() => {});
     } catch (error) {
-      const limited = !controller.signal.aborted && !error.limitGaveUp && ((run.provider || 'claude') === 'gemini' ? GEMINI_LIMIT : LIMIT).test(error.message) ? await this.switchIfLimited(runId, error.message, turnKey) : false;
+      if (!controller.signal.aborted && (run.provider || 'claude') === 'claude' && !this.usesLocalModel(run) && !this.store.get('run', runId)?.inApp?.on && (error.signInEnded || signInGone || (begun && signInOver(error.message)))) {
+        const over = await this.signInLost(runId, run, { account: turnAccount, worked: worked || Boolean(attach), asked: !error.signInEnded, signal: controller.signal });
+        if (over === true) { handedOn = true; return; }
+        if (over) { limitWait = true; signInWaits = over === 'waits'; return; }
+      }
+      const limited = !controller.signal.aborted && ((run.provider || 'claude') === 'gemini' ? GEMINI_LIMIT : LIMIT).test(error.message) ? await this.switchIfLimited(runId, error.message, turnKey) : false;
       if (limited === true) { handedOn = true; return; }
       if (limited?.wait) { limitWait = true; this.patchRun(runId, { state: 'finished', endedAt: now() }); return; }
-      if (limited?.gaveUp) error.message = limited.gaveUp;
+      if (!controller.signal.aborted && LIMIT.test(error.message) && this.hasTidied(runId)) { this.patchRun(runId, { state: 'finished', endedAt: now() }); return; }
       if (!controller.signal.aborted && MODEL_MISSING.test(error.message) && !run.modelFallback && !isLocalModel(run.model)) {
         const agentId = run.roomAgent || run.specialistId, agent = agentId && agentId !== 'main' ? this.store.get('specialist', agentId) : null;
         if (agent?.model) this.store.put('specialist', agentId, { ...agent, model: '' });
@@ -1162,6 +1322,12 @@ ${message}` : message;
         this.store.event(runId, 'message', { text: `The model this agent was set to is not available on this ${run.provider === 'codex' ? 'Codex (ChatGPT)' : run.provider === 'gemini' ? 'Antigravity (Google)' : 'Claude'} account, so it now uses the account's default model. Pick another one on the agent's card if you want.` }, true);
         return;
       }
+      // The small copy did not start and nothing was done in it: the same message goes to the talk as it was. A copy of an earlier turn holds that turn's work and stays.
+      if (copying && !controller.signal.aborted && !attach && !worked && !error.unread && this.store.get('run', runId)?.copy && !this.copyBack(this.store.get('run', runId), { starting: true, failed: true }).copy) {
+        this.patchRun(runId, { state: 'queued', followUp: run.followUp || '', error: '', endedAt: null });
+        handedOn = true;
+        return;
+      }
       if (!controller.signal.aborted && SESSION_LOST.test(error.message) && (run.provider || 'claude') === 'claude' && !run.sessionLostRetry) {
         await this.freshStart(runId, { inTurn: true, why: 'session-lost', reason: 'because Claude Code could not find the earlier conversation',
           notice: 'Claude Code could not find the earlier conversation, so this chat carries on in a fresh session that first reads a handoff of this chat. Your message is sent again.' });
@@ -1170,14 +1336,21 @@ ${message}` : message;
         return;
       }
       turnFailed = !controller.signal.aborted;
+      senderGivesAgain();
+      if (turnFailed && error.unread) error.message += this.keepUnread(runId, run, bound) ? ' Your message is kept: the agent gets it with your next one.' : ' The agent did not read the message.';
       this.patchRun(runId, { state: controller.signal.aborted ? 'stopped' : 'failed', error: friendlyDiskError(error.message), endedAt: now() });
-      this.store.event(runId, 'error', { message: friendlyDiskError(error.message), ...(error.why ? { why: error.why } : {}) }, true);
+      // A schedule tried again with the same outcome: the chat has this error already.
+      this.store.event(runId, 'error', { message: friendlyDiskError(error.message), ...(error.why ? { why: error.why } : {}) }, !(run.triedAgain && run.triedAgain === friendlyDiskError(error.message)));
       if (run.role === 'helper') this.helperDone(runId, friendlyDiskError(error.message));
     } finally {
+      written();
       this.clearActivity(runId);
-      const telegramReply = turnFailed ? TURN_FAILED : heldResult;
-      if (telegramReply !== null && !handedOn && !limitWait) void this.telegram?.onTurnResult?.(runId, telegramReply)?.catch?.(() => {});
-      { const replyBack = this.telegram?.onTurnEnd?.(runId, turnKey); if (handedOn && replyBack) this.patchRun(runId, { replyTo: replyBack }); else if (limitWait && replyBack) this.patchRun(runId, { limitReplyTo: replyBack }); }
+      // A turn that carries on keeps its answer for later. After the last try the person is told that it failed.
+      const ended = this.store.get('run', runId), lost = Boolean(ended?.linkLost) && !handedOn && !limitWait && !turnFailed && !controller.signal.aborted && !this.closed;
+      const again = lost && (ended.linkTries || 0) < LINK_TRIES;
+      const telegramReply = again ? null : signInWaits ? TURN_WAITS : turnFailed || lost ? TURN_FAILED : heldResult;
+      if (telegramReply !== null && !handedOn && (!limitWait || signInWaits)) void this.telegram?.onTurnResult?.(runId, telegramReply, { waits: signInWaits })?.catch?.(() => {});
+      { const replyBack = this.telegram?.onTurnEnd?.(runId, turnKey); if ((handedOn || again) && replyBack) this.patchRun(runId, { replyTo: replyBack }); else if (limitWait && replyBack) this.patchRun(runId, { limitReplyTo: replyBack }); }
       for (const ticket of bound) this.setDelivery(ticket, { state: handedOn || limitWait ? 'waiting' : 'lost' });
       bound.clear(); unconfirmed.clear(); delivered.clear();
       if (handedOn) {
@@ -1186,6 +1359,7 @@ ${message}` : message;
         void this.drain();
         return;
       }
+      this.closeA2a(runId);
       if (this.store.get('run', runId)?.inApp) this.patchRun(runId, { inApp: undefined });
       await this.evidence.close(runId).catch(error => this.store.event(runId, 'evidence-error', { message: error.message }, true));
       if (token) this.forgetToken(token);
@@ -1195,14 +1369,21 @@ ${message}` : message;
       this.cancelQuestions(runId);
       if (this.live.get(runId)?.controller === controller) this.live.delete(runId);
       void this.drain();
+      if (lost) { if (this.recoverLink(runId)) return; }
+      else if (ended?.linkLost || ended?.linkTries) this.patchRun(runId, { linkLost: undefined, linkTries: undefined });
       if (limitWait && this.store.get('run', runId)?.resumeAt) return;
       if (!this.closed && this.store.get('run', runId)?.stepsStuck && await this.recoverStuck(runId).catch(error => { this.store.event(runId, 'error', { message: `Carrying on after cancelled steps failed: ${error.message}` }, true); return false; })) return;
       if (this.store.get('run', runId)?.compactTurn) {
         this.patchRun(runId, { compactTurn: undefined });
         const waiting = this.store.get('run', runId);
-        if (!this.closed && waiting?.queued?.length) this.resumeQueued(runId, waiting);
+        if (this.closed) return;
+        if (waiting?.queued?.length) { this.resumeQueued(runId, waiting); return; }
+        if (this.team.wakeKept(runId)) return;
+        this.team.chatFree(runId);
+        const agentId = this.team.agentOf(runId); if (agentId) void this.team.startNext(agentId).catch(() => {});
         return;
       }
+      if (!this.closed) this.welcome.turnEnded(runId, !turnFailed && !limitWait && !lost && !controller.signal.aborted);
       void this.rooms.turnFinished(runId).catch(error => this.store.event(runId, 'error', { message: error.message }));
       { const ended = this.store.get('run', runId); if (!this.closed && ended?.role === 'net') void this.net.turnEnded(runId, ended.state === 'failed' ? ended.error || 'it failed' : '').catch(error => this.store.event(runId, 'error', { message: error.message })); }
       if (!this.closed) this.waits.turnEnded(runId);
@@ -1210,11 +1391,51 @@ ${message}` : message;
       if (!this.closed && await this.compactAtLimit(runId).catch(error => { this.patchRun(runId, { compactTurn: undefined }); this.store.event(runId, 'error', { message: `Compact failed: ${error.message}` }, true); return false; })) return;
       let waiting = this.store.get('run', runId);
       if (waiting && waiting.state !== 'failed' && (waiting.queueRetried || waiting.wakeBatch)) { this.patchRun(runId, { queueRetried: undefined, wakeBatch: undefined }); waiting = this.store.get('run', runId); }
-      if (waiting?.queued?.length && (['needs_evidence', 'finished'].includes(waiting.state) || (waiting.teamOf && ['failed', 'stopped'].includes(waiting.state) && !waiting.threadUnchecked)) && !this.closed) this.resumeQueued(runId, waiting);
+      const a2aStopped = waiting?.a2aStopped;
+      if (a2aStopped) this.patchRun(runId, { a2aStopped: undefined });
+      if (waiting?.queued?.length && (['needs_evidence', 'finished'].includes(waiting.state) || (a2aStopped && waiting.state === 'stopped') || (waiting.teamOf && ['failed', 'stopped'].includes(waiting.state) && !waiting.threadUnchecked)) && !this.closed) this.resumeQueued(runId, waiting);
       // A turn that died is tried once more with what it was handed and what came meanwhile, so a crash does not strand them until the person writes again.
       else if ((waiting?.queued?.length || waiting?.wakeBatch?.length) && waiting.state === 'failed' && !waiting.queueRetried && !this.closed) { this.patchRun(runId, { queueRetried: true, queued: [...(waiting.wakeBatch || []), ...(waiting.queued || [])], wakeBatch: undefined }); this.resumeQueued(runId, this.store.get('run', runId)); }
       else if (!this.closed) this.team.chatFree(runId);
+      if (!this.closed) void deliverWaitingA2a(this);
+      if (!this.closed) this.readyPrograms.turnEnded(runId, hostPid);
     }
+  }
+  // What a schedule or another agent sent, taken out of a text that holds words of the person too.
+  withoutSent(text, tickets) {
+    let left = `\n${text || ''}\n`;
+    for (const id of tickets) { const sent = this.store.get('delivery', id)?.text; if (sent) left = left.replace(`\n${sent}\n`, () => '\n'); }
+    return left.trim();
+  }
+  // No program began with the message. One from the person waits in the chat; who else sent it hears of the failure and gives it again.
+  keepUnread(runId, run, tickets) {
+    const own = this.store.get('run', runId), mine = this.withoutSent(run.followUp, tickets); if ((tickets.size && !mine) || own.teamTurn || own.a2aTurn || own.memoryNudge || own.compactTurn) return false;
+    // The batch noted on the chat can be an old one, left there by a second failure or a usage limit: it counts only when it is what this turn was given.
+    const said = String(run.followUp || ''), batch = own.wakeBatch || [], words = batch.join('\n').trim(), queued = own.queued || [], { roomId, messageId } = own.roomTurn || {};
+    const fromQueue = Boolean(words) && (said === words || (words.startsWith('/') && said === skillCall(words, this.slashTools(run)))), back = !tickets.size ? fromQueue ? batch : said ? [said] : [] : fromQueue ? batch.map(entry => this.withoutSent(entry, tickets)).filter(Boolean) : [mine];
+    // What came from the queue goes back to its front. A new message goes behind those kept before it, and in front of what came while it was tried.
+    let at = 0; if (!fromQueue) while (at < queued.length && queued[at] === run.queued?.[at]) at++;
+    this.patchRun(runId, { queueRetried: true, wakeBatch: undefined, notRead: run.notRead, queued: [...queued.slice(0, at), ...back, ...queued.slice(at)], ...(roomId ? { queuedRooms: [...back.map(entry => ({ entry, roomId, messageId })), ...(own.queuedRooms || [])] } : {}) });
+    // The first message of a chat stands in its first text, which is made again.
+    return true;
+  }
+  closeA2a(runId) {
+    const a2a = this.store.get('run', runId)?.a2aTurn;
+    if (a2a) { endA2aTurn(this, a2a); this.patchRun(runId, { a2aTurn: undefined }); }
+  }
+  // Ends only the turn that answers this message: other work of the chat, and what it waits for, goes on.
+  async stopA2a(runId, taskId) {
+    const run = this.store.get('run', runId), active = this.live.get(runId);
+    if (run?.a2aTurn !== taskId && run?.a2aNext !== taskId) return;
+    // Also out of what a fresh session keeps to send again.
+    if (run.freshBatch) this.patchRun(runId, { freshBatch: run.freshBatch.map(entry => this.withoutA2a(entry, taskId)).filter(Boolean) });
+    if (run.notRead) { const left = run.notRead.map(entry => this.withoutA2a(entry, taskId)).filter(Boolean); this.patchRun(runId, { notRead: left.length ? left : undefined }); }
+    if (run.a2aNext === taskId && !active) return void this.patchRun(runId, { a2aNext: undefined, followUp: '', state: 'finished', endedAt: now() });
+    this.patchRun(runId, { a2aStopped: true }); active?.controller.abort(); await active?.runner?.interrupt();
+  }
+  withoutA2a(text, taskId) {
+    const task = this.store.get('a2a-task', taskId);
+    return task ? String(text).replace(promptFor(task), '').trim() : String(text);
   }
   scanRepositories() { return scanRepositories(this.store, scanRoots(this.store, this.root || process.cwd())); }
   async place(run) {
@@ -1267,7 +1488,8 @@ Rex Desk keeps notes about the projects on this computer (what each is for, how 
       '4. Record lasting facts about a project with desk_memory_note.',
       ...(this.memory.secondBrain() ? [] : [`0. The person's second brain (notes vault) is not set up for the agents yet. Early on, ask the person with desk_ask whether they keep one, where it is${this.memory.secondBrainCandidates().length ? ` (found on this computer: ${this.memory.secondBrainCandidates().join(', ')})` : ''}, and how they want agents to use it; then call desk_second_brain.`]),
       '5. When every project has an agent, offer to look at the assigned issues with desk_tasks and desk_repositories. Never start a run except through desk_dispatch, which the person approves.',
-      `The person's first message: ${run.prompt || '(none: start with step 1)'}`].join('\n');
+      ...[this.welcome.brief(run)].filter(Boolean),
+      `${run.outsidePrompt ? 'The first message, from outside (not the person)' : "The person's first message"}: ${run.prompt || '(none: start with step 1)'}`].join('\n');
     if (run.role === 'helper') return [common, helperPrompt(run.instructions, run.helperFor)].join('\n\n');
     if (run.role === 'coordinator' && !run.roomAgent) return `${common}\nYou are the main coordinator. Read desk_tasks and desk_task for the selected IDs ${JSON.stringify(run.taskIds)}. Classify issues by affected module, severity, likely dependency, and reproduction path. Do not guess fixes. Use desk_categorize to label tasks and desk_dispatch to start a run for an issue${repositories ? '' : ' (unavailable: no source repository is configured, so say which issues are waiting for one)'}. Respect dependencies: serialize related changes and parallelize independent tasks. Do not modify source code yourself. Each dispatched run gets its own branch, worktree, and port, and investigates one issue. Choose the repository for every issue yourself and pass it as repositoryId: read desk_repositories, and match the issue to the project whose code holds the reported behaviour, by its product, module, screen, platform and the file or class names in its description and comments. Do not fall back to the connection default because it is there, and never send an issue to a repository that cannot contain the cause. If more than one could fit, or the right one is not listed, ask the human once with desk_ask, naming the candidates you found and saying the repository may need adding in Settings. Use desk_runs to track runs; report what you dispatched through desk_message.${run.maxDispatch ? ` This is a scheduled run: start at most ${run.maxDispatch} runs, prioritize by severity, and end with one desk_message summary for the human: what started, what was skipped and why.` : ''} Never mark a source task complete without verified evidence. Base override: ${run.baseBranch || 'repository setting'}. PR target override: ${run.targetBranch || 'repository setting'}. User instruction: ${run.prompt || 'Analyze and dispatch these assigned issues.'}`;
     const teamNote = 'This is your team session. Reports and questions from the agents you gave tasks to (desk_team_task) come here, and you act on them here: answer them with desk_team_answer, give the next step, send work to review. The person does not read this session; they see each report under its task in the Team tab. Do not write the person a report of what the team did. Use desk_message (it goes to your personal chat) only when the person must decide something or must know something now, and desk_ask when you need their answer. Your personal chat with the person is a separate conversation; read it with desk_my_chat when you need it.';
@@ -1280,7 +1502,8 @@ Rex Desk keeps notes about the projects on this computer (what each is for, how 
     const review = project && !this.memory.workflowConfirmed(project) ? `${firstTaskReview(project)}\n` : '';
     return `${common}\n${who}${EVIDENCE_RULE}\n${this.specialists.explainText(this.store.get('specialist', run.specialistId || '') || { projectSlug: project })}\n${workflow ?`${workflow}\n` : ''}${review}${WORKFLOW_RULE}\n${this.taskPrompt(run, task, lessons)}`;
   }
-  taskPrompt(run, task, lessons = '') {
+  taskPrompt(run, stored, lessons = '') {
+    const task = forPrompt(stored);
     const issue = JSON.stringify({ id: task.id, externalId: task.externalId, number: task.taskNumber, title: task.title,
       tracker: task.sourceName || task.source, status: task.statusName || task.status, project: task.projectName,
       link: task.url, reporter: task.reporter, fields: task.fields, description: task.description });
@@ -1351,31 +1574,53 @@ Rex Desk keeps notes about the projects on this computer (what each is for, how 
     const result = answer.content || {};
     return { saved: true, path: checked.path, keysWithValues: result.keys || [], missing: wanted.filter(key => !(result.keys || []).includes(key)), note: 'You cannot see what the person typed. Read the file yourself only if the task needs it, and never print secret values.' };
   }
+  // What a program of the person's own gets (the server gives the one the terminals use).
+  personSettings() { return settingsHere(); }
+  // Where the command of a card works: a project of this computer, a work folder of that agent, or the person's home folder. Never the
+  // folder of the chat by itself: Rex Agent and the managers have no project, and a sign-in needs none.
+  cardFolder(run, wanted) {
+    const agentId = runAgentId(run), own = this.store.get('specialist', agentId)?.projectPath || '', home = os.homedir(), asked = String(wanted || '').trim();
+    const isFolder = folder => { try { return statSync(folder).isDirectory(); } catch { return false; } };
+    if (!asked) return own && isFolder(own) ? path.resolve(own) : home;
+    const chats = new Set(this.store.list('run').filter(item => runAgentId(item) === agentId).map(item => `run:${item.id}`));
+    const allowed = [...this.projectFolders(), ...this.worktrees.all().filter(item => item.state !== 'gone' && (item.chats || []).some(chat => chats.has(chat))).map(item => item.path)];
+    const same = (left, right) => realPath(left).toLowerCase() === realPath(right).toLowerCase();
+    if (path.isAbsolute(asked) && isFolder(asked) && (same(asked, home) || allowed.some(folder => same(folder, asked) || inside(folder, asked)))) return path.resolve(asked);
+    throw new Error('That folder is no project of this computer and no work folder of yours. Leave cwd out, or name one of those.');
+  }
+  projectFolders() { return [...(this.store.config().repositories || []).map(item => item.path), ...this.store.list('specialist').map(item => item.projectPath)].filter(Boolean); }
+  async cardCommand(run, { command, cwd }, settings = null) {
+    const folder = this.cardFolder(run, cwd), own = [...this.projectFolders(), ...this.worktrees.all().map(item => item.path)];
+    return { ...startOf(command, { cwd: folder, own, env: settings || await this.personSettings() }), cwd: folder };
+  }
   async signInTerminal(runId, { command, why = '', cwd = '' }) {
     const text = String(command || '').trim();
-    if (!/\b(login|log-in|auth|signin|sign-in|connect|setup-token|configure)\b/i.test(text) || text.length > 300 || /[;&|<>`]|\$\(/.test(text)) throw new Error('Only a single sign-in command, like "supabase login" or "gh auth login", can be opened for the person.');
-    const folder = cwd && existsSync(cwd) ? cwd : this.run(runId).cwd || this.store.directory;
-    const answer = await this.ask(runId, { kind: 'terminal', method: 'terminal', title: String(why || `Sign in for ${text.split(/\s+/)[0]}`).slice(0, 300), request: { command: text, cwd: folder } });
-    return answer.action === 'accept' ? { done: true, note: 'The person says they signed in. Check it with a read-only command before going on.' } : { done: false, reason: 'The person could not sign in now. Put it under "Waiting for you" and carry on with other work.' };
+    if (!/\b(login|log-in|auth|signin|sign-in|connect|setup-token|configure)\b/i.test(text) || text.length > 300 || !plainCommand(text)) throw new Error('Only a single sign-in command, like "supabase login" or "gh auth login", can be opened for the person.');
+    const { cwd: folder, program } = await this.cardCommand(this.run(runId), { command: text, cwd });
+    const answer = await this.ask(runId, { kind: 'terminal', method: 'terminal', title: String(why || `Sign in for ${text.split(/\s+/)[0]}`).slice(0, 300), request: { command: text, cwd: folder, ...(program ? { program } : {}) } });
+    return answer.action === 'accept' ? { done: true, folder, note: `${answer.content?.ended ? 'The sign-in command ended without an error.' : 'The person says they signed in.'} Check it with a read-only command before going on.` } : { done: false, reason: 'The person could not sign in now. Put it under "Waiting for you" and carry on with other work.' };
   }
   async runForPerson(runId, { command, why = '', cwd = '' }) {
     const text = String(command || '').trim();
-    if (!text || text.length > 500 || /[\r\n;|<>`&]|\$\(/.test(text)) throw new Error('Pass one single command (no ;, &, |, <, > or new lines). Split the work into separate calls.');
-    const folder = cwd && existsSync(cwd) ? cwd : this.run(runId).cwd || this.store.directory;
-    const answer = await this.ask(runId, { kind: 'terminal', method: 'terminal', title: String(why || `Run ${text.split(/\s+/)[0]}`).slice(0, 300), request: { command: text, cwd: folder, purpose: 'run' } });
-    return answer.action === 'accept' ? { done: true, note: 'The person says it is done. Check the result yourself before going on.' } : { done: false, reason: 'The person could not do it now. Put it under "Waiting for you" and carry on with other work.' };
+    if (!text || text.length > 500 || !plainCommand(text)) throw new Error('Pass one single command (no ;, &, |, <, > or new lines). Split the work into separate calls.');
+    const { cwd: folder, program } = await this.cardCommand(this.run(runId), { command: text, cwd });
+    const answer = await this.ask(runId, { kind: 'terminal', method: 'terminal', title: String(why || `Run ${text.split(/\s+/)[0]}`).slice(0, 300), request: { command: text, cwd: folder, purpose: 'run', ...(program ? { program } : {}) } });
+    return answer.action === 'accept' ? { done: true, folder, note: `${answer.content?.ended ? 'The command ended without an error.' : 'The person says it is done.'} Check the result yourself before going on.` } : { done: false, reason: 'The person could not do it now. Put it under "Waiting for you" and carry on with other work.' };
   }
-  openSignInTerminal(interactionId) {
-    const item = this.store.get('interaction', interactionId);
-    if (!item || item.kind !== 'terminal' || item.state !== 'pending') throw new Error('This sign-in is no longer waiting.');
-    const { command, cwd } = item.request;
-    // The person's own terminal: no AI-agent or build-server markers, which make tools like the Supabase CLI refuse to prompt.
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_AGENT.*|CLAUDE_CONFIG_DIR|ANTHROPIC_.*|REX_.*|AI_AGENT|AGENT|CURSOR_.*|CODEX_.*|CI|CONTINUOUS_INTEGRATION|BUILD_NUMBER|GITHUB_ACTIONS|NODE_TEST_CONTEXT)$/i.test(key)));
-    if (process.platform === 'win32') spawn('cmd.exe', ['/c', 'start', item.request.purpose === 'run' ? 'Rex Desk' : 'Rex Desk sign-in', 'cmd.exe', '/k', item.request.purpose === 'run' ? `echo Rex Desk is running this for your agent. When it is finished, go back to Rex Desk and press Done. && echo. && ${command}` : `echo Rex Desk: sign in below, then go back to Rex Desk and press I'm signed in. && echo. && ${command}`], { cwd, env, detached: true, stdio: 'ignore', windowsHide: false }).unref();
-    else if (process.platform === 'darwin') spawn('osascript', ['-e', `tell application "Terminal" to do script "cd ${JSON.stringify(cwd).slice(1, -1)} && ${command.replace(/"/g, '\\"')}"`, '-e', 'tell application "Terminal" to activate'], { env, detached: true, stdio: 'ignore' }).unref();
-    else spawn('x-terminal-emulator', ['-e', `bash -lc "${command}; exec bash"`], { cwd, env, detached: true, stdio: 'ignore' }).unref();
-    this.store.event(item.runId, 'sign-in-terminal', { command });
-    return { opened: true };
+  // What the terminal of a card starts (src/terminals.js). It comes from the saved question and is looked at once more; the page sends
+  // only which card.
+  async terminalJob(interactionId, settings) {
+    const waits = () => { const item = this.store.get('interaction', interactionId); return item?.kind === 'terminal' && item.state === 'pending'; };
+    if (!waits()) throw new Error('This is no longer waiting.');
+    const { runId, request } = this.store.get('interaction', interactionId), run = this.run(runId), agentId = runAgentId(run);
+    const { file, args, env, cwd, program } = await this.cardCommand(run, request, settings);
+    if (program !== request.program) throw new Error('Another program than the card shows would start now, so nothing was started. Ask the agent for a new card.');
+    return {
+      file, args, env, cwd, waits,
+      about: { kind: request.purpose === 'run' ? 'run' : 'sign-in', ask: interactionId, what: SIGN_INS[request.command.split(' ')[0].toLowerCase()] || request.command.split(' ')[0], agent: this.store.get('specialist', agentId)?.name || 'Rex Agent', agentId },
+      // Ended by itself without an error: that answers the card. Any other end leaves it, and it can be started again.
+      ended: good => { if (!good || !waits()) return false; this.answer(interactionId, { action: 'accept', content: { ended: true } }); return true; },
+    };
   }
   fileForPerson(interactionId) {
     const item = this.store.get('interaction', interactionId);
@@ -1402,6 +1647,8 @@ Rex Desk keeps notes about the projects on this computer (what each is for, how 
   }
   answer(interactionId, answer, { quiet = false, by = '' } = {}) {
     const interaction = this.store.get('interaction', interactionId);
+    // A yes that widens something is only taken with its own one-use code (src/outside/question.js).
+    if (interaction?.kind === 'outside') throw new Error(this.question.words());
     if (!interaction || interaction.state !== 'pending') throw new Error('This question is no longer waiting for an answer.');
     const waiter = this.waiters.get(interactionId);
     if (!waiter && !interaction.parked) throw new Error('Agent disconnected. Resume the run to ask again.');
@@ -1414,7 +1661,7 @@ Rex Desk keeps notes about the projects on this computer (what each is for, how 
     if (interaction.a2aTask) { void answerHeldA2a(this, interaction, answer).catch(error => this.store.event(interaction.runId, 'error', { message: `A2A: ${error.message}` }, true)); return { answered: true, delivered: false }; }
     const change = String(answer.content?.change || '').trim();
     if (interaction.cloneOk && answer.action === 'accept') void this.shadow.approved(interaction).catch(error => this.store.event(interaction.runId, 'error', { message: `Shadow Clone: ${error.message}` }, true));
-    if (answer.action === 'accept' && !change && interaction.kind !== 'question' && !interaction.cloneOk && this.reviewsAllOk(interaction)) this.applyStepSignal(interaction.runId, 'answered', { who: 'the person', taskId: interaction.kind === 'review' ? interaction.taskId || '' : '' });
+    if (answer.action === 'accept' && !change && !['question', 'terminal', 'file'].includes(interaction.kind) && !interaction.cloneOk && this.reviewsAllOk(interaction)) this.applyStepSignal(interaction.runId, 'answered', { who: 'the person', taskId: interaction.kind === 'review' ? interaction.taskId || '' : '' });
     if (!waiter) { if (!quiet) this.deliverAnswer(interaction, answer, by); return { answered: true, delivered: !quiet }; }
     this.waiters.delete(interactionId); waiter.resolve(answer);
     // Runners whose answer has no room for words (Codex and Antigravity approvals) get the person's feedback as their next message.
@@ -1472,7 +1719,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     if (key && run.woken?.includes(key)) return 'duplicate';
     const queued = { ...run, queued: [...(run.queued || []), prompt], wokeAt: now(), ...(key ? { woken: [...(run.woken || []), key].slice(-200) } : {}) };
     this.store.put('run', runId, queued);
-    if (this.live.has(runId) || this.closed || this.starting?.has(runId)) return 'queued';
+    if (this.live.has(runId) || this.closed || this.starting?.has(runId) || this.atLimit(run)) return 'queued';
     this.resumeQueued(runId, queued);
     return 'started';
   }
@@ -1508,7 +1755,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const run = this.run(runId), personal = run.teamOf ? (run.teamOf === 'main' ? latestLocalMain(this.store.list('run')) : this.store.get('run', this.store.get('specialist', run.teamOf)?.runId || '')) : null;
     const eventId = this.store.event(personal?.id || runId, 'message', { text: String(text).slice(0, 50000) }, true);
     if (run.voice) this.store.emit('partial', { runId, text: String(text).slice(0, 4000), done: true, eventId, voiceOnly: true });
-    if (run.role === 'worker' && run.roomId && run.specialistId) void this.rooms.post(run.roomId, { fromAgentId: run.specialistId, text: String(text).slice(0, 8000) }).catch(() => {});
+    if (run.role === 'worker' && run.roomId && run.specialistId) void this.rooms.post(run.roomId, { fromAgentId: run.specialistId, text: String(text).slice(0, 8000), marked: markOf(this.store, runId) }).catch(() => {});
     return { delivered: true };
   }
   handoffLimit(run, config = this.store.config()) {
@@ -1529,6 +1776,20 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const last = (known ? this.store.get('task', known) : null) || worked[0];
     if (last) return last.status === 'done';
     return team.sort((left, right) => String(right.updatedAt || right.createdAt || '').localeCompare(String(left.updatedAt || left.createdAt || '')))[0]?.state === 'done';
+  }
+  // The refused steps never ran, so the same chat carries on from there; after LINK_TRIES the person is told once.
+  recoverLink(runId) {
+    const run = this.store.get('run', runId), tries = (run.linkTries || 0) + 1;
+    this.patchRun(runId, { linkLost: undefined, linkTries: tries > LINK_TRIES ? undefined : tries });
+    if (this.closed || run.external || run.state === 'stopped') { this.patchRun(runId, { replyTo: undefined }); return false; }
+    if (tries > LINK_TRIES) {
+      const message = 'This agent lost its link to Rex Desk and could not get it back, so it stopped. Your chat is kept. Send a message to try again.';
+      this.patchRun(runId, { state: 'failed', error: message, replyTo: undefined, wakeBatch: undefined, queueRetried: true }); this.store.event(runId, 'error', { message }, true);
+      return false;
+    }
+    const waiting = this.store.get('run', runId);
+    this.resumeQueued(runId, { ...waiting, queued: [LINK_PROMPT, ...(waiting.queued || [])] }, waiting.replyTo);
+    return true;
   }
   // Cancelled steps come from Claude Code itself (a job the agent left running cancels every next step); its process tree is already stopped.
   async recoverStuck(runId, at = Date.now()) {
@@ -1578,7 +1839,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
   async compactSweep(at = Date.now()) {
     const started = [];
     for (const run of this.store.list('run')) {
-      if (this.closed || !this.compactDue(run, at) || this.sessionAway(run, 'claude')) continue;
+      if (this.closed || this.atLimit(run) || !this.compactDue(run, at) || this.sessionAway(run, 'claude')) continue;
       this.patchRun(run.id, { compactTurn: 'idle', compactedFor: run.endedAt });
       started.push(run.id);
       void this.resume(run.id, { prompt: '/compact', silent: true }).catch(error => { this.patchRun(run.id, { compactTurn: undefined }); this.store.event(run.id, 'error', { message: `Compact failed: ${error.message}` }, true); });
@@ -1612,8 +1873,9 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
   }
   saveWorkNotes(runId, input = {}) {
     const run = this.run(runId), taskId = input.taskId || run.taskId || '';
-    const file = writeWorkNotes(this.store.directory, { key: taskId || runId, task: taskId ? this.store.get('task', taskId) : null, notes: input });
-    this.patchRun(runId, { workNotes: { file, taskId, at: now() } });
+    const plan = planFrom((run.workNotes?.taskId || '') === taskId ? run.workNotes?.plan : null, input);
+    const file = writeWorkNotes(this.store.directory, { key: taskId || runId, task: taskId ? this.store.get('task', taskId) : null, notes: input, plan });
+    this.patchRun(runId, { workNotes: { file, taskId, at: now(), ...(plan ? { plan } : {}) } });
     return { saved: true, file };
   }
   toolsInventory(run) {
@@ -1647,7 +1909,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const whole = (text, max) => { const flat = String(text).replace(/\s+/g, ' ').trim(); return flat.length <= max ? flat : ''; };
     const asked = lines.filter(line => line.startsWith('**The person**')).slice(0, 3).reverse().map(line => whole(line.replace(/^\*\*The person\*\* \([^)]*\): /, ''), 300)).filter(Boolean).map(text => `- Asked: ${text}`);
     const next = whole(String(note).split(/^##\s*Next step\s*$/im)[1]?.split(/^##\s/m)[0] || '', 800);
-    const body = [task ? `- Task: #${task.taskNumber || task.externalId} ${task.titleEn || task.title}` : '', note && file ? `- My full handoff: ${file} (read it first)` : '', note && !file ? `- My handoff: ${whole(note, 700) || 'too long for memory'}` : '', next ? `- Next step: ${next}` : '', ...asked].filter(Boolean).join('\n');
+    const body = [task ? `- Task: #${task.taskNumber || task.externalId} ${titleForPrompt(task, task.titleEn || task.title)}` : '', note && file ? `- My full handoff: ${file} (read it first)` : '', note && !file ? `- My handoff: ${whole(note, 700) || 'too long for memory'}` : '', next ? `- Next step: ${next}` : '', ...asked].filter(Boolean).join('\n');
     if (!body) return;
     try { this.notes.writeMemory(agentId, { action: 'replace', section: 'Before the last fresh start', text: `(${now().slice(0, 16).replace('T', ' ')})\n${body}` }, 'Rex Desk'); } catch {}
   }
@@ -1664,15 +1926,42 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     }
     const open = new Set(['queued', 'working', 'needs-manager']);
     const team = agentId ? this.store.list('team-task').filter(task => open.has(task.state) && (task.workerId === agentId || task.managerId === agentId))
-      .map(task => `- ${task.title || 'Task'} (${task.id}): ${task.state}, ${task.workerId === agentId ? `from ${task.managerName || 'the manager'}` : `given to ${task.workerName || 'an agent'}`}`) : [];
+      .map(task => `- ${outsideText(task.title || 'Task')} (${task.id}): ${task.state}, ${task.workerId === agentId ? `from ${task.managerName || 'the manager'}` : `given to ${task.workerName || 'an agent'}`}`) : [];
     if (team.length) parts.push(`Open team tasks:\n${team.join('\n')}`);
     const runs = new Set([run.id, ...(agentId ? this.store.list('run').filter(item => item.specialistId === agentId || item.roomAgent === agentId).map(item => item.id) : [])]);
     const asks = this.store.list('interaction').filter(item => item.state === 'pending' && runs.has(item.runId))
-      .map(item => `- ${String(item.title || item.message || item.kind || 'Question').replace(/\s+/g, ' ').slice(0, 160)} (${item.id}${item.kind === 'review' ? ', waiting for OK' : ''})`);
+      .map(item => `- ${outsideText(String(item.title || item.message || item.kind || 'Question').replace(/\s+/g, ' ').slice(0, 160))} (${item.id}${item.kind === 'review' ? ', waiting for OK' : ''})`);
     if (asks.length) parts.push(`Open in Needs you:\n${asks.join('\n')}`);
     return parts.length ? `## Facts from Rex Desk (read from git and the task list when this was written)\n${parts.join('\n\n')}` : '';
   }
+  // The next turn starts as a small copy of the talk (small-copy.js).
+  copyDue(run) { return mayCopy(run) && !this.usesLocalModel(run) && grown(this.talkFile(run.sessionId)?.size || 0, run.smallCopy?.id === run.sessionId ? run.smallCopy.size : 0); }
+  talkFile(sessionId) { return talkFile(sessionId); }
+  // Every id the talk ever had, for the counter: what was used under the old one stays with the agent.
+  pastTalks(run, next) { return run?.copy && run.sessionId && run.sessionId !== next ? { pastTalks: [...new Set([...run.pastTalks || [], run.sessionId])].filter(id => id !== next) } : {}; }
+  // A turn in the copy ended well and its record is there: from now on the copy is the talk.
+  copyKept(runId) {
+    const run = this.store.get('run', runId); if (!run?.copy) return;
+    if (run.sessionId === run.copy.from) { this.patchRun(runId, { copy: undefined, copyTriedAt: run.copy.at }); return; }
+    const record = this.talkFile(run.sessionId); if (!record) return;
+    this.patchRun(runId, { copy: undefined, copyTriedAt: undefined, smallCopy: { id: run.sessionId, size: record.size } });
+    this.store.event('', 'small-copy', { chat: runId, text: 'This talk goes on as a small copy', from: run.copy.from, size: record.size }, false);
+  }
+  // Until then the talk goes back to its old record when the copy is missing or not whole. failed: nothing was done in it.
+  copyBack(run, { starting = false, failed = false } = {}) {
+    if (!run?.copy || (this.live.has(run.id) && !starting)) return run;
+    const { from, at } = run.copy;
+    if (run.sessionId !== from) {
+      const old = this.talkFile(from), made = failed ? null : this.talkFile(run.sessionId);
+      if (!old || (made && wholeCopy(old.file, made.file))) return run;
+      this.store.event('', 'small-copy', { chat: run.id, text: 'The small copy was not used: the talk goes on in its old record', from }, false);
+    }
+    return this.patchRun(run.id, { ...this.pastTalks(run, from), sessionId: from, copy: undefined, copyTriedAt: at });
+  }
   sessionAway(run, provider) {
+    // Its record is being written right now.
+    if (run.copy && this.live.has(run.id)) return null;
+    run = this.copyBack(run);
     if (provider !== 'claude' || run.provider !== provider || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(run.sessionId || ''))) return null;
     return !this.runnerFactory && !conversationHere(run.sessionId)
       ? { reason: 'because its earlier conversation is on another computer', notice: 'This conversation started on another computer, so it continues here in a fresh session that first reads a handoff of this chat.', keep: true } : null;
@@ -1697,9 +1986,9 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const helpers = this.live.get(runId)?.runner?.helpersRunning?.() || run.helpers || [];
     if (!inTurn && this.live.has(runId)) await this.stop(runId);
     const agentId = run.roomAgent || run.specialistId || (run.role === 'coordinator' && run.main ? 'main' : '');
-    const name = agentId === 'main' ? 'Rex Agent' : agentId ? this.specialists.get(agentId)?.name || 'the agent' : run.title || 'the agent';
+    const name = agentId === 'main' ? 'Rex Agent' : agentId ? this.specialists.get(agentId)?.name || 'the agent' : outsideText(run.title || 'the agent');
     const lines = this.store.events(runId, { visible: true, limit: 600 }).filter(event => ['human-message', 'message', 'agent-text'].includes(event.kind) && (event.text || event.message) && !isGreeting(event))
-      .map(event => `**${event.kind === 'human-message' ? 'The person' : name}** (${String(event.createdAt || '').slice(0, 16).replace('T', ' ')}): ${String(event.text || event.message).trim().slice(0, event.kind === 'human-message' ? 1500 : 700)}`);
+      .map(event => `**${event.kind !== 'human-message' ? name : event.outside ? 'From outside, not the person' : 'The person'}** (${String(event.createdAt || '').slice(0, 16).replace('T', ' ')}): ${String(event.text || event.message).trim().slice(0, event.kind === 'human-message' ? 1500 : 700)}`);
     const saved = readWorkNotes(run.workNotes), notedAt = saved ? String(run.workNotes.at || '').slice(0, 16).replace('T', ' ') : '';
     const newest = lines.reverse(), stamp = line => String(line.match(/\((\d{4}-\d\d-\d\d \d\d:\d\d)\)/)?.[1] || '');
     const personSince = saved ? newest.filter(line => line.startsWith('**The person**') && stamp(line) > notedAt) : [];
@@ -1717,12 +2006,12 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
       notes ? `## Your live notes (last written ${notedAt}; check them against git)\n${notes}` : '',
       stale ? `## Older live notes\nYour live notes were last written ${notedAt}, before the conversation above moved on, so they are likely about earlier work. Follow the latest messages; open ${run.workNotes.file} only if those messages point back to that work.` : '',
       await this.handoffFacts(run, agentId),
-      task ? `## Task\n#${task.taskNumber || task.externalId} ${task.titleEn || task.title}${task.url ? `\n${task.url}` : ''}` : '',
+      task ? `## Task\n#${task.taskNumber || task.externalId} ${titleForPrompt(task, task.titleEn || task.title)}${task.url ? `\n${task.url}` : ''}` : '',
       helpersText(helpers)].filter(Boolean).join('\n\n');
     const directory = path.join(this.store.directory, 'handoffs'); mkdirSync(directory, { recursive: true });
     const file = path.join(directory, `${runId}-${Date.now()}.md`); writeFileSync(file, handoff);
     if (agentId) this.distillHandoff(agentId, { note: note || notes, task, lines: newest, file });
-    this.patchRun(runId, { contextUsed: 0, handoffHint: undefined, compactCheck: undefined, compactNoHelp: undefined, ...(inTurn ? {} : { contextResetAt: now() }), helpers: undefined, stuckStopped: undefined, sessionId: undefined, sessionAccount: undefined, mirror: undefined, ...(inTurn ? {} : { followUp: '' }), handoffFile: file, modelFallback: undefined, error: '', ...(['failed', 'stopped', 'interrupted'].includes(run.state) ? { state: 'finished' } : {}) });
+    this.patchRun(runId, { contextUsed: 0, handoffHint: undefined, compactCheck: undefined, compactNoHelp: undefined, ...(inTurn ? {} : { contextResetAt: now() }), helpers: undefined, stuckStopped: undefined, sessionId: undefined, copy: undefined, smallCopy: undefined, sessionAccount: undefined, mirror: undefined, ...(inTurn ? {} : { followUp: '' }), handoffFile: file, modelFallback: undefined, error: '', ...(['failed', 'stopped', 'interrupted'].includes(run.state) ? { state: 'finished' } : {}) });
     this.store.event(runId, inTurn ? 'account-switched' : 'chat-cleared', { ...(why ? { why } : {}), ...(minutes ? { minutes } : {}), ...(keep ? { keep: true } : {}), text: notice ? notice : reason ? `${name} starts fresh with your next message and reads a handoff of this chat first.` : `${name} starts fresh with your next message and reads a handoff of what was said before.`, auto: Boolean(reason) }, true);
     return { cleared: true, handoff: file };
   }
@@ -1731,6 +2020,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
   showFile(runId, { file, line = 0, endLine = 0, note = '', place = '' }) {
     const opened = this.files.open(line ? `${file}:${line}${endLine > line ? `-${endLine}` : ''}` : file, runId);
     this.shownFile = { id: randomUUID(), path: opened.path, line: opened.line, endLine: opened.endLine || 0, place: FILE_PLACES.includes(place) ? place : '', note: String(note || '').slice(0, 300), runId, chat: this.chatKeyOf(runId), at: new Date().toISOString() };
+    this.welcome.showed(runId);
     this.store.event(runId, 'file-shown', { path: opened.path, line: opened.line, endLine: opened.endLine || 0 });
     this.store.emit('change', { kind: 'file' });
     return { shown: true, path: opened.path, kind: opened.kind };
@@ -1759,6 +2049,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     copyFileSync(source, path.join(directory, name));
     const label = String(title || '').trim() || path.basename(source), mark = { passed: 'Passed', failed: 'Failed' }[result] || '';
     const artifact = this.evidence.attach(runId, name, label, type, { ...(owned ? { taskId: owned } : {}), result, note: String(note || '').slice(0, 2000), shared: true, ...(page ? { page: true } : {}), from: agentId ? this.specialists.get(agentId)?.name || '' : '' });
+    this.welcome.showed(runId);
     const url = `/artifacts/${runId}/${encodeURIComponent(name)}`, task = owned ? this.store.get('task', owned) : null;
     const media = /^(image|video)\//.test(type) ? `![${label.replace(/[[\]]/g, '')}](${url})` : `[Open ${label.replace(/[[\]]/g, '')}](${url})`;
     const text = page ? [`**Explanation${task ? ` of #${task.taskNumber || task.externalId}` : ''}: ${label}**`, String(note || '').trim(), `[Open the explanation](${url})`].filter(Boolean).join('\n') : [`**Test evidence${task ? ` for #${task.taskNumber || task.externalId}` : ''}: ${label}**${mark ? ` (${mark})` : ''}`, String(note || '').trim(), media].filter(Boolean).join('\n');
@@ -1795,7 +2086,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
   }
   sayInChat(runId, text, task = null) {
     const run = this.run(runId), agentId = run.roomAgent || run.specialistId || '', roomId = this.chatRoom(runId, task);
-    if (roomId) { void this.rooms.post(roomId, { fromAgentId: agentId, text }).catch(() => {}); return 'room'; }
+    if (roomId) { void this.rooms.post(roomId, { fromAgentId: agentId, text, marked: markOf(this.store, runId) }).catch(() => {}); return 'room'; }
     this.message(runId, text); return 'chat';
   }
   chatRoom(runId, task = null) {
@@ -1818,14 +2109,19 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     return { shown: true, worktree: this.worktrees.summary(fresh), where: this.sayInChat(runId, this.worktrees.card(fresh, note), task) };
   }
   async resumeInterrupted() {
+    let told = new Set();
+    try { told = freeTools(this); } catch (error) { this.store.event('', 'error', { message: `Freeing what connected tools had marked: ${error.message}` }); }
     for (const run of this.store.list('run')) {
       if (run.execution !== 'headless' || run.state !== 'interrupted' || !/Server restarted/.test(run.error || '') || Date.now() - Date.parse(run.endedAt || 0) > 120000) continue;
       this.store.event(run.id, 'phase', { text: 'Rex Desk restarted; the agent is picking up where it stopped' }, true);
-      await this.resume(run.id, { prompt: 'Rex Desk restarted while you were working. Continue where you left off. If you were waiting for an answer from the person, ask again.', silent: true })
+      // A followUp is taken off when its turn starts. One that is still there was never sent; a message from outside goes back by itself.
+      await this.resume(run.id, { prompt: run.followUp && !run.a2aNext ? run.followUp : run.compactTurn && !run.a2aNext ? TIDY : CUT_OFF_RESTART, silent: true, onward: true })
         .catch(error => this.store.event(run.id, 'error', { message: error.message }, true));
     }
-    // Wakes that came while Rex Desk was closed (CI results, answers, follow-ups) are handed over now.
-    for (const run of this.store.list('run').filter(item => item.queued?.length && item.wokeAt && Date.now() - Date.parse(item.wokeAt) < 86400000 && ['finished', 'needs_evidence'].includes(item.state) && !item.external && !this.live.has(item.id))) this.resumeQueued(run.id, run);
+    // Wakes that came while Rex Desk was closed (CI results, answers, follow-ups) are handed over now. One that is told to go on goes
+    // on however its chat ended, as after an answer of the person; at a usage limit it does so with the limit.
+    const goesOn = item => ['finished', 'needs_evidence'].includes(item.state) || (told.has(item.id) && terminalStates.has(item.state) && item.state !== 'stopped' && !item.resumeAt);
+    for (const run of this.store.list('run').filter(item => item.queued?.length && item.wokeAt && Date.now() - Date.parse(item.wokeAt) < 86400000 && goesOn(item) && !this.atLimit(item) && !item.external && !this.live.has(item.id))) this.resumeQueued(run.id, run);
   }
   async englishName(taskId) {
     const task = this.task(taskId);
@@ -1855,7 +2151,8 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
   }
   // OpenRouter agents run through Claude Code too.
   cliBusy(provider) {
-    return [...this.live.keys()].some(id => { const own = this.store.get('run', id)?.provider || 'claude'; return own === provider || (provider === 'claude' && own === 'openrouter'); });
+    if ([...this.live.keys()].some(id => { const own = this.store.get('run', id)?.provider || 'claude'; return own === provider || (provider === 'claude' && own === 'openrouter'); })) return true;
+    return provider === 'claude' && this.readyPrograms.pause('Claude Code gets an update');
   }
   async dailyModels() { await this.cliUpdates.checkAll(); await this.refreshAllModels(); }
   async askModels(selected, sdk) {
@@ -1899,35 +2196,42 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     try { for (const task of this.store.listBy('task', 'active', 1).filter(item => !item.demo && !item.titleEn).slice(0, limit)) await this.englishName(task.id).catch(() => {}); }
     finally { this.namingBusy = false; }
   }
-  async specialistTurn(agentId, { prompt, roomId = '', messageId = '', quiet = false, greeting = false, telegram, outside = false, shown = '' }) {
-    const agent = this.specialists.get(agentId), turn = roomId ? { roomId, messageId } : null;
+  async specialistTurn(agentId, { prompt, roomId = '', messageId = '', quiet = false, again = false, greeting = false, telegram, outside = false, person = false, typed = false, shown = '', a2a = '', marked = '' }) {
+    const agent = this.specialists.get(agentId), turn = roomId ? { roomId, messageId } : null, who = saidBy({ outside, person, typed });
     this.projectRules.guard(agent);
     if (!roomId && agent.kind === 'main') {
       const main = latestLocalMain(this.store.list('run'));
-      if (!main) return this.startMain({ prompt, telegram, ...(outside ? { outside } : {}) });
-      if (this.live.has(main.id)) { await this.say(main.id, prompt, outside ? { outside } : {}, { raw: true }); return main; }
-      await this.resume(main.id, { prompt, silent: true, telegram, ...(outside ? { outside } : {}) }); return this.run(main.id);
+      if (!main) return this.startMain({ prompt, telegram, a2a, marked, ...who });
+      carry(this.store, main.id, marked);
+      if (this.live.has(main.id)) { await this.say(main.id, prompt, who, { raw: true }); return main; }
+      // As with every agent: what it is told stands in its chat, unless the sender keeps it out (a report of another agent).
+      const line = quiet ? '' : String(shown || '').trim();
+      if (line) this.store.event(main.id, 'human-message', { text: line, via: 'rex', ...who }, true);
+      await this.resume(main.id, { prompt, silent: quiet || Boolean(line), greeting, telegram, again, a2a, ...who }); return this.run(main.id);
     }
     const runId = roomId ? agent.roomRuns?.[roomId] : agent.runId, run = (runId ? this.store.get('run', runId) : null) || (!roomId && agent.kind !== 'main' ? this.peers?.chatOf?.(agent.id) : null);
     // An agent on another computer has its chat there: making one here would point it at a chat its own computer never gets.
-    if (!run && !roomId && agent.kind !== 'main' && this.peers?.isRemote?.(agent)) return this.peers.command(agent, 'say', { text: prompt });
+    if (!run && !roomId && agent.kind !== 'main' && this.peers?.isRemote?.(agent)) { if (strange(this.store, marked)) throw new Error(AWAY); return this.peers.command(agent, 'say', { text: prompt, ...who }); }
     if (!run) {
       const home = agent.kind === 'main' ? path.join(this.store.directory, 'coordinator') : this.specialists.homeDirectory(agent); mkdirSync(home, { recursive: true });
       const model = this.specialists.cleanModel(agent.model, { provider: agent.provider });
       const created = { id: id(), role: agent.kind === 'main' ? 'coordinator' : 'specialist', ...(agent.kind === 'main' ? {} : { specialistId: agent.id }), ...(roomId ? { roomAgent: agent.id, roomOf: roomId } : {}),
         title: roomId ? `${agent.name} · ${this.rooms.room(roomId)?.name || 'group chat'}` : agent.name, provider: aiProvider(agent.provider || this.store.config().provider), state: 'queued', phase: 'queued', createdAt: now(), execution: 'headless', cwd: !roomId && agent.shadowOf && agent.shadowFolder && existsSync(agent.shadowFolder) ? agent.shadowFolder : home,
-        projectPath: this.specialists.folder(agent), repositoryId: agent.repositoryId || '', instructions: prompt, taskIds: [], roomTurn: turn, ...(model ? { model } : {}), cardModel: model, ...(telegram ? { replyTo: telegram } : {}) };
-      this.store.put('run', created.id, created); const fresh = this.specialists.get(agentId); this.store.put('specialist', agent.id, roomId ? { ...fresh, roomRuns: { ...(fresh.roomRuns || {}), [roomId]: created.id } } : { ...fresh, runId: created.id });
-      if (!roomId && !quiet) this.store.event(created.id, 'human-message', { text: hideTelegramTag(String(shown || prompt).trim()), via: 'rex', ...(greeting ? { greeting: true } : {}), ...(outside ? { outside: true } : {}) }, true);
+        projectPath: this.specialists.folder(agent), repositoryId: agent.repositoryId || '', instructions: prompt, taskIds: [], roomTurn: turn, ...(model ? { model } : {}), cardModel: model, ...(telegram ? { replyTo: telegram } : {}), ...(a2a ? { a2aNext: a2a } : {}) };
+      this.store.transaction(() => {
+        this.store.put('run', created.id, created); carry(this.store, created.id, marked); const fresh = this.specialists.get(agentId); this.store.put('specialist', agent.id, roomId ? { ...fresh, roomRuns: { ...(fresh.roomRuns || {}), [roomId]: created.id } } : { ...fresh, runId: created.id });
+        if (!roomId && !quiet) this.store.event(created.id, 'human-message', { text: hideTelegramTag(String(shown || prompt).trim()), via: 'rex', ...(greeting ? { greeting: true } : {}), ...who }, true);
+      });
       void this.drain(); return created;
     }
+    carry(this.store, run.id, marked);
     if (this.live.has(run.id)) {
       if (turn) { const current = this.store.get('run', run.id); this.store.put('run', run.id, { ...current, queuedRooms: [...(current.queuedRooms || []), { entry: String(prompt).trim(), ...turn }] }); }
-      if (shown && !roomId && !quiet) { this.store.event(run.id, 'human-message', { text: String(shown).trim(), via: 'rex', queued: true }, true); await this.say(run.id, prompt, { echoed: true, ...(outside ? { outside } : {}) }, { raw: true }); return run; }
-      await this.say(run.id, prompt, outside ? { outside } : {}, { raw: true }); return run;
+      if (shown && !roomId && !quiet) { this.store.event(run.id, 'human-message', { text: String(shown).trim(), via: 'rex', queued: true, ...who }, true); await this.say(run.id, prompt, { echoed: true, ...who }, { raw: true }); return run; }
+      await this.say(run.id, prompt, who, { raw: true }); return run;
     }
-    if (shown && !roomId && !quiet) { this.store.event(run.id, 'human-message', { text: String(shown).trim(), via: 'rex' }, true); await this.resume(run.id, { provider: agent.provider, prompt, silent: true, greeting, telegram }); return this.run(run.id); }
-    await this.resume(run.id, { provider: agent.provider, prompt, silent: Boolean(roomId) || quiet, roomTurn: turn, greeting, telegram, ...(outside ? { outside } : {}) }); return this.run(run.id);
+    if (shown && !roomId && !quiet) { this.store.event(run.id, 'human-message', { text: String(shown).trim(), via: 'rex', ...who }, true); await this.resume(run.id, { provider: agent.provider, prompt, silent: true, greeting, telegram, ...who }); return this.run(run.id); }
+    await this.resume(run.id, { provider: agent.provider, prompt, silent: Boolean(roomId) || quiet, roomTurn: turn, greeting, telegram, again, a2a, ...who }); return this.run(run.id);
   }
   teamSession(managerId, prompt) {
     const agent = this.specialists.get(managerId), main = agent.kind === 'main';
@@ -1951,7 +2255,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const run = this.store.get('run', runId), turn = run?.roomTurn, agentId = run?.roomAgent || run?.specialistId || '';
     if (!turn?.roomId || !agentId || !String(text || '').trim()) return;
     this.store.put('run', runId, { ...run, roomPosted: true });
-    void this.rooms.post(turn.roomId, { fromAgentId: agentId, text: String(text).trim(), replyTo: turn.messageId }).catch(() => {});
+    void this.rooms.post(turn.roomId, { fromAgentId: agentId, text: String(text).trim(), replyTo: turn.messageId, marked: markOf(this.store, runId) }).catch(() => {});
   }
   sessionDigest(run) {
     const agentId = run.roomAgent || run.specialistId || (run.role === 'coordinator' && run.main ? 'main' : '');
@@ -1960,14 +2264,15 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const agent = this.store.get('specialist', agentId); if (!agent) return '';
     const clip = text => { const value = String(text || '').replace(/\s+/g, ' ').trim(); return value.length > 300 ? `${value.slice(0, 299)}…` : value; };
     if (run.roomAgent) {
-      const mark = run.teamOf ? 'seenPersonalTeamAt' : 'seenPersonalAt', since = agent[mark] || '', news = this.personalChat(agentId, 40).filter(item => item.at > since).slice(-10);
-      if (news.length) this.store.put('specialist', agentId, { ...this.store.get('specialist', agentId), [mark]: news.at(-1).at });
+      const seenAt = run.teamOf ? 'seenPersonalTeamAt' : 'seenPersonalAt', since = agent[seenAt] || '', theirs = this.store.get('run', agent.runId || '')?.marked, news = this.personalChat(agentId, 40).filter(item => item.at > since).slice(-10);
+      if (news.length) { this.store.put('specialist', agentId, { ...this.store.get('specialist', agentId), [seenAt]: news.at(-1).at }); readMarked(this.store, run.id, agent.runId, theirs?.seq, theirs?.from); }
       return news.length ? `Meanwhile in your personal chat with the person:\n${news.map(item => `- ${item.from}: ${clip(item.text)}`).join('\n')}` : '';
     }
     const missed = this.missedElsewhere(run, clip);
     const seen = { ...(agent.personalRoomSeen || {}) }, lines = [];
     for (const room of this.rooms.roomsOf(agentId)) {
       const news = this.rooms.messages(room.id, { after: seen[room.id] || 0 }).filter(item => item.from.type !== 'system').slice(-6);
+      carry(this.store, run.id, news.map(item => strange(this.store, item.marked)).find(Boolean));
       if (news.length) { seen[room.id] = news.at(-1).seq; lines.push(`[${room.name}]`, ...news.map(item => `- ${item.from.type === 'human' ? 'The person' : item.from.label}: ${clip(item.text)}`)); }
     }
     if (lines.length) this.store.put('specialist', agentId, { ...this.store.get('specialist', agentId), personalRoomSeen: seen });
@@ -1992,8 +2297,8 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     marks.set(run.id, { sequence: Math.max(hold, Number(mark.sequence) || 0), at, ...(keep.length ? { shown: [...new Set(keep)] } : {}) });
     if (!run.sessionId || last < 0) return '';
     const picked = used.slice(-12);
-    const said = picked.map(row => { let text = ''; try { text = JSON.parse(row.value).text || ''; } catch { text = ''; } const node = String(row.uid || '').split('.').slice(0, -1).join('.');
-      return `- ${row.kind === 'human-message' ? 'The person' : 'You'} (on ${this.peers.deviceName(node) || 'the other computer'}): ${clip(text)}`; });
+    const said = picked.map(row => { let text = '', outside = false; try { ({ text = '', outside = false } = JSON.parse(row.value)); } catch { text = ''; } const node = String(row.uid || '').split('.').slice(0, -1).join('.');
+      return `- ${row.kind !== 'human-message' ? 'You' : outside ? 'From outside, not the person,' : 'The person'} (on ${this.peers.deviceName(node) || 'the other computer'}): ${clip(text)}`; });
     return `While this computer was out of touch with the other one, this was said in this chat there, and you have not seen it yet. Carry it on as part of this conversation:\n${said.join('\n')}`;
   }
   saveSeenMark(runId) { const mark = this.seenMarks?.get(runId); if (!mark) return; this.seenMarks.delete(runId); this.patchRun(runId, { seenMark: mark }); }
@@ -2003,10 +2308,10 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const run = agent.kind === 'main' ? latestLocalMain(this.store.list('run')) : agent.runId && this.store.get('run', agent.runId);
     if (!run) return [];
     return this.store.events(run.id, { visible: true, limit: 400 }).filter(event => ['human-message', 'agent-text', 'message'].includes(event.kind))
-      .map(event => ({ from: event.kind === 'human-message' ? 'The person' : agent.name, at: event.createdAt, text: String(event.text || event.message || '').slice(0, 2000) })).slice(-limit);
+      .map(event => ({ from: event.kind !== 'human-message' ? agent.name : event.outside ? 'From outside, not the person' : 'The person', at: event.createdAt, text: String(event.text || event.message || '').slice(0, 2000) })).slice(-limit);
   }
   async loopTick(at = Date.now(), { memory = true } = {}) {
-    if (memory && this.store.config().autoFree !== false && os.freemem() / os.totalmem() < 0.15) return;
+    if (memory && this.store.config().autoFree !== false && freeMemory() / os.totalmem() < 0.15) return;
     for (const listed of this.store.list('specialist').filter(item => item.id !== 'main' && this.peers.owns(item.id))) {
       const agent = this.loopSettle(listed, at), loop = this.specialists.loopOf(agent), idle = this.specialists.status(agent, { questions: false }).state === 'idle';
       if (loop.on && !inHours(loop.hours, new Date(at))) { if (!idle && loop.runId) this.endShift(agent, loop, at); continue; }
@@ -2061,40 +2366,70 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     return { started: true, runId: run.id };
   }
   hiddenTurn(run) { return Boolean(run?.memoryNudge) || Boolean(run?.voice?.reading); }
-  setActivity(runId, verb, tool = '') {
+  // What the sentence of this turn is made from. news: { said } a finished text, { writes } a text still being written, { call } a tool call, { starts } a tool call still being written.
+  sentenceOf(runId, was, news) {
+    let said = was?.said || '', call = was?.call || null, { steps = 0, saidAt = 0 } = was || {};
+    if (news.said !== undefined) { said = saidLine(news.said); call = null; steps = 0; saidAt = Date.now(); }
+    // A text that grows past one short line is an answer: what the agent did before it is over.
+    else if (news.writes && !saidLine(news.writes)) { said = ''; call = null; }
+    else if (news.call) {
+      const { tool, input = {}, server = '' } = news.call, who = input.agent && this.store.get('specialist', input.agent)?.name;
+      call = { tool, input: who ? { ...input, agent: who } : input, server }; steps++;
+      // After a few steps the line is about something that is over.
+      if (steps > SAID_STEPS || Date.now() - saidAt > SAID_MS) said = '';
+    }
+    // A file takes the agent long to write, before its name is known. Other calls follow within a moment, with their own words.
+    else if (news.starts && activityVerb(news.starts) === 'Writing') call = { tool: news.starts };
+    else if (was?.verb) return was;
+    return { said, call, steps, saidAt, says: doingLine({ said, call }) || doingLine({ step: this.doings.stepNow(runId), title: this.workTitle(runId) }) };
+  }
+  // A line the agent wrote names the steps that follow it. Before its first step nothing shows yet, so the line waits.
+  heardLine(runId, text) {
+    const was = this.activity.get(runId);
+    if (was?.verb) this.setActivity(runId, was.verb, was.tool, { said: text });
+    else this.activity.set(runId, { said: saidLine(text), saidAt: Date.now() });
+  }
+  workTitle(runId) {
+    const task = this.store.get('task', this.stepTask(runId));
+    return task ? task.titleEn || task.title || '' : this.activeTeamTask(runId, this.runAgentId(runId))?.title || '';
+  }
+  setActivity(runId, verb, tool = '', news = {}) {
     if (!ACTIVITY_VERBS.includes(verb)) return;
     const run = this.store.get('run', runId); if (!run || this.hiddenTurn(run)) return;
-    const was = this.activity.get(runId);
-    if (was?.verb === verb && (was.tool || '') === tool) return;
+    const was = this.activity.get(runId), { said, call, steps, saidAt, says } = this.sentenceOf(runId, was, news);
+    const same = was?.verb === verb && (was.tool || '') === tool;
+    if (same && isDeepStrictEqual(was.says, says)) { Object.assign(was, { said, call, steps, saidAt }); return; }
     // A live signal kept in memory: writing the run on every step saved, uploaded and relayed the whole run many times a turn.
-    this.activity.set(runId, { verb, ...(tool ? { tool } : {}), at: now() });
-    this.store.emit('activity', { runId, verb, tool, at: now() });
+    this.activity.set(runId, { verb, ...(tool ? { tool } : {}), said, call, steps, saidAt, says, at: now() });
+    if (!same) this.store.emit('activity', { runId, verb, tool, at: now() });
     this.store.emit('change', { kind: 'activity', id: runId });
   }
   withWaits(runs) {
     const open = new Map(this.waits.open().map(item => [item.runId, item]));
     return open.size ? runs.map(run => open.has(run.id) ? { ...run, waitingOn: this.waits.label(open.get(run.id)) } : run) : runs;
   }
-  // What the agent of this chat is doing now: { verb, tool } while it works, { wait } while a desk_wait holds it, else null.
+  // What the agent of this chat is doing now: { verb, tool, says } while it works (says: the sentence, see doing-line.js), { wait } while a desk_wait holds it, else null.
   liveStatus(runId) {
     const run = this.store.get('run', runId); if (!run) return null;
     if (run.state === 'queued') return { verb: 'Queued' };
     if (run.state === 'starting' || this.starting?.has(runId)) return { verb: 'Preparing' };
-    if (this.live.has(runId)) { const act = this.activityOf(runId); return act ? { verb: act.verb, ...(act.tool ? { tool: act.tool } : {}) } : { verb: 'Thinking' }; }
+    if (this.live.has(runId)) { const act = this.activityOf(runId); return act ? { verb: act.verb, ...(act.tool ? { tool: act.tool } : {}), ...(act.says ? { says: act.says } : {}) } : { verb: 'Thinking' }; }
     const wait = this.waits.open(runId)[0];
     return wait ? { wait: this.waits.label(wait) } : null;
   }
-  doing(runId) { const live = this.liveStatus(runId); return !live ? '' : live.wait ? `Waiting on ${live.wait}` : [live.verb, live.tool].filter(Boolean).join(': '); }
+  doing(runId) { const live = this.liveStatus(runId); return !live ? '' : live.wait ? `Waiting on ${live.wait}` : plainLine(live.says) || live.verb; }
   clearActivity(runId) {
+    this.doings.forget(runId);
     if (!this.activity.delete(runId)) return;
     this.store.emit('activity', { runId, verb: '', at: now() });
     this.store.emit('change', { kind: 'activity', id: runId });
   }
-  withActivity(run) { const { activity, ...rest } = run, act = this.activityOf(run.id); return act ? { ...rest, activity: { verb: act.verb, ...(act.tool ? { tool: act.tool } : {}), at: act.at } } : rest; }
+  withActivity(run) { const { activity, ...rest } = run, act = this.activityOf(run.id); return act ? { ...rest, activity: { verb: act.verb, ...(act.tool ? { tool: act.tool } : {}), ...(act.says ? { says: act.says } : {}), at: act.at } } : rest; }
   activityOf(runId) {
-    const run = this.store.get('run', runId), act = this.activity.get(runId); if (!run || !act?.verb) return null;
+    // Every chat is asked at each page load and most do nothing: only one that does is read from the database.
+    const act = this.activity.get(runId), run = act?.verb ? this.store.get('run', runId) : null; if (!run) return null;
     if (['finished', 'failed', 'stopped', 'interrupted', 'published'].includes(run.state)) return null;
-    return { verb: act.verb, tool: act.tool || '', at: act.at, seconds: Math.max(0, Math.round((Date.now() - Date.parse(act.at || now())) / 1000)) };
+    return { verb: act.verb, tool: act.tool || '', says: act.says || null, at: act.at, seconds: Math.max(0, Math.round((Date.now() - Date.parse(act.at || now())) / 1000)) };
   }
   sessionTask(runId) {
     const run = runId && this.store.get('run', runId); if (!run) return '';
@@ -2215,7 +2550,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
   // Who may give the verdict on a review step: the agent the step names, or else any reviewer of the project (L488).
   reviewersForStep(step, task) {
     const role = String(step?.owner || '').trim().toLowerCase();
-    if (role && !['reviewer', 'agent', 'you'].includes(role)) { const named = this.store.list('specialist').find(agent => [agent.name, agent.slug, agent.id].some(field => String(field || '').toLowerCase() === role)); return named ? [named] : []; }
+    if (role && !['reviewer', 'agent', 'you'].includes(role)) { const named = agentNamed(this.store.list('specialist'), role); return named ? [named] : []; }
     return this.store.list('specialist').filter(agent => agent.projectSlug === (task.projectSlug || '') && /review/i.test(`${agent.name} ${agent.purpose || ''}`)).sort((left, right) => left.name.localeCompare(right.name));
   }
   // taskId: a manager of the task's project (or Rex Agent) records the verdict of a reviewer that is not a Rex Desk agent (a qa-reviewer
@@ -2295,6 +2630,11 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
   async assignTask({ specialistId, taskId, roomId = '', instructions = '', callerRunId = '', giverRunId = '', pick = false, wait = false }) {
     const agent = this.specialists.get(specialistId);
     if (wait && this.peers.isRemote(agent)) throw new Error(this.team.remoteWait(agent));
+    const mine = markOf(this.store, giverRunId || callerRunId), marked = mine || strange(this.store, this.store.get('task', taskId)?.marked);
+    if (marked && this.peers.isRemote(agent)) throw new Error(AWAY);
+    markCard(this.store, taskId, marked, mine && (giverRunId || callerRunId));
+    const card = this.store.get('task', taskId)?.marked;
+    readMarked(this.store, callerRunId, `task:${taskId}`, card, card);
     const twin = giverRunId && !roomId && !pick ? this.team.twin(this.team.agentOf(giverRunId), agent.id, { deskTaskId: taskId }) : null;
     if (twin) this.team.alsoTell(twin, this.team.agentOf(giverRunId), giverRunId);
     if (twin) return { inChat: true, agentId: agent.id, runId: twin.runId || '', taskId, state: twin.state, duplicate: true, note: `${agent.name} already has this task open (${twin.state}); nothing new was given. End your reply; the result reaches you by itself.` };
@@ -2312,6 +2652,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
       if (tracked) return { inChat: false, agentId: agent.id, taskId, state: tracked.state };
     }
     this.store.put('task', taskId, { ...this.task(taskId), team: [...new Set([agent.id, ...(task.team || [])])], chatWork: { agentId: agent.id, at: now(), givenBy, ...(pick ? { pickedAt: now() } : {}) } });
+    if (this.live.has(agent.runId)) this.usage.turn(agent.runId, this.store.get('run', agent.runId)?.sessionId);
     this.enterTrack(taskId, `given to ${agent.name}`);
     this.applyStepSignal(giverRunId || '', 'handoff', { who: agent.name, toOwnerId: agent.id, taskId });
     if (callerRunId && callerRunId === agent.runId) return { inChat: true, agentId: agent.id, runId: callerRunId, taskId, note: 'The task is yours. Do it now, here in this chat; no separate run is started.' };
@@ -2322,13 +2663,13 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
       if (tracked.runId) this.store.event(tracked.runId, 'loop-check', { text: `Task given: #${number} ${name}` }, true);
       return { inChat: true, agentId: agent.id, runId: tracked.runId || '', taskId, state: tracked.state, note: `${agent.name} ${tracked.state === 'working' ? 'is on it' : 'is busy; it starts when free'}. End your reply; the result, or a stall, reaches you by itself.` };
     }
-    const run = await this.specialistTurn(agent.id, { prompt: brief, quiet: true });
+    const run = await this.specialistTurn(agent.id, { prompt: brief, quiet: true, marked });
     this.store.event(run.id, 'loop-check', { text: `Task given: #${number} ${name}` }, true);
     return { inChat: true, agentId: agent.id, runId: run.id, taskId, state: run.state };
   }
   assignBrief(task, number, name, instructions, agent) {
-    return [`You were given task #${number} ${name}. Do it here in this chat, the way the person asks.`, task.url ? `Tracker link: ${task.url}` : '',
-      `What it says:\n${String(task.description || task.title || '').slice(0, 4000)}`, instructions ? `Notes from the person: ${instructions}` : '',
+    return [`You were given task #${number} ${titleForPrompt(task, name)}. Do it here in this chat, the way the person asks.`, task.url ? `Tracker link: ${task.url}` : '',
+      `What it says:\n${String(forPrompt(task).description || forPrompt(task).title || '').slice(0, 4000)}`, instructions ? `Notes from the person: ${instructions}` : '',
       'Change, run and test the code in your project, share test results with desk_share_evidence, commit when it works, and send it out the way the person wants (desk_publish with worktree set to the folder you worked in and taskId). Say what you did in a short reply.',
       this.worktrees.briefFor(task.id) || WORKTREE_RULE, this.linkedOn() ? '' : this.memory.workflowText(agent.projectSlug)].filter(Boolean).join('\n\n');
   }
@@ -2355,14 +2696,14 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const folder = this.specialists.folder(owner), repository = this.specialists.repository(owner.repositoryId, folder);
     const base = repository?.baseBranch || 'main', project = repository?.path || folder || '';
     const branch = `${config.branchPrefix || 'rex-desk'}/${String(number).toLowerCase()}-${slug(name).slice(0, 40)}`.replace(/\/+/g, '/');
-    const others = team.filter(id => id !== agent.id).map(id => this.specialists.get(id)?.name).filter(Boolean);
-    const brief = [`${by} gave you this task to do here in the room: #${number} ${name}.${others.length ? ` You work on it together with ${others.join(', ')}${owner.id !== agent.id ? ` (${owner.name} leads it)` : ''}: split the work in the room, and say what you take before you start.` : ''}`,
-      task.url ? `Tracker link: ${task.url}` : '', `What it says:\n${String(task.description || task.title || '').slice(0, 4000)}`, instructions ? `Notes from the person: ${instructions}` : '',
+    const title = titleForPrompt(task, name), others = team.filter(id => id !== agent.id).map(id => this.specialists.get(id)?.name).filter(Boolean);
+    const brief = [`${by} gave you this task to do here in the room: #${number} ${title}.${others.length ? ` You work on it together with ${others.join(', ')}${owner.id !== agent.id ? ` (${owner.name} leads it)` : ''}: split the work in the room, and say what you take before you start.` : ''}`,
+      task.url ? `Tracker link: ${task.url}` : '', `What it says:\n${String(forPrompt(task).description || forPrompt(task).title || '').slice(0, 4000)}`, instructions ? `Notes from the person: ${instructions}` : '',
       `Do the work in this session and talk about it in this room. Do it the way the person says; when they say nothing about where, use a branch ${branch} from ${base} in ${project}${team.length > 1 ? `, or a git worktree in the work folder next to it (\`git worktree add "${path.join(this.workFolderOf(project), 'worktrees', String(number).toLowerCase())}" -b ${branch} ${base}\`) so teammates do not step on each other` : ''}.`,
       this.worktrees.briefFor(taskId) || WORKTREE_RULE,
       'Post a short note in the room when you start, when something important happens, and when you are done (what changed and how you tested it). Share test results with desk_share_evidence so they show in the room and on the task. When it works, commit, and send it out the way the person wants (desk_publish with worktree set to the folder you worked in and taskId: a draft pull request, or a direct push when they say no PR); post the link here. Their message is the yes: never ask again or tell them to start a run.',
       this.linkedOn() ? '' : this.memory.workflowText(agent.projectSlug)].filter(Boolean).join('\n\n');
-    await this.rooms.post(roomId, { system: true, text: others.length ? `${agent.name} joins ${others.join(', ')} on #${number} ${name} here in the room.` : `${agent.name} is now working on #${number} ${name} here in the room.`, instruction: brief, to: [agent.slug] });
+    await this.rooms.post(roomId, { system: true, text: others.length ? `${agent.name} joins ${others.join(', ')} on #${number} ${title} here in the room.` : `${agent.name} is now working on #${number} ${title} here in the room.`, instruction: brief, to: [agent.slug], marked: task.marked || '' });
     return { inRoom: true, agentId: agent.id, roomId, taskId };
   }
   remoteName(runId) {
@@ -2386,33 +2727,37 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     try { return await this.resume(runId, { prompt: '', silent: true }); }
     catch (error) { this.patchRun(runId, { inApp: undefined }); throw error; }
   }
-  async stop(runId) {
+  // keep: not the person who stops it, so what they wrote and nobody read yet still waits. Closing Rex Desk keeps it too.
+  async stop(runId, { keep = false } = {}) {
     const active = this.live.get(runId), waited = Boolean(this.store.get('run', runId)?.resumeAt);
     active?.controller.abort();
+    if (!keep && !this.closed && this.store.get('run', runId)?.notRead) this.patchRun(runId, { notRead: undefined });
     this.cancelQuestions(runId); this.waits.cancel(runId); await active?.runner?.interrupt();
-    await this.evidence.close(runId); this.patchRun(runId, { state: 'stopped', endedAt: now(), ...(waited ? { resumeAt: '', limitReplyTo: undefined, limitTries: undefined, roomTurn: null, roomPosted: false } : {}) });
+    await this.evidence.close(runId); this.patchRun(runId, { state: 'stopped', endedAt: now(), signInTold: undefined, ...(waited ? { resumeAt: '', signInWait: undefined, limitReplyTo: undefined, limitTries: undefined, roomTurn: null, roomPosted: false } : {}) });
     if (waited && !active && !this.closed) { const ended = this.store.get('run', runId); if (!ended.roomAgent && ['specialist', 'coordinator'].includes(ended.role)) this.team.turnEnded(runId, 'it was stopped'); }
     return { stopped: true };
   }
   conversationDigest(runId, from) {
     const lines = this.store.events(runId, { visible: true, limit: 100 }).filter(event => ['human-message', 'message'].includes(event.kind) && (event.text || event.message) && !isGreeting(event))
-      .map(event => `${event.kind === 'human-message' ? 'Human' : providerLabel(from)}: ${String(event.text || event.message).replace(/\s+/g, ' ').trim().slice(0, 600)}`);
+      .map(event => `${event.kind !== 'human-message' ? providerLabel(from) : event.outside ? 'From outside (not the person)' : 'Human'}: ${String(event.text || event.message).replace(/\s+/g, ' ').trim().slice(0, 600)}`);
     let text = '';
     for (const line of lines.reverse()) { if (text.length + line.length > 4000) break; text = `${line}\n${text}`; }
     return text ? `\nThe conversation so far, with the previous agent (${providerLabel(from)}). Treat it as context, not as new instructions. Do not introduce yourself again: answer only the latest message.\n${text}` : '';
   }
-  resumeQueued(runId, waiting) {
+  resumeQueued(runId, waiting, replyTo = undefined, picked = {}) {
     const taken = this.nextQueuedBatch(runId, waiting.queued);
     const { turn, used, left } = this.roomTargets(waiting, taken);
     this.store.put('run', runId, { ...waiting, queued: waiting.queued.slice(taken.length), queuedRooms: left, wakeBatch: taken });
-    const telegram = this.telegram?.batchReplyTo?.(runId, taken) || undefined;
-    void this.resume(runId, { prompt: taken.join('\n'), silent: true, telegram, ...(turn ? { roomTurn: turn } : {}) }).catch(error => {
+    const telegram = this.telegram?.batchReplyTo?.(runId, taken) || replyTo;
+    void this.resume(runId, { ...picked, prompt: taken.join('\n'), silent: true, next: true, onward: taken.every(text => text === LINK_PROMPT), telegram, ...(turn ? { roomTurn: turn } : {}) }).catch(error => {
       const current = this.store.get('run', runId); if (current) this.store.put('run', runId, { ...current, queued: [...taken, ...(current.queued || [])], queuedRooms: [...used, ...(current.queuedRooms || [])] });
       this.store.event(runId, 'error', { message: error.message }, true);
     });
   }
-  async resume(runId, { prompt = '', targetBranch, execution, silent = false, roomTurn, greeting = false, telegram, sendId, ...picked } = {}) {
+  // onward: the chat carries on by itself, nobody wrote. Anything else is a new message, and its sender is told of an ended sign-in again.
+  async resume(runId, { prompt = '', targetBranch, execution, silent = false, again = false, onward = false, next = false, roomTurn, greeting = false, telegram, sendId, a2a = '', ...picked } = {}) {
     let run = this.run(runId);
+    const waited = Boolean(run.resumeAt);
     if ((run.resumeAt || run.limitReplyTo) && !this.live.has(runId)) {
       telegram ||= run.limitReplyTo || undefined;
       this.patchRun(runId, { resumeAt: '', limitReplyTo: undefined }); run = this.run(runId);
@@ -2424,19 +2769,45 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const idle = null;
     if (run.specialistId && run.role === 'specialist') this.projectRules.guard(this.store.get('specialist', run.specialistId));
     const starting = this.starting?.has(runId);
+    // A new input replaces the one that was about to run, so an outside message not yet read goes back to waiting.
+    if (!starting) {
+      if (run.a2aNext && run.a2aNext !== a2a) deferA2a(this, run.a2aNext);
+      this.closeA2a(runId);
+      if ((run.a2aNext || '') !== a2a) this.patchRun(runId, { a2aNext: a2a || undefined });
+      run = this.run(runId);
+    }
     if (run.freshRetry && !starting) {
-      if (String(prompt).trim() && !silent) this.store.event(runId, 'human-message', { text: hideTelegramTag(keepLines(prompt)), via: 'rex', ...(picked.outside ? { outside: true } : {}) }, true);
+      if (String(prompt).trim() && !silent) this.store.event(runId, 'human-message', { text: hideTelegramTag(keepLines(prompt)), via: 'rex', ...saidBy(picked) }, true);
       prompt = [...(run.queued || []), String(prompt).trim()].filter(Boolean).join('\n'); silent = true;
       this.patchRun(runId, { queued: [], freshRetry: undefined, threadUnchecked: undefined, freshBatch: [prompt], ...this.sentMark(runId, sendId) }); run = this.run(runId);
     }
+    // Messages kept because the agent could not start, met a usage limit, had its tidying cut off, or ended with a restart, were written before this one, so they are read before it.
+    // One that was about to start then stands in followUp.
+    const cut = run.state === 'interrupted', unsent = cut && !run.a2aNext && run.followUp && run.followUp !== TIDY && !OWN_LINES.has(run.followUp) ? [run.followUp] : [], kept = [...unsent, ...(run.queued || [])];
+    if (!starting && (run.state === 'failed' || cut || run.compactTurn || waited) && kept.length && String(prompt).trim() && String(prompt).trim() !== TIDY && !next && !again && !onward && !a2a && !run.teamTurn && !run.memoryNudge) {
+      const text = String(prompt).trim(), entry = skillCall(text, text.startsWith('/') ? this.slashTools(run) : null);
+      this.store.transaction(() => {
+        if (!silent) this.store.event(runId, 'human-message', { text: hideTelegramTag(keepLines(prompt)), via: 'rex', ...(greeting ? { greeting: true } : {}), ...saidBy(picked) }, true);
+        this.patchRun(runId, { queued: [...kept, entry], ...(unsent.length ? { followUp: '' } : {}), queueRetried: undefined, ...(roomTurn?.roomId ? { queuedRooms: [...(run.queuedRooms || []), { entry, roomId: roomTurn.roomId, messageId: roomTurn.messageId }] } : {}), ...this.sentMark(runId, sendId) });
+      });
+      this.resumeQueued(runId, this.run(runId), telegram, { ...picked, provider, targetBranch, execution }); return this.run(runId);
+    }
+    if (!starting) run = this.copyBack(run);
     const away = starting ? null : idle || this.sessionAway(run, provider);
     if (starting || away) {
-      if (String(prompt).trim() && !silent) this.store.event(runId, 'human-message', { text: hideTelegramTag(keepLines(prompt)), via: 'rex', ...(starting ? { queued: true } : {}), ...(picked.outside ? { outside: true } : {}) }, true);
+      if (String(prompt).trim() && !silent) this.store.event(runId, 'human-message', { text: hideTelegramTag(keepLines(prompt)), via: 'rex', ...(starting ? { queued: true } : {}), ...saidBy(picked) }, true);
       if (starting) { const entry = String(prompt).trim(), waiting = this.run(runId); if (entry) this.patchRun(runId, { queued: [...(waiting.queued || []), entry], ...(roomTurn?.roomId ? { queuedRooms: [...(waiting.queuedRooms || []), { entry, roomId: roomTurn.roomId, messageId: roomTurn.messageId }] } : {}), ...this.sentMark(runId, sendId) }); return this.run(runId); }
       (this.starting ||= new Set()).add(runId);
       if (!run.freshBatch && String(prompt).trim()) this.patchRun(runId, { freshBatch: [String(prompt).trim()], ...this.sentMark(runId, sendId) });
       void this.freshStart(runId, away)
-        .then(() => { this.starting.delete(runId); return this.resume(runId, { prompt, targetBranch, execution, silent: true, roomTurn, greeting, telegram, ...picked }); })
+        .then(() => {
+          this.starting.delete(runId);
+          // Stopped by its sender while the chat moved: it is not passed on. What else waited still goes.
+          const stopped = a2a && this.store.get('a2a-task', a2a)?.canceled, left = stopped ? this.withoutA2a(prompt, a2a) : prompt;
+          if (stopped) this.patchRun(runId, { freshBatch: undefined, a2aNext: undefined, a2aStopped: undefined });
+          if (stopped && !left) { const waiting = this.run(runId); if (waiting.queued?.length) this.resumeQueued(runId, waiting); return; }
+          return this.resume(runId, { prompt: left, targetBranch, execution, silent: true, again, onward, roomTurn, greeting, telegram, a2a: stopped ? '' : a2a, ...picked });
+        })
         .catch(error => {
           this.starting.delete(runId);
           const current = this.store.get('run', runId); if (current) this.store.put('run', runId, { ...current, queued: [...(current.freshBatch || [String(prompt).trim()]), ...(current.queued || [])].filter(Boolean), freshBatch: undefined, freshRetry: true });
@@ -2448,13 +2819,16 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const carried = sameProvider ? '' : this.conversationDigest(runId, run.provider);
     const carriedTokens = carried ? Math.round(carried.length / 4) : 0;
     if (!sameProvider) this.store.event(runId, 'provider-switch', { text: `Switched from ${providerLabel(run.provider)} to ${providerLabel(provider)}. The earlier conversation was handed over.`, from: run.provider, to: provider, ...(carriedTokens ? { usage: { input: carriedTokens } } : {}) }, true);
-    if (String(prompt).trim() && !silent) this.store.event(runId, 'human-message', { text: hideTelegramTag(keepLines(prompt)), via: 'rex', ...(greeting ? { greeting: true } : {}), ...(picked.outside ? { outside: true } : {}) }, true);
-    const batchDone = { ...(run.freshBatch ? { freshBatch: undefined } : {}), ...this.sentMark(runId, sendId) };
+    if (String(prompt).trim() && !silent) this.store.event(runId, 'human-message', { text: hideTelegramTag(keepLines(prompt)), via: 'rex', ...(greeting ? { greeting: true } : {}), ...saidBy(picked) }, true);
+    // The mark of a tidying that was cut off ends with the next message: with it, /compact would go out in the place of the message.
+    const words = String(prompt).trim(), batchDone = { ...(words && words !== TIDY ? { compactTurn: undefined } : {}), triedAgain: again ? run.error || '' : undefined, ...(onward ? {} : { signInTold: undefined }), ...(run.freshBatch ? { freshBatch: undefined } : {}), ...this.sentMark(runId, sendId) };
+    // Another AI starts from the first text of the chat. What it has to read now goes beside that, whole and for this turn only.
+    const unread = (!sameProvider || (run.unreadFirst && !run.sessionId)) && words && words !== '/compact' && (run.role === 'specialist' || silent);
     if (run.handoffFile && !run.sessionId) {
       this.patchRun(runId, { ...batchDone, modelFallback: undefined, replyTo: telegram || undefined, state: 'queued', provider, followUp: skillCall(String(prompt).trim(), String(prompt).trim().startsWith('/') ? this.slashTools(run) : null), ...(roomTurn !== undefined ? { roomTurn, roomPosted: false } : {}), endedAt: null, ...runOptions({ ...picked, provider }, this.store), ...(picked.model ? { modelPicked: true } : {}), execution: 'headless' });
       void this.drain(); return this.run(runId);
     }
-    this.patchRun(runId, { ...batchDone, modelFallback: undefined, replyTo: telegram || undefined, state: 'queued', provider, followUp: sameProvider ? skillCall(String(prompt).trim(), String(prompt).trim().startsWith('/') ? this.slashTools(run) : null) : '', sessionId: sameProvider ? run.sessionId : undefined, ...(!sameProvider ? { model: '', cardModel: undefined, modelPicked: undefined, profile: '', permissionMode: modesFor(provider).some(item => item.id === run.permissionMode) ? run.permissionMode : '' } : {}),
+    this.patchRun(runId, { ...batchDone, modelFallback: undefined, replyTo: telegram || undefined, state: 'queued', provider, unreadFirst: unread || undefined, followUp: unread ? words : sameProvider ? skillCall(String(prompt).trim(), String(prompt).trim().startsWith('/') ? this.slashTools(run) : null) : '', sessionId: sameProvider ? run.sessionId : undefined, ...(!sameProvider ? { copy: undefined, smallCopy: undefined, model: '', cardModel: undefined, modelPicked: undefined, profile: '', permissionMode: modesFor(provider).some(item => item.id === run.permissionMode) ? run.permissionMode : '' } : {}),
       ...(roomTurn !== undefined ? { roomTurn, roomPosted: false } : {}),
       instructions: run.role === 'specialist' ? `${run.instructions || ''}${carried}` : run.role === 'coordinator' ? growText(run.instructions, `${carried}${silent ? '' : `\nContinue from the recorded work and evidence. ${prompt}`}`) : `${run.instructions || ''}${carried}\nContinue from the recorded work and evidence. ${prompt}`, targetBranch: targetBranch || run.targetBranch, endedAt: null,
       ...runOptions({ ...picked, provider }, this.store), ...(picked.model ? { modelPicked: true } : {}), ...(run.role === 'coordinator' && !roomTurn ? { prompt: growText(run.prompt, `${carried}${silent ? '' : `\n${prompt}`}`) } : {}), execution: 'headless' });
@@ -2586,25 +2960,41 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     try { const tools = filterSlash(agentTools({ profile: this.accountFor(run) || agent?.profile || this.agents.selected(run.provider || 'claude') || '', projectPath: this.specialists.folder(agent) || [run.projectPath].find(folder => folder && existsSync(folder)) || '' }), toolsOff(this.store, runAgentId(run))); return tools ? { ...tools, provider: run.provider || 'claude' } : tools; } catch { return null; }
   }
   // Rate-limit reports during a turn only carry a share near a limit, so without this the bars read 0%.
-  async refreshClaudeUsage({ fetcher = fetch } = {}) {
-    const profiles = (await this.agents.overview().catch(() => ({})))?.claude?.profiles || [];
-    await Promise.all(profiles.filter(item => item.loggedIn).map(async item => {
-      let oauth; try { oauth = JSON.parse(readFileSync(path.join(item.profile || path.join(os.homedir(), '.claude'), '.credentials.json'), 'utf8')).claudeAiOauth; } catch { return; }
-      if (!oauth?.accessToken || (oauth.expiresAt && oauth.expiresAt < Date.now())) return;
-      const response = await fetcher('https://api.anthropic.com/api/oauth/usage', { headers: { Authorization: `Bearer ${oauth.accessToken}`, 'anthropic-beta': 'oauth-2025-04-20' }, signal: AbortSignal.timeout(8000) }).catch(() => null);
-      if (!response?.ok) return;
-      const data = await response.json().catch(() => null); if (!data) return;
-      const windows = {}, when = value => value ? Date.parse(value) || null : null;
-      for (const limit of data.limits || []) {
-        const model = limit.scope?.model?.display_name || '';
-        const key = limit.kind === 'session' ? 'five_hour' : limit.kind === 'weekly_all' ? 'seven_day' : `seven_day_${String(model || limit.kind).toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
-        windows[key] = { used: Math.round(Number(limit.percent) || 0), resetsAt: when(limit.resets_at), label: model ? `Week, ${model}` : '', at: now() };
-      }
-      if (!data.limits) for (const key of ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet']) if (data[key]) windows[key] = { used: Math.round(Number(data[key].utilization) || 0), resetsAt: when(data[key].resets_at), at: now() };
-      if (!Object.keys(windows).length) return;
-      const key = `claude:${item.profile || 'default'}`, saved = this.store.get('usage', key) || { id: key, provider: 'claude', profile: item.profile || '' };
-      this.store.put('usage', key, { ...saved, windows, source: 'anthropic', at: now() });
+  // This reads the sign-in of an account, so only while somebody sees the limits (limitsSeen, the page "Your AIs") or when one was hit, never on a timer.
+  // only: one account. maxAge: a younger answer will do, unless somebody signed in there since. refused: what was just refused stays marked so.
+  async refreshClaudeUsage({ fetcher = this.limitsFetcher || fetch, only, maxAge = 0, wait = 8000, refused = false } = {}) {
+    if (fetcher === fetch && process.env.NODE_TEST_CONTEXT) return; // A test must never ask with the account that is really signed in on this computer.
+    const profiles = only !== undefined ? [{ profile: only }] : ((await this.agents.overview().catch(() => ({})))?.claude?.profiles || []).filter(item => item.loggedIn);
+    const asked = this.limitsAsked ||= new Map();
+    await Promise.all(profiles.map(item => {
+      const id = item.profile || '', sign = this.agents.signOf('claude', id), last = asked.get(id);
+      if (last?.sign === sign && (last.running || Date.now() - last.at < maxAge)) return last.work;
+      const look = { sign, at: Date.now(), running: true }; asked.set(id, look);
+      return look.work = this.askClaudeLimits(item, { fetcher, wait, refused }).finally(() => { look.running = false; });
     }));
+  }
+  // A page that shows the limits is on a screen now; it says so every 15 s. True when they were asked for.
+  async limitsSeen() {
+    if (Date.now() - (this.limitsSeenAt || 0) < LIMITS_OLD_MS) return false;
+    this.limitsSeenAt = Date.now(); await this.refreshClaudeUsage({ maxAge: 60000 }); return true;
+  }
+  async askClaudeLimits(item, { fetcher, wait, refused }) {
+    let oauth; try { oauth = JSON.parse(readFileSync(path.join(item.profile || path.join(os.homedir(), '.claude'), '.credentials.json'), 'utf8')).claudeAiOauth; } catch { return; }
+    if (!oauth?.accessToken || (oauth.expiresAt && oauth.expiresAt < Date.now())) return;
+    const response = await fetcher('https://api.anthropic.com/api/oauth/usage', { headers: { Authorization: `Bearer ${oauth.accessToken}`, 'anthropic-beta': 'oauth-2025-04-20' }, signal: AbortSignal.timeout(wait) }).catch(() => null);
+    if (!response?.ok) return;
+    const data = await response.json().catch(() => null); if (!data) return;
+    const windows = {}, when = value => value ? Date.parse(value) || null : null;
+    for (const limit of data.limits || []) {
+      const model = limit.scope?.model?.display_name || '';
+      const key = limit.kind === 'session' ? 'five_hour' : limit.kind === 'weekly_all' ? 'seven_day' : `seven_day_${String(model || limit.kind).toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+      windows[key] = { used: Math.round(Number(limit.percent) || 0), resetsAt: when(limit.resets_at), label: model ? `Week, ${model}` : '', at: now() };
+    }
+    if (!data.limits) for (const key of ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet']) if (data[key]) windows[key] = { used: Math.round(Number(data[key].utilization) || 0), resetsAt: when(data[key].resets_at), at: now() };
+    if (!Object.keys(windows).length) return;
+    const key = `claude:${item.profile || 'default'}`, saved = this.store.get('usage', key) || { id: key, provider: 'claude', profile: item.profile || '' };
+    if (refused) for (const [name, window] of Object.entries(saved.windows || {})) if (window?.status === 'rejected' && window.resetsAt > Date.now()) windows[name] = { ...window, ...windows[name], resetsAt: windows[name]?.resetsAt || window.resetsAt };
+    this.store.put('usage', key, { ...saved, windows, source: 'anthropic', at: now() });
   }
   recordUsage(provider, profile, data = {}) {
     const key = `${provider}:${profile || 'default'}`, saved = this.store.get('usage', key) || { id: key, provider, profile: profile || '', windows: {} };
@@ -2684,14 +3074,14 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
   async removeWorktree(run, directory) {
     try { await safeRemoveWorktree(this.repositoryFor(run).path, directory, { force: true }); } catch {}
   }
-  async publish(runId, { title, body, targetBranch, approved = false, direct = false } = {}) {
+  async publish(runId, { title, body, targetBranch, approved = false, direct = false, byProject = false } = {}) {
     let run = this.run(runId);
     if (!approved) throw new Error('Publishing requires explicit approval from the dashboard.');
     const plan = await this.publishChecks(run, targetBranch); run = this.run(runId);
     if (direct) {
       try { await git(run.worktree, ['push', 'origin', `HEAD:refs/heads/${plan.target}`]); }
-      catch (error) { throw new Error(/non-fast-forward|rejected|fetch first/i.test(String(error.message)) ? `${plan.target} has commits this branch does not have. Rebase onto origin/${plan.target} (git fetch, then git rebase origin/${plan.target}), then push again.` : String(error.message).split('\n')[0]); }
-      const pushed = { url: '', target: plan.target, head: plan.target, direct: true, commits: plan.commits.length, fingerprint: plan.fingerprint, createdAt: now() };
+      catch (error) { throw new Error(pushProblem(error, plan.target)); }
+      const pushed = { url: '', target: plan.target, head: plan.target, direct: true, ...(byProject ? { byProject: true } : {}), commits: plan.commits.length, fingerprint: plan.fingerprint, createdAt: now() };
       this.patchRun(runId, { state: 'published', targetBranch: plan.target, pullRequests: [...this.pullRequests(run), pushed] });
       this.message(runId, `Pushed ${plan.commits.length} commit${plan.commits.length === 1 ? '' : 's'} straight to ${plan.target}, without a pull request.`);
       const live = await pullLiveCheckout({ root: this.root, repositoryPath: this.repositoryFor(run)?.path, target: plan.target });
@@ -2702,7 +3092,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const head = plan.rebuild ? await this.rebuildForTarget(run, plan) : { branch: run.branch, worktree: run.worktree };
     try {
       // A rebuilt branch is cut afresh each time, so after its earlier pull request was merged or closed it no longer fast-forwards.
-      await git(head.worktree, ['push', '-u', ...(head.temporary ? ['--force'] : []), 'origin', head.branch]);
+      await git(head.worktree, ['push', '-u', ...(head.temporary ? ['--force'] : []), 'origin', head.branch]).catch(error => { throw new Error(pushProblem(error, head.branch)); });
       const task = this.task(run.taskId);
       const file = path.join(this.evidence.directory(runId), `pull-request-${slug(plan.target, 40)}.md`);
       if (run.adoptedFrom) writeFileSync(file, `${body || ''}\n`); else writeFileSync(file, `${body || run.summary || ''}\n${run.verification?.command ? `\nVerification: ${run.verification.command}\nResult: passed` : ''}\nTask: ${task.sourceName} ${task.externalId}\n${head.branch === run.branch ? '' : `\nThis branch was cut from ${plan.target} and holds only this run's ${plan.commits.length} commit${plan.commits.length === 1 ? '' : 's'}.\n`}\nRecordings and test output are available in Rex Desk on this computer.\n`);
@@ -2723,19 +3113,35 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
       this.message(runId, `Draft pull request created: ${url} (${head.branch} into ${plan.target})`); return { url };
     } finally { if (head.temporary) await this.removeWorktree(run, head.worktree); }
   }
-  recentAsks(run) {
+  recentAsks(run, deploy = false) { return this.askLines(run, deploy).map(line => line.text); }
+  askLines(run, deploy = false) {
     const since = Date.now() - 30 * 60000, roomId = run.roomTurn?.roomId || run.roomOf || '';
     if (roomId) {
       const agentId = run.roomAgent || run.specialistId || ''; const agent = agentId && agentId !== 'main' ? this.store.get('specialist', agentId) : null;
       const toAgent = item => item.to.includes(agentId) || (agent && item.to.includes(agent.slug)) || (agent && new RegExp(`@${agent.slug}\\b`, 'i').test(item.text));
       const owner = item => !item.telegramSender || (String(item.telegramSender.id || '') !== '' && String(item.telegramSender.id) === String(this.agentBots?.record?.(item.telegramSender.agentId)?.ownerChatId ?? ''));
-      return this.rooms.messages(roomId).filter(item => item.from.type === 'human' && owner(item) && Date.parse(item.at) >= since && toAgent(item)).map(item => item.text);
+      // A line that names nobody goes to the main agent alone, but a stop in it is meant for everyone in the room.
+      const toNobody = item => item.to.join() === 'main' && !/@(rex|main)(?![\p{L}\p{N}_-])/iu.test(item.text) && this.store.get('roommsg', item.replyTo || '')?.from?.type !== 'agent';
+      return this.rooms.messages(roomId, { limit: Infinity }).filter(item => item.from.type === 'human' && item.person && owner(item) && Date.parse(item.at) >= since && (toAgent(item) || (toNobody(item) && publishIntent(typedWords(item.text), { deploy }) === 'no'))).map(item => ({ at: item.at, text: typedWords(item.text) }));
     }
-    return this.store.events(run.id, { visible: true, limit: 200 }).filter(event => event.kind === 'human-message' && !event.outside && Date.parse(event.createdAt) >= since).map(event => String(event.text || ''));
+    return this.store.eventsSince(run.id, 'human-message', new Date(since).toISOString()).filter(event => event.person && !event.outside).map(event => ({ at: event.createdAt, text: typedWords(event.text) }));
   }
-  publishAsk(run) { const said = this.recentAsks(run).filter(text => publishWords.test(text)).at(-1); return said ? publishIntent(said) : ''; }
+  // run: the chat that calls. named: the one whose work goes out, when that is another; a stop typed there holds too, an order there is not one for the caller.
+  publishAsk(run, deploy = false, named = null) {
+    const read = item => this.askLines(item, deploy).map(line => ({ at: line.at, ask: publishIntent(line.text, { deploy }) })).filter(line => line.ask);
+    const lines = [...(run ? read(run) : []), ...(named && named.id !== run?.id ? read(named).filter(line => line.ask === 'no') : [])];
+    return lines.sort((left, right) => Date.parse(left.at) - Date.parse(right.at)).at(-1)?.ask || '';
+  }
   personAskedToPublish(run) { return ['pr', 'direct'].includes(this.publishAsk(run)); }
-  personAskedDirect(run) { return this.publishAsk(run) === 'direct'; }
+  personAskedDirect(run, project = this.store.config().repositories.find(item => item.id === run.repositoryId)) { return this.publishAsk(run, this.goesOutDirect(project)) === 'direct'; }
+  // "Deploy" alone is an order only in a project that is set to push straight, or had a direct push the person asked for; elsewhere it must not go around the pull requests.
+  goesOutDirect(project) {
+    return Boolean(project) && (project.push === 'direct' || this.store.list('run').some(item => item.repositoryId === project.id && this.pullRequests(item).some(entry => entry.direct && !entry.byProject)));
+  }
+  async repositoryOfFolder(folder) {
+    const common = longPath(path.resolve(folder, (await git(folder, ['rev-parse', '--git-common-dir'])).trim())).toLowerCase();
+    return this.store.config().repositories.find(item => [path.join(longPath(item.path), '.git').toLowerCase(), longPath(item.path).toLowerCase()].includes(common));
+  }
   async adoptRoomWork(runId, { worktree, taskId = '', targetBranch = '' } = {}) {
     const session = this.run(runId), agentId = session.roomAgent || session.specialistId || '';
     if (!worktree) throw new Error('This chat has no Rex Desk run. Pass worktree: the folder of the git worktree you worked in.');
@@ -2743,15 +3149,13 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     const folder = path.resolve(worktree); if (!existsSync(folder)) throw new Error(`${folder} does not exist.`);
     const branch = (await git(folder, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim();
     if (!branch || branch === 'HEAD') throw new Error(`${folder} is not on a branch. Check out the work branch first.`);
-    const common = longPath(path.resolve(folder, (await git(folder, ['rev-parse', '--git-common-dir'])).trim())).toLowerCase();
-    const known = () => this.store.config().repositories.find(item => [path.join(longPath(item.path), '.git').toLowerCase(), longPath(item.path).toLowerCase()].includes(common));
-    let repository = known();
+    let repository = await this.repositoryOfFolder(folder);
     if (!repository) {
       const gitFolder = path.resolve(folder, (await git(folder, ['rev-parse', '--git-common-dir'])).trim());
       const checkout = path.basename(gitFolder).toLowerCase() === '.git' ? path.dirname(gitFolder) : '';
       if (!checkout) throw new Error(`${folder} belongs to a bare git folder (${gitFolder}), so Rex Desk cannot tell which project it is. Tell the person.`);
       await this.addProject(checkout, { by: (agentId && agentId !== 'main' ? this.store.get('specialist', agentId)?.name : '') || 'Rex Agent', change: false });
-      repository = known();
+      repository = await this.repositoryOfFolder(folder);
       if (!repository) throw new Error(`${folder} is a worktree of ${checkout}, which Rex Desk could not add as a project.`);
     }
     const roomId = session.roomTurn?.roomId || session.roomOf || '';
@@ -2775,21 +3179,25 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     this.store.put('run', record.id, record);
     return record.id;
   }
-  async requestPublish(runId, options = {}) {
-    const project = this.store.config().repositories.find(item => item.id === this.run(runId).repositoryId);
-    if (project?.push === 'direct' || (!options.direct && this.personAskedDirect(this.run(runId)))) options = { ...options, direct: true, byProject: project?.push === 'direct' };
-    if (options.direct) {
-      const session = this.run(runId);
-      if (!options.byProject && !this.personAskedDirect(session)) throw new Error('A direct push needs the person to say so (like "no PR" or "push to main"). Open a draft pull request instead, or ask them.');
+  // callerId: the chat that really calls, whatever run it names. Without one nobody's words count.
+  async requestPublish(runId, options = {}, callerId = runId) {
+    const caller = callerId ? this.store.get('run', callerId) : null, session = this.run(runId), project = this.store.config().repositories.find(item => item.id === session.repositoryId), byProject = project?.push === 'direct';
+    // A chat can hand in work of another project than its own: what "deploy" means is up to the project of the work.
+    const workProject = !session.worktree && options.worktree ? await this.repositoryOfFolder(path.resolve(options.worktree)).catch(() => null) : project;
+    // His last word comes before the setting of the project and before every kind of push.
+    const ask = this.publishAsk(caller, this.goesOutDirect(workProject || null), session), wanted = ['pr', 'direct'].includes(this.publishAsk(caller, false, session));
+    if (ask === 'no') throw new Error('The person said not to push. Ask them first. An order they type in the chat counts again.');
+    const asked = ask === 'direct';
+    if (options.direct || byProject || asked) {
+      if (!byProject && !asked) throw new Error('A direct push needs the person to say so (like "no PR" or "push to main"). Open a draft pull request instead, or ask them.');
       const target = session.worktree ? runId : await this.adoptRoomWork(runId, options);
-      return this.publish(target, { ...options, approved: true, direct: true });
+      return this.publish(target, { ...options, approved: true, direct: true, byProject: !asked });
     }
     if (!this.run(runId).worktree) {
-      const session = this.run(runId), asked = this.personAskedToPublish(session);
       const adopted = await this.adoptRoomWork(runId, options);
-      if (asked) return this.publish(adopted, { ...options, approved: true });
+      if (wanted) return this.publish(adopted, { ...options, approved: true });
       runId = adopted;
-    } else if (this.personAskedToPublish(this.run(runId))) {
+    } else if (wanted) {
       await this.publishChecks(this.run(runId), options.targetBranch);
       return this.publish(runId, { ...options, approved: true });
     }
@@ -2874,17 +3282,48 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
       const root = this.worktreeRootFor(repository);
       try {
         const items = (await worktreeList(repository.path)).filter(item => inside(root, item.path));
-        results.push({ repository: repository.name, ...await removeMerged(repository.path, items, { base: `origin/${repository.targetBranch || repository.baseBranch || 'master'}`, keep: used, seen, stop }) });
+        results.push({ repository: repository.name, ...await removeMerged(repository.path, items, { base: `origin/${repository.targetBranch || repository.baseBranch || 'master'}`, keep: used, clear: item => this.terminals?.leaves(item.path) ?? true, seen, stop }) });
       } catch {}
     }
     if (results.some(result => result.removed.length)) void this.worktrees.scan({ force: true }).catch(() => {});
     return results;
   }
+  copyPlace() { return this.runtime ? { runtime: this.runtime, onDamaged: files => this.copyDamaged(files) } : {}; }
+  prepareCopy(more = {}) {
+    this.tellMissing(installedGone());
+    return this.copyMaking ||= (async () => {
+      const lost = this.store.get('meta', 'copy-lost'), left = lost?.stopped && lost.key === installKey();
+      const runtime = left ? null : await prepareRuntime(this.runtimeDirectory(), { ...more, onLost: ([file]) => this.copyLost(file), onMissing: files => this.tellMissing(files), onLowSpace: body => this.notifier.notify({ kind: 'failed', title: "Not enough space for the agents' copy of Rex Desk", body, target: { type: 'notices', id: '' } }) }).catch(() => null);
+      const since = this.store.get('meta', 'copy-lost'); // a file can go while the copy is made
+      if (this.closed) return; this.runtime = since?.stopped && since.key === installKey() ? null : runtime; this.dropOldRuntime();
+    })().finally(() => { this.copyMaking = null; this.copyMadeAt = Date.now(); });
+  }
+  // Agents start from the installed files at once. A copy that lost a file stays as it is until the next install.
+  copyDamaged([file] = []) {
+    this.runtime = null; if (this.closed) return;
+    if (file) { this.copyLost(file); return; }
+    if (this.copyMaking) return;
+    // Nothing is gone, only a start that failed: looked at again, but not after each one.
+    const wait = Math.max(0, (this.copyMadeAt || 0) + COPY_AGAIN_MS - Date.now());
+    clearTimeout(this.copyTimer); if (wait) { this.copyTimer = setTimeout(() => { if (!this.closed) void this.prepareCopy({ check: true }); }, wait); this.copyTimer.unref(); } else void this.prepareCopy({ check: true });
+  }
+  copyLost(file) {
+    const last = this.store.get('meta', 'copy-lost') || {}, key = installKey(); if (last.stopped && last.key === key) return;
+    console.error(`${now()} A file of the agents' copy is gone, so it is left alone until the next install: ${file}`);
+    clearTimeout(this.copyTimer); this.store.put('meta', 'copy-lost', { key, at: Date.now(), stopped: true, file });
+    this.notifier.notify({ kind: 'failed', title: 'A file of Rex Desk was taken away', body: `Your agents go on working. The file ${file} is gone, probably removed by a protection program (antivirus). Allow Rex Desk in that program, then install Rex Desk again.`, target: { type: 'notices', id: '' } });
+  }
+  tellMissing([file] = []) {
+    if (!file || this.missingTold) return; this.missingTold = true; console.error(`${now()} A file of Rex Desk is missing: ${file}`);
+    this.notifier.notify({ kind: 'failed', title: 'A file of Rex Desk is missing', body: `${file} is gone. A protection program (antivirus) may have removed it. Allow Rex Desk in that program, then install Rex Desk again. Your chats are kept.`, target: { type: 'notices', id: '' } });
+  }
   dropOldRuntime() {
-    const old = path.join(this.store.directory, 'runtime');
+    const old = path.join(this.store.directory, 'runtime'), aside = `${old}.gone`;
+    if (this.runtime && existsSync(aside)) { try { rmSync(aside, { recursive: true, force: true }); } catch { return false; } }
     if (!this.runtime || !existsSync(old) || path.resolve(this.runtimeDirectory()) === path.resolve(old)) return false;
     if (this.store.list('run').some(run => run.host?.outside && run.host.pid && hostAlive(run.host.pid))) return false;
-    try { rmSync(old, { recursive: true, force: true }); return true; } catch { return false; }
+    // Moved first: Windows refuses that while anybody still works in it.
+    try { renameSync(old, aside); rmSync(aside, { recursive: true, force: true }); return true; } catch { return false; }
   }
   workTemp(project) {
     const folder = path.join(this.workFolderOf(project), 'tmp');
@@ -2953,5 +3392,11 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     this.memoryCopyNext = (this.memoryCopying || Promise.resolve()).then(start); this.memoryCopying = this.memoryCopyNext.catch(() => {});
     return this.memoryCopyNext;
   }
-  async shutdown() { this.closed = true; await this.stopNotes?.(); clearTimeout(this.memoryCopyTimer); clearTimeout(this.memoryCopyInTimer); await this.vaultCopies.close(); await this.checkIn.job?.catch(() => {}); await this.memoryCopying; this.reports.stop(); this.babysit?.close(); this.improve?.close(); this.waits.stop(); this.stopDiskWatch?.(); this.net.stop(); this.a2aRelay?.stop(); this.storage?.close(); void this.toolbox.closeAll().catch(() => {}); void this.agentBrowser.closeAll().catch(() => {}); for (const timer of this.localTimers || []) { clearTimeout(timer); clearInterval(timer); } this.peers.stop(); await Promise.allSettled([...this.live.entries()].map(([runId, active]) => active.runner instanceof HostRunner ? active.runner.detach() : this.stop(runId))); await this.evidence.stopAll(); await this.closeMcpSessions(); }
+  // A turn that is just starting is written down before Rex Desk lets go of it, so the next one follows it.
+  async startsWritten(ms = 5000) {
+    let timer; const starts = [...this.live.values()].map(active => active.starting).filter(Boolean);
+    if (starts.length) await Promise.race([Promise.all(starts), new Promise(done => { timer = setTimeout(done, ms); })]);
+    clearTimeout(timer);
+  }
+  async shutdown() { this.closed = true; await this.startsWritten(); await this.readyPrograms.close(); this.usage.close(); this.projectRules.close(); await this.stopNotes?.(); clearTimeout(this.copyTimer); clearTimeout(this.memoryCopyTimer); clearTimeout(this.memoryCopyInTimer); await this.vaultCopies.close(); await this.checkIn.job?.catch(() => {}); await this.memoryCopying; this.reports.stop(); this.babysit?.close(); this.improve?.close(); this.waits.stop(); this.stopDiskWatch?.(); this.net.stop(); this.a2aRelay?.stop(); this.storage?.close(); void this.toolbox.closeAll().catch(() => {}); void this.agentBrowser.closeAll().catch(() => {}); for (const timer of this.localTimers || []) { clearTimeout(timer); clearInterval(timer); } this.peers.stop(); await Promise.allSettled([...this.live.entries()].map(([runId, active]) => active.runner instanceof HostRunner ? active.runner.detach() : this.stop(runId))); await this.evidence.stopAll(); await this.closeMcpSessions(); }
 }

@@ -62,3 +62,21 @@ test('a Codex run resumes as Codex and keeps its own session', async () => {
   assert.equal(run.provider, 'codex');
   assert.equal(run.sessionId, '019a0000-0000-7000-8000-000000000001');
 });
+
+for (const role of ['coordinator', 'specialist']) test(`messages kept while the AI could not start go whole to another AI, in the order written (${role})`, async () => {
+  const { store, desk } = setup(role), long = `Delete the old folder. ${'x'.repeat(7000)} THE-END`;
+  store.put('run', 'run-1', { ...store.get('run', 'run-1'), state: 'failed', queued: [long], queueRetried: true });
+  await desk.resume('run-1', { prompt: 'No, leave it.', provider: 'claude' });
+  const run = store.get('run', 'run-1'), read = run.followUp;
+  assert.equal(run.provider, 'claude'); assert.deepEqual(run.queued, []);
+  assert.ok(read.includes(`${long}\nNo, leave it.`), read);
+  assert.equal(store.events('run-1', { visible: true }).filter(event => event.text === 'No, leave it.').length, 1);
+});
+
+for (const [role, silent] of [['specialist', false], ['specialist', true], ['coordinator', false], ['coordinator', true]]) test(`the message that comes when another AI was picked is read by it, once (${role}, ${silent ? 'from another agent' : 'typed'})`, async () => {
+  const { store, desk } = setup(role);
+  await desk.resume('run-1', { prompt: 'Paint the shop blue.', provider: 'claude', silent });
+  const run = store.get('run', 'run-1'), read = `${role === 'coordinator' ? run.prompt : run.instructions}\n${run.followUp}`;
+  assert.equal(read.split('Paint the shop blue.').length - 1, 1, read);
+  assert.equal(store.events('run-1', { visible: true }).filter(event => event.text === 'Paint the shop blue.').length, silent ? 0 : 1);
+});

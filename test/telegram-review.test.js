@@ -7,6 +7,7 @@ import { ClaudeRunner } from '../src/runners.js';
 import { telegramLink } from '../src/telegram.js';
 
 const token = (id, letter = 'A') => `${id}:${letter.repeat(24)}`;
+const WAITS = "I can't answer yet: the Claude sign-in on your computer has ended. Your message is kept and I go on by myself after a new sign-in.";
 const SORRY = "I couldn't answer just now. Please send your message again in a little while.";
 const NO_ANSWER = 'I could not use that answer. Please answer it in Rex Desk.';
 
@@ -22,6 +23,8 @@ async function desk(name) {
   };
   globalThis.fetch = telegram;
   const app = await createApp({ dataDirectory: data, port: 0, requireAccount: false, runnerFactory: options => new ClaudeRunner({ ...options, sdk }) });
+  // No other account: a real one of this computer must never answer here.
+  app.desk.agents.alternative = async () => null;
   for (const part of [app.desk.agentBots, app.desk.telegram]) part.fetcher = telegram;
   for (const [id, agent] of [['qa', 'QA'], ['dev', 'Dev']]) app.desk.store.put('specialist', id, { id, name: agent, slug: id, kind: 'worker', provider: 'claude', purpose: 'test', createdAt: new Date().toISOString() });
   const post = async (route, input) => {
@@ -98,7 +101,7 @@ test('a Claude sign-in error never reaches Telegram, also from a chat that is op
     assert.deepEqual(await ask('All good.'), ['All good.']);
     assert.deepEqual(await ask('Not logged in · Please run /login', true), [SORRY], 'open in the Claude app');
     assert.deepEqual(await ask('All good again.', true), ['All good again.'], 'a good reply there still goes');
-    assert.deepEqual(await ask('Not logged in · Please run /login'), [SORRY]);
+    assert.deepEqual(await ask('Not logged in · Please run /login'), [WAITS], 'here the message is kept, and that is what it says');
   } finally { await close(); }
 });
 

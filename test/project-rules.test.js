@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
-import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { Store } from '../src/store.js';
 import { Desk } from '../src/coordinator.js';
 import { ProjectRules } from '../src/project-rules.js';
+import { TursoSync } from '../src/turso.js';
+import { fakeTurso } from './fake-cloud.js';
 import { temporary } from './helpers.js';
 
 function setup() {
@@ -91,7 +93,8 @@ test('a project kept out of the cloud also keeps its tasks, rooms, room messages
     assert.deepEqual(deleted.filter(item => /^(task|room|roommsg)\//.test(item)), ['room/room-shop', 'roommsg/m-shop', 'task/t-lane', 'task/t-shop'], 'what was uploaded before is deleted, and nothing else');
     assert.deepEqual(deleted.filter(item => /^run\//.test(item)), ['run/r-shop-room'], 'another agent\'s turn in the kept room is deleted too, its other rooms are not');
     assert.ok(writes.some(item => /^DELETE FROM rex_events/.test(item.sql) && item.args[1] === 'r-shop-room'));
-    assert.ok(writes.some(item => /^DELETE FROM rex_files/.test(item.sql) && item.args[1] === 'memory/projects/shop.md%'));
+    const goneFiles = writes.filter(item => /^DELETE FROM rex_files/.test(item.sql)).map(item => item.args[1]);
+    assert.ok(['memory/projects/index.md', 'memory/scan.json', 'data/artifacts/r-shop-room/%'].every(file => goneFiles.includes(file)), 'the lists that name every project and the kept room\'s evidence leave at once; its own pages leave with its notes');
     assert.deepEqual(uploads(), ['memory/playbooks/web.json', 'memory/projects/web.md'], 'its page and playbooks stay here, and so do the lists that name every project');
 
     writes.length = 0;
@@ -115,6 +118,201 @@ test('a project kept out of the cloud also keeps its tasks, rooms, room messages
     assert.ok(writes.some(item => /^INSERT INTO rex_records/.test(item.sql) && item.args[1] === 'run' && item.args[2] === 'r-shop-room'), 'and the room turns too');
     assert.equal(uploads().length, 7, 'and its pages are backed up again');
   } finally { await close(); }
+});
+
+test('schedules follow the cloud setting of their agent', async () => {
+  const { store, desk, writes, agent, close } = setup(), rows = () => writes.filter(item => item.args.includes('schedmsg')).map(item => `${item.sql.split(' ')[0]} ${item.args.find(arg => /^s\d$/.test(arg))}`);
+  try {
+    agent('a1'); agent('other', { projectSlug: 'web' });
+    const save = (id, agentId, text = 'Round') => store.put('schedmsg', id, { id, agentId, text, on: true });
+    save('s1', 'a1'); save('s2', 'other'); assert.deepEqual(rows(), ['INSERT s1', 'INSERT s2']);
+    writes.length = 0; desk.projectRules.set('shop', { noCloud: true }); assert.deepEqual(rows(), ['DELETE s1']);
+    writes.length = 0; save('s1', 'a1', 'Changed'); save('s2', 'other', 'Changed'); assert.deepEqual(rows(), ['INSERT s2']); assert.equal(store.get('schedmsg', 's1').text, 'Changed');
+    // The setting was made with a version before this one.
+    writes.length = 0; store.put('cloudkept', 'a1', { id: 'a1', at: '2026-12-01T00:00:00.000Z', removed: 1 }); desk.projectRules.sweep(); desk.projectRules.sweep(); assert.deepEqual(rows(), ['DELETE s1'], 'once');
+    writes.length = 0; desk.projectRules.set('shop', { noCloud: false }); assert.deepEqual(rows(), ['INSERT s1']);
+  } finally { await close(); }
+});
+
+// Two computers with one cloud database. Mai works on b; the other one is a. old: b has the version before this one, which takes every schedule missing in the cloud as removed.
+async function twoComputers(t, { old = false } = {}) {
+  const hub = fakeTurso(), folders = [temporary('rules-a'), temporary('rules-b')], project = temporary('rules-two');
+  const open = async (at, before = false) => {
+    const store = new Store(folders[at]), cloud = store.cloud = new TursoSync(store, { clientFactory: hub.clientFactory, retryMs: 3600000 }), desk = new Desk(store, { root: temporary('rules-root'), memoryDirectory: temporary('rules-memory'), runnerFactory: () => ({ start: async () => {}, interrupt: async () => {} }) });
+    desk.closed = true; desk.memory.list = () => [{ slug: 'shop', name: 'shop', path: project }];
+    if (before) { const priv = store.isPrivate.bind(store); store.isPrivate = (kind, value) => !['schedmsg', 'schedgone'].includes(kind) && priv(kind, value); const forget = cloud.forget.bind(cloud); cloud.forget = id => forget(id, { schedules: false }); }
+    if (existsSync(path.join(folders[at], 'turso.connection'))) await cloud.open(); else await cloud.connect({ url: 'libsql://rex-test.example.invalid', authToken: 'made-up' });
+    const side = { store, desk, cloud, ids: () => store.list('schedmsg').map(item => `${item.id} ${item.text}`).sort(), close: async () => { if (store.closed) return; await cloud.close(); store.close(); } };
+    t.after(side.close); return side;
+  };
+  const start = async (at, before = false) => { const side = await open(at, before), result = await side.cloud.pullLatest(); assert.equal(result.pulled, true, result.reason); side.desk.projectRules.sweep(); if (before) for (const { schedules, ...note } of side.store.list('cloudkept').filter(note => note.id === 'mai')) { assert.ok(schedules); side.store.put('cloudkept', note.id, note); } await side.cloud.flush(); return side; };
+  let a = await open(0); await a.cloud.flush(); for (const file of ['workspace.id', 'vault.key', 'turso.connection']) copyFileSync(path.join(folders[0], file), path.join(folders[1], file));
+  let b = await open(1, old);
+  a.store.put('specialist', 'mai', { id: 'mai', kind: 'specialist', name: 'Mai', slug: 'mai', projectSlug: 'shop', projectPath: project, provider: 'claude', node: b.store.nodeId });
+  for (const id of ['s1', 's2']) a.store.put('schedmsg', id, { id, agentId: 'mai', text: 'Round', on: true }); await a.cloud.flush(); await b.close(); b = await start(1, old);
+  assert.deepEqual(b.ids(), ['s1 Round', 's2 Round']); assert.equal(b.desk.peers.isRemote(b.store.get('specialist', 'mai')), false); assert.equal(a.desk.peers.isRemote(a.store.get('specialist', 'mai')), true);
+  const there = () => hub.remote.prepare("SELECT id FROM rex_records WHERE kind='schedmsg' ORDER BY id").all().map(row => row.id).join(' ');
+  return { hub, a, b, start, there };
+}
+
+for (const old of [true, false]) test(`set to stay off the cloud on the other computer: the schedules stay on the computer the agent works on${old ? ', which is not updated yet' : ''}`, async t => {
+  let { a, b, start, there } = await twoComputers(t, { old }); await b.close();
+  a.desk.projectRules.set('shop', { noCloud: true }); a.desk.projectRules.sweep(); await a.cloud.flush(); assert.equal(there(), 's1 s2', 'only its own computer takes them out');
+  await a.close(); a = await start(0);
+  for (let turn = 0; turn < 2; turn++) { b = await start(1, old); assert.deepEqual(b.ids(), ['s1 Round', 's2 Round'], `start ${turn}`); await b.close(); }
+  b = await start(1); assert.equal(there(), '', 'updated: now they are out of the cloud'); await a.close(); a = await start(0); assert.deepEqual(a.ids(), ['s1 Round', 's2 Round']);
+  await b.close(); b = await start(1); assert.deepEqual(b.ids(), ['s1 Round', 's2 Round']);
+});
+
+for (const first of ['its own computer', 'the other one']) test(`back in the cloud while its own computer was off: nothing is lost there, ${first} starts first`, async t => {
+  let { hub, a, b, start, there } = await twoComputers(t);
+  a.desk.projectRules.set('shop', { noCloud: true }); await a.cloud.flush(); await b.close(); b = await start(1); assert.equal(there(), '');
+  b.store.put('schedmsg', 's3', { id: 's3', agentId: 'mai', text: 'Only there', on: true }); b.store.put('schedmsg', 's1', { ...b.store.get('schedmsg', 's1'), text: 'Changed there', updatedAt: new Date().toISOString() });
+  b.store.put('schedgone', 's2', { id: 's2', agentId: 'mai' }); b.store.delete('schedmsg', 's2'); await b.cloud.flush(); await b.close();
+  a.desk.projectRules.set('shop', { noCloud: false }); await a.cloud.flush(); assert.equal(there(), '', 'the old copies of the other computer do not go up');
+  const now = ['s1 Changed there', 's3 Only there'];
+  if (first === 'the other one') { await a.close(); a = await start(0); }
+  for (let turn = 0; turn < 2; turn++) { b = await start(1); assert.deepEqual(b.ids(), now, `start ${turn}`); assert.equal(there(), 's1 s3'); assert.equal(b.store.get('cloudkept', 'mai'), undefined); await b.close(); await a.close(); a = await start(0); assert.deepEqual(a.ids(), now); }
+  // From here on one that is missing in the cloud was removed.
+  hub.remote.exec("DELETE FROM rex_records WHERE kind='schedmsg' AND id='s3'"); b = await start(1); assert.deepEqual(b.ids(), ['s1 Changed there']);
+});
+
+test('one made or changed on the other computer just before it was kept off the cloud: its own computer takes it in, then it leaves the cloud', async t => {
+  for (const seen of [false, true]) {
+    let { hub, a, b, start, there } = await twoComputers(t); if (seen) { b.desk.projectRules.set('shop', { noCloud: true }); await b.cloud.flush(); } await b.close();
+    a.store.put('schedmsg', 's3', { id: 's3', agentId: 'mai', text: 'New there', on: true }); await a.cloud.flush(); if (!seen) a.desk.projectRules.set('shop', { noCloud: true }); await a.cloud.flush(); assert.match(there(), /s3/);
+    for (let turn = 0; turn < 2; turn++) { b = await start(1); assert.deepEqual(b.ids(), ['s1 Round', 's2 Round', 's3 New there'], `start ${turn}`); assert.equal(there(), '', `start ${turn}`); await b.close(); }
+    await a.close(); a = await start(0); assert.ok(a.ids().includes('s3 New there')); assert.equal(there(), ''); assert.ok(hub);
+  }
+});
+
+test('back in the cloud: the mark goes and the upload is queued together, or neither', async () => {
+  const { store, desk, writes, agent, close } = setup();
+  try {
+    agent('a1'); store.put('schedmsg', 's1', { id: 's1', agentId: 'a1', text: 'Round', on: true }); desk.projectRules.set('shop', { noCloud: true }); assert.ok(store.get('cloudkept', 'a1')); store.put('specialist', 'a1', { ...store.get('specialist', 'a1'), noCloud: false });
+    const send = store.cloud.enqueue; writes.length = 0; store.cloud.enqueue = (sql, args) => { if (args.includes('schedmsg')) throw new Error('disk full'); }; assert.throws(() => desk.projectRules.sweep(), /disk full/); assert.ok(store.get('cloudkept', 'a1'), 'still marked');
+    store.cloud.enqueue = send; desk.projectRules.sweep(); assert.ok(!store.get('cloudkept', 'a1')); assert.equal(wrote(writes, 'schedmsg'), 1);
+  } finally { await close(); }
+});
+
+test('an agent kept off the cloud moves here: the schedules this computer still had are off, with one line, and nothing starts by itself', async () => {
+  for (const noCloud of [true, false]) {
+    const { store, desk, agent, close } = setup(), sent = [];
+    try {
+      agent('mv', { node: 'work-pc', runId: 'r9', noCloud }); store.put('run', 'r9', { id: 'r9', specialistId: 'mv', role: 'specialist', state: 'finished' });
+      for (const [id, on] of [['s1', true], ['s2', true], ['s3', false]]) store.put('schedmsg', id, { id, agentId: 'mv', text: `Round ${id}`, repeat: 'daily', time: '09:00', nextAt: '2026-12-01T09:00:00.000Z', on, sent: 0 });
+      desk.peers.statusOf = () => ({ state: 'idle', label: 'Idle' }); desk.specialistTurn = async id => { sent.push(id); return { id: '' }; };
+      await desk.projectRules.move('mv'); assert.equal(store.get('specialist', 'mv').node, store.nodeId);
+      const lines = store.events('r9', { visible: true }).filter(event => event.kind === 'schedule-late').map(event => event.message);
+      assert.deepEqual(desk.schedules.list('mv').map(item => item.on), noCloud ? [false, false, false] : [true, true, false]); assert.equal(lines.length, noCloud ? 1 : 0);
+      if (noCloud) { assert.match(lines[0], /kept off the cloud.*off now: "Round s1", "Round s2"\. Check them/); await desk.schedules.tick(new Date()); assert.deepEqual(sent, []); }
+    } finally { await close(); }
+  }
+});
+
+// One chat of Mai with everything that belongs to it, and its notes. text tells one version from another.
+const chatKinds = ['run', 'chatcopy', 'chatfile', 'interaction', 'artifact', 'agentnote', 'agentnotehist', 'pin', 'memnote', 'memversion'];
+function chat({ store }, id, text) {
+  const save = (kind, name, value) => store.put(kind, name, { id: name, text, ...value });
+  save('run', id, { specialistId: 'mai', role: 'specialist', state: 'finished' }); store.event(id, 'human-message', { text }, true); save('chatcopy', id, { agentId: 'mai', run: { id }, events: [] }); save('chatfile', `file-${id}`, { agentId: 'mai' });
+  for (const kind of ['interaction', 'artifact']) save(kind, `${kind}-${id}`, { runId: id });
+  save('agentnote', 'mai:memory', { agentId: 'mai', kind: 'memory' }); save('agentnotehist', `mai:memory:${id}`, { agentId: 'mai' }); save('pin', `pin-${id}`, { chat: 'agent:mai', agentId: 'mai' });
+  save('memnote', `agent:mai:${id}`, { layer: 'agent', name: id, body: text, version: 1 }); save('memversion', `agent:mai:${id}|1`, { noteId: `agent:mai:${id}`, body: text });
+}
+const has = ({ store }) => Object.fromEntries(chatKinds.map(kind => [kind, store.list(kind).map(item => `${item.id}: ${item.text}`).sort()]));
+const inCloud = hub => Object.fromEntries(chatKinds.map(kind => [kind, hub.remote.prepare('SELECT value FROM rex_records WHERE kind=? ORDER BY id').all(kind).map(row => JSON.parse(row.value)).map(item => `${item.id}: ${item.text}`).sort()]));
+
+for (const before of [false, true]) test(`back in the cloud while its own computer was off: its chats, files and notes stay there and go up${before ? ', also when the cloud and the other computer have older ones' : ''}`, async t => {
+  let { hub, a, b, start } = await twoComputers(t);
+  if (before) { chat(b, 'r1', 'Old'); await b.cloud.flush(); await a.close(); a = await start(0); assert.deepEqual(has(a), has(b)); }
+  a.desk.projectRules.set('shop', { noCloud: true }); await a.cloud.flush(); await b.close(); b = await start(1);
+  chat(b, 'r1', 'New'); chat(b, 'r2', 'Second'); const all = has(b); await b.close(); b = await start(1); assert.deepEqual(has(b), all, 'a start while it is off the cloud'); assert.ok(!inCloud(hub).run.length); await b.close();
+  a.desk.projectRules.set('shop', { noCloud: false }); await a.cloud.flush();
+  for (let turn = 0; turn < 2; turn++) { b = await start(1); assert.deepEqual(has(b), all, `start ${turn}`); assert.deepEqual(inCloud(hub), all); await b.close(); }
+  await a.close(); a = await start(0); assert.deepEqual(has(a), all, 'the other computer gets them');
+  // From here on one that is missing in the cloud was removed.
+  hub.remote.exec("DELETE FROM rex_records WHERE id='pin-r1'"); b = await start(1); assert.deepEqual(has(b), { ...all, pin: ['pin-r2: Second'] });
+});
+
+test('a chat that is only on the other computer stays there too, and its older copies never replace the newer ones in the cloud', async t => {
+  let { hub, a, b, start } = await twoComputers(t); chat(b, 'r1', 'Old'); await b.cloud.flush(); await a.close(); a = await start(0);
+  a.desk.projectRules.set('shop', { noCloud: true }); await a.cloud.flush(); await b.close(); b = await start(1); chat(b, 'r1', 'New'); a.store.put('run', 'r0', { id: 'r0', specialistId: 'mai', role: 'specialist', state: 'finished', text: 'Only on a' });
+  b.desk.projectRules.set('shop', { noCloud: false }); await b.cloud.flush(); a.desk.projectRules.set('shop', { noCloud: false }); await a.cloud.flush();
+  assert.deepEqual(inCloud(hub).run, ['r0: Only on a', 'r1: New'], 'while both are on'); await b.close(); b = await start(1); assert.deepEqual(has(b).run, ['r0: Only on a', 'r1: New']);
+  a.desk.projectRules.set('shop', { noCloud: true }); await a.cloud.flush(); a.store.put('run', 'r00', { id: 'r00', specialistId: 'mai', role: 'specialist', state: 'finished', text: 'Also only on a' }); await a.close(); await b.close(); b = await start(1);
+  b.desk.projectRules.set('shop', { noCloud: false }); await b.cloud.flush(); a = await start(0); assert.deepEqual(has(a).run, ['r00: Also only on a', 'r0: Only on a', 'r1: New'].sort()); assert.equal(inCloud(hub).run.length, 3);
+});
+
+test('what was removed on purpose while it was off the cloud stays removed, and so does the chat of a removed agent', async t => {
+  let { hub, a, b, start } = await twoComputers(t); chat(b, 'r1', 'Old'); chat(b, 'r2', 'Other'); await b.cloud.flush(); await a.close(); a = await start(0);
+  a.desk.projectRules.set('shop', { noCloud: true }); await a.cloud.flush(); await b.close(); b = await start(1);
+  for (const [kind, id] of [['pin', 'pin-r1'], ['chatfile', 'file-r1'], ['agentnotehist', 'mai:memory:r1']]) b.store.delete(kind, id); await b.cloud.flush(); await b.close();
+  for (const [kind, id] of [['pin', 'pin-r2'], ['memnote', 'agent:mai:r2']]) a.store.delete(kind, id);
+  a.desk.projectRules.set('shop', { noCloud: false }); await a.cloud.flush();
+  const right = side => { const now = has(side); assert.deepEqual([now.pin, now.chatfile, now.agentnotehist, now.memnote], [[], ['file-r2: Other'], ['mai:memory:r2: Other'], ['agent:mai:r1: Old']]); };
+  for (let turn = 0; turn < 2; turn++) { b = await start(1); right(b); await b.close(); } const cloud = inCloud(hub); assert.deepEqual([cloud.pin, cloud.chatfile], [[], ['file-r2: Other']]); await a.close(); a = await start(0); right(a);
+  a.desk.projectRules.set('shop', { noCloud: true }); await a.cloud.flush(); b = await start(1); chat(b, 'r3', 'Third'); await b.close(); a.store.delete('specialist', 'mai'); await a.cloud.flush();
+  b = await start(1); assert.ok(!b.store.get('specialist', 'mai')); assert.deepEqual(inCloud(hub).run, []); await b.close(); b = await start(1); assert.deepEqual(has(b).run, []); assert.deepEqual(inCloud(hub).run, []);
+});
+
+const NOTES = ['agentnote', 'pin', 'memnote'], edit = ({ store }, text) => { for (const [kind, id] of [['agentnote', 'mai:memory'], ['pin', 'pin-r1'], ['memnote', 'agent:mai:r1']]) store.put(kind, id, { ...store.get(kind, id), text }); }, noted = side => { const now = has(side); return NOTES.map(kind => now[kind].map(line => line.split(': ').at(-1)).join()); };
+const both = async ({ a, b, start }, first, look) => { await a.close(); await b.close(); for (let turn = 0; turn < 2; turn++) for (const at of first === 'a' ? [0, 1] : [1, 0]) { const side = await start(at); look(side, `computer ${at}, start ${turn}`); await side.close(); } };
+for (const first of ['a', 'b']) for (const moved of [false, true]) test(`notes edited on the other computer while it was off the cloud are the ones that stay${moved ? ', also when the agent moved meanwhile' : ''}, ${first} starts first`, async t => {
+  let { hub, a, b, start } = await twoComputers(t); chat(b, 'r1', 'Old'); await b.cloud.flush(); await a.close(); a = await start(0);
+  a.desk.projectRules.set('shop', { noCloud: true }); await a.cloud.flush(); await b.close(); b = await start(1); const editor = moved ? b : a; edit(editor, 'New');
+  if (moved) { a.store.put('specialist', 'mai', { ...a.store.get('specialist', 'mai'), node: a.store.nodeId }); await a.cloud.flush(); await b.close(); b = await start(1); }
+  a.desk.projectRules.set('shop', { noCloud: false }); await a.cloud.flush();
+  await both({ a, b, start }, first, () => {}); a = await start(0); b = await start(1); for (const side of [a, b]) assert.deepEqual(noted(side), ['New', 'New', 'New']);
+  const cloud = inCloud(hub); for (const kind of NOTES) assert.match(cloud[kind].join(), /: New$/);
+});
+
+test('off the cloud and on again while the computer of the agent was off, or heard of both at once: its newer chat stays and goes up', async t => {
+  for (const live of [false, true]) {
+    let { hub, a, b, start } = await twoComputers(t); chat(b, 'r1', 'Old'); await b.cloud.flush(); await a.close(); a = await start(0); chat(b, 'r1', 'New'); await b.cloud.flush(); const all = has(b); if (!live) await b.close();
+    a.desk.projectRules.set('shop', { noCloud: true }); await a.cloud.flush(); a.desk.projectRules.set('shop', { noCloud: false }); await a.cloud.flush(); assert.deepEqual(inCloud(hub).run, ['r1: Old']);
+    if (live) { await b.desk.peers.pullTurso(); b.desk.projectRules.sweep(); await b.cloud.flush(); assert.deepEqual(inCloud(hub).run, ['r1: New']); }
+    await both({ a, b, start }, 'b', (side, when) => assert.deepEqual(has(side), all, when)); assert.deepEqual(inCloud(hub), all);
+  }
+});
+
+test('evidence deleted on one computer while it was off the cloud does not come back from the other', async t => {
+  for (const [by, first] of [['a', 'a'], ['a', 'b'], ['b', 'a'], ['b', 'b']]) {
+    let { hub, a, b, start } = await twoComputers(t); chat(b, 'r1', 'Old'); chat(b, 'r2', 'Other'); await b.cloud.flush(); await a.close(); a = await start(0); await b.close();
+    a.desk.projectRules.set('shop', { noCloud: true }); await a.cloud.flush(); if (by === 'b') { b = await start(1); b.store.delete('artifact', 'artifact-r1'); await b.cloud.flush(); await b.close(); } else { a.store.delete('artifact', 'artifact-r1'); await a.cloud.flush(); }
+    a.desk.projectRules.set('shop', { noCloud: false }); await a.cloud.flush();
+    await both({ a, b, start }, first, (side, when) => { if (!when.startsWith('computer 0, start 0')) assert.deepEqual(has(side).artifact, ['artifact-r2: Other'], `${by} ${first} ${when}`); }); assert.deepEqual(inCloud(hub).artifact, ['artifact-r2: Other']);
+  }
+});
+
+const NOTE_KINDS = ['agentnote', 'agentnotehist', 'pin', 'memnote', 'memversion'], noteRows = hub => Number(hub.remote.prepare(`SELECT (SELECT COUNT(*) FROM rex_records WHERE kind IN (${NOTE_KINDS.map(kind => `'${kind}'`)})) + (SELECT COUNT(*) FROM rex_shared WHERE deleted=0 AND kind IN (${NOTE_KINDS.map(kind => `'${kind}'`)})) AS n`).get().n);
+const here = side => side.cloud.presence(side.desk.peers.self.name, {});
+for (const first of ['a', 'b']) for (const earlier of [false, true]) test(`notes and memory leave the cloud too${earlier ? ', also for a project that was set before' : ''}, stay on both computers, and come back, ${first} starts first`, async t => {
+  let { hub, a, b, start } = await twoComputers(t); chat(b, 'r1', 'Old'); b.store.put('pin', 'other', { id: 'other', chat: 'room:r', text: 'Not of this project' }); await b.cloud.flush(); await a.close(); a = await start(0); const all = has(b); await here(a); await here(b);
+  if (earlier) for (const side of [a, b]) side.desk.projectRules.notesOut = async () => [];
+  a.desk.projectRules.set('shop', { noCloud: true }); assert.deepEqual(await a.desk.projectRules.notesOut(), []); await a.cloud.flush(); assert.equal(noteRows(hub), earlier ? 12 : 2, 'the pin of a room stays');
+  await both({ a, b, start }, first, (side, when) => { assert.deepEqual(has(side), all, when); }); assert.equal(noteRows(hub), 2);
+  a = await start(0); assert.equal(noteRows(hub), 2); a.desk.projectRules.set('shop', { noCloud: false }); await a.cloud.flush(); await both({ a, b, start }, first, (side, when) => assert.deepEqual(has(side), all, when)); assert.deepEqual(inCloud(hub), all);
+});
+
+test('notes wait in the cloud while a computer has a version that would take them as removed, and leave it once that one is updated', async t => {
+  let { hub, a, b, start } = await twoComputers(t); chat(b, 'r1', 'Old'); await b.cloud.flush(); await a.close(); a = await start(0); const all = has(b);
+  // The line an older version writes, and the one it leaves when it closes.
+  await here(b); hub.remote.prepare("UPDATE rex_presence SET name='Laptop', at=0, agents='{}' WHERE node=?").run(b.store.nodeId); await b.close();
+  a.desk.projectRules.set('shop', { noCloud: true }); assert.deepEqual(await a.desk.projectRules.notesOut(), ['Laptop']); assert.deepEqual(a.desk.projectRules.list()[0].waits, ['Laptop']); await a.cloud.flush(); assert.equal(noteRows(hub), 10); assert.deepEqual(inCloud(hub).run, [], 'its chats are out already');
+  await a.close(); a = await start(0); await here(a); assert.equal(noteRows(hub), 10); b = await start(1); await here(b); await b.cloud.flush(); assert.equal(noteRows(hub), 0, 'updated'); assert.deepEqual(has(b), all);
+  await both({ a, b, start }, 'a', (side, when) => assert.deepEqual(has(side), all, when));
+});
+
+test('a note that is newer in the cloud than here is not taken out by this computer', async t => {
+  const { hub, a, b } = await twoComputers(t); chat(b, 'r1', 'Old'); await b.cloud.flush(); await a.desk.peers.pullTurso(); await here(a); await here(b); edit(b, 'New'); await b.cloud.flush();
+  a.desk.projectRules.set('shop', { noCloud: true }); await a.desk.projectRules.notesOut(); await a.cloud.flush(); for (const kind of NOTES) assert.match(inCloud(hub)[kind].join(), /: New$/);
+  await a.cloud.pullLatest(); await a.cloud.flush(); assert.equal(noteRows(hub), 0); assert.deepEqual(noted(a), ['New', 'New', 'New']);
+});
+
+test('without the setting nothing more is asked of the cloud, and nothing is taken out', async t => {
+  let { b, start } = await twoComputers(t); chat(b, 'r1', 'Old'); await b.cloud.flush(); await b.close(); b = await start(1); const seen = [], { client } = b.cloud, execute = client.execute, batch = client.batch;
+  client.execute = input => { seen.push(input.sql); return execute.call(client, input); }; client.batch = (items, mode) => { seen.push(...items.map(item => item.sql || item)); return batch.call(client, items, mode); };
+  await b.cloud.pullLatest(); b.desk.projectRules.sweep(); assert.deepEqual(await b.desk.projectRules.notesOut(), []); await b.cloud.flush(); assert.ok(seen.length); assert.deepEqual(seen.filter(sql => !/^SELECT kind,id,value FROM rex_records/.test(sql)), []);
 });
 
 test('a project that runs only on its computer: its agent never starts elsewhere and cannot be moved', async () => {

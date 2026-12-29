@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { Agent } from '../lib/types';
 
@@ -6,6 +7,7 @@ import type { Agent } from '../lib/types';
 const hashOf = (text: string) => [...String(text)].reduce((value, char) => (value * 31 + char.charCodeAt(0)) >>> 0, 7);
 const pictures = new Map<number, string>();
 const REX_MARK = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#191919"/><g fill="#fff"><rect x="16" y="16" width="14" height="14" rx="3"/><rect x="34" y="16" width="14" height="14" rx="3"/><rect x="16" y="34" width="14" height="14" rx="3"/><rect x="34" y="34" width="14" height="14" rx="3" opacity=".47"/></g></svg>');
+export { REX_MARK };
 
 // The face drawings are the classic look's own file; they load once, after the page shows.
 export function useFaces() {
@@ -38,19 +40,20 @@ export function Av({ name, size = '', agent = null, members = null, image = '', 
 // The Rex Agent's orb with one small light per agent (up to five).
 const MOONS = [[40, 5.2], [46, 4], [34, 3.6], [46, 3.4], [40, 3]];
 export function RexCore({ size = 'sm', agents = 3 }: { size?: string; agents?: number }) {
-  const count = Math.max(1, Math.min(5, Number(agents) || 1));
+  // Each face has a colour of its own: one shared by all stands in the first face, and when that one is in a hidden list they all draw empty.
+  const count = Math.max(1, Math.min(5, Number(agents) || 1)), orb = useId();
   return (
     <span className={`av rex-core ${size}`} role="img" aria-label="Rex Agent">
       <svg viewBox="0 0 100 100" aria-hidden="true">
-        <defs><radialGradient id="rex-core-orb" cx="40%" cy="35%"><stop offset="0" className="rc-s0" /><stop offset=".38" className="rc-s1" /><stop offset="1" className="rc-s2" /></radialGradient></defs>
-        <circle className="rc-glow" cx="50" cy="50" r="30" /><circle className="rc-ring" cx="50" cy="50" r="40" /><circle className="rc-orb" cx="50" cy="50" r="25" />
+        <defs><radialGradient id={orb} cx="40%" cy="35%"><stop offset="0" className="rc-s0" /><stop offset=".38" className="rc-s1" /><stop offset="1" className="rc-s2" /></radialGradient></defs>
+        <circle className="rc-glow" cx="50" cy="50" r="30" /><circle className="rc-ring" cx="50" cy="50" r="40" /><circle className="rc-orb" cx="50" cy="50" r="25" style={{ fill: `url("#${orb}")` }} />
         {MOONS.slice(0, count).map(([radius, dot], index) => <g key={index} className={`rc-orbit rc-o${index}`}><circle className="rc-moon" cx="50" cy={50 - radius} r={dot} /></g>)}
       </svg>
     </span>
   );
 }
 
-export const WithDot = ({ children, dot }: { children: React.ReactNode; dot?: string }) => <span className="avwrap">{children}{dot ? <span className={`sdot ${dot}`} /> : null}</span>;
+export const WithDot = ({ children, dot }: { children: React.ReactNode; dot?: string }) => <span className="avwrap">{children}{dot ? <span className={`sdot ${dot}`} /> : null}<i className="halo" aria-hidden="true" /></span>;
 
 // The same pictures as HTML, for the classic helpers that take an avatar function (ctx.avatar).
 export function avatarHtml({ name, agent = null, size = '' }: { name: string; agent?: Partial<Agent> | null; size?: string }, faces?: string[]) {

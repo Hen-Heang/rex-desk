@@ -10,7 +10,7 @@ import { uploadedOf } from '../src/turso.js';
 import { temporary } from './helpers.js';
 
 const COPY = { by: 'Rex Desk', why: 'Copied from the old memory' };
-const syncInto = (store, changes) => Object.assign(Object.create(Peers.prototype), { store, desk: {} }).applyAll(changes, { cloud: true });
+const syncInto = (store, changes) => Object.assign(Object.create(Peers.prototype), { store, desk: {}, unsavedNotice: { came() {}, failed() {} } }).applyAll(changes, { cloud: true });
 // A desk with many vault copies, notes of every other kind, and the copies that must stay.
 function desk(count = 450) {
   const store = new Store(temporary('vault-copies')), linked = new LinkedMemory(store), fake = { store, linked, closed: false };
@@ -58,6 +58,18 @@ test('stopped halfway it says so, goes on later with its first backup, and that 
   assert.deepEqual(names(), ['Page 20', 'Page 449', 'Page 7', 'Page 8']); assert.deepEqual(others().filter(item => !item.includes('new-link')), before);
   assert.equal(readdirSync(path.join(store.directory, 'memory-backups')).length, 2);
   again.start('restore'); await again.job; const back = texts(); for (const [id, text] of all) assert.equal(back.get(id), text, id);
+});
+
+test('putting back stopped halfway counts only what is still out, so the total stays the same', async () => {
+  const { store, copies } = desk(); copies.start('remove'); await copies.job; const put = store.putMany.bind(store); let batches = 0; store.putMany = (...args) => { put(...args); if (++batches === 3) copies.start('stop'); };
+  copies.start('restore'); await copies.job; store.putMany = put; const half = copies.status(); assert.equal(half.state, 'stopped'); assert.ok(half.left > 0); assert.equal(half.removed + half.left, 447);
+  copies.start('remove'); await copies.job; assert.deepEqual([copies.status().state, copies.status().removed, copies.status().total], ['done', 447, 447]);
+});
+
+test('the backup is shown by its own file or folder, never by a path from the page', async () => {
+  const { copies } = desk(30), opened = [], opener = (...args) => { opened.push(args); return { on() {}, unref() {} }; }; assert.throws(() => copies.show(opener), /no backup/);
+  copies.start('remove'); await copies.job; const { backup } = copies.status(); copies.show(opener); const first = opened[0][1].join(' '); assert.ok(first.includes(process.platform === 'linux' ? path.dirname(backup) : backup), first); if (process.platform === 'win32') assert.equal(first, `/select,"${backup}"`);
+  copies.start('remove'); await copies.job; const kept = copies.saved().backups; assert.equal(kept.length, 2); copies.show(opener); assert.ok(opened[1][1].join(' ').includes(process.platform === 'linux' ? path.dirname(kept[1]) : kept[1]), 'with more backups, the newest one in its folder');
 });
 
 test('nothing goes when the backup does not read back, and it never starts by itself', async () => {

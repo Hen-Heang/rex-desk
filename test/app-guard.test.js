@@ -1,4 +1,5 @@
 import { source } from './ui-source.js';
+import { readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -43,4 +44,23 @@ test('every agent knows how to restart Rex Desk, how updates work, and every sec
   assert.ok(sections.length >= 10);
   for (const name of sections) assert.ok(APP_GUIDE.includes(name), `the guide names the "${name}" section`);
   assert.match(APP_GUIDE, /Restart Rex Desk server/); assert.match(APP_GUIDE, /Update when it finishes/); assert.match(APP_GUIDE, /Check for updates/);
+});
+
+test('the guide helps with other AIs, signing in, a new phone, the lock and usage counts, with the words that stand on the screens (L1551)', async () => {
+  const { APP_GUIDE } = await import('../src/app-guard.js'), part = APP_GUIDE.slice(APP_GUIDE.indexOf('- Outside AIs'));
+  const pages = ['features/net', 'features/pages', 'features/settings', 'features/signin'].flatMap(folder => readdirSync(new URL(`../ui/src/${folder}/`, import.meta.url)).filter(name => /\.tsx?$/.test(name)).map(name => readFileSync(new URL(`../ui/src/${folder}/${name}`, import.meta.url), 'utf8'))).join('\n');
+  const named = [...part.matchAll(/"([^"]+)"/g)].map(match => match[1]);
+  assert.ok(named.length >= 15, `${named.length} words of a screen`);
+  for (const words of ['Outside AIs', 'Experimental', 'Privacy', ...named]) assert.ok(pages.includes(`t('${words}')`), `"${words}" stands on a page`);
+  assert.ok(part.length < 1500, `short, it is in every start of Rex Agent: ${part.length} letters`);
+});
+
+test('the terminal belongs to the person: its key and its address are refused, reading too', () => {
+  const folder = path.join(os.tmpdir(), 'Local', 'Rex Desk Door'), at = { ...places, door: folder }, key = path.join(folder, 'terminal-5001.key'), no = /belongs to the person/;
+  for (const [tool, input] of [['Read', { file_path: key }], ['Grep', { pattern: '.', path: folder }], ['Grep', { pattern: '.', path: os.homedir(), glob: 'terminal-*.key' }], ['Glob', { pattern: '*', path: folder }], ['Edit', { file_path: key }], ['Write', { file_path: key }]]) assert.match(guardTool(tool, input, at), no, tool);
+  for (const command of [`cat "${key}"`, 'type "%LOCALAPPDATA%\\Rex Desk Door\\terminal-5001.key"', 'Get-Content "$env:LOCALAPPDATA\\Rex Desk Door\\*"', 'cat ~/Library/Application\\ Support/Rex\\ Desk\\ Door/*', 'cat $XDG_RUNTIME_DIR/rex-desk-door/*', 'cat /c/Users/a/AppData/Local/Rex\\ Desk\\ Door/x', 'find / -name "terminal-5001.key"', 'curl -X POST http://127.0.0.1:5001/api/door/open', 'Invoke-WebRequest "http://localhost:5001/api/door/type"'])
+    for (const tool of ['Bash', 'PowerShell']) assert.match(guardTool(tool, { command }, at), no, command);
+  // Work on Rex Desk's own code goes on.
+  for (const command of ['git grep "/api/door/" src', 'cat src/door-key.js src/terminal-door.js', 'npm run test:one -- test/terminal-door.test.js', 'curl http://127.0.0.1:5001/api/boot']) assert.equal(guardTool('Bash', { command }, at), '', command);
+  assert.equal(guardTool('Read', { file_path: path.join(os.tmpdir(), 'project', 'src', 'door-key.js') }, at), '');
 });

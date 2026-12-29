@@ -5,12 +5,14 @@ import { Composer } from '../components/chat/composer';
 import { answerWithFeedback } from '../lib/answer';
 import { statusText, t } from '../lib/i18n';
 import { nowText } from './rail';
+import { doingText } from '../lib/tool-line';
 import { readAloudOn, toggleReadAloud, speakingNow, stopSpeaking } from '../lib/speak';
 import { openImage } from '../components/chat/viewer';
 import { useTaskUi } from '../lib/task-store';
 import { useHeld } from '../lib/held';
-import { inboxEntries, netEntries } from '../lib/inbox';
+import { inboxEntries, netEntries, outsideEntries, thereEntries } from '../lib/inbox';
 import { trackView } from '../lib/playbook';
+import { AskTile } from '../features/net/ai-bits';
 import { Fragment, useRef, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { flushSync } from 'react-dom';
@@ -28,9 +30,10 @@ const CHECK = <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke
 
 const state = { open: false, userOpen: false, hover: false, index: 0, seen: null, sig: '', done: 0, change: '', drafts: {}, gonePics: new Set() };
 let ctxRef = null, island = null, leaving = 0, view = null, workRoot = null;
-const face = person => <Av name={person.name} agent={person.agent} size="sm" />;
+const face = person => person.ask || person.there ? <AskTile ask={person.ask} size={26} /> : <Av name={person.name} agent={person.agent} size="sm" />;
 
 function who(ctx, item) {
+  if (item.outside || item.there) return { name: item.who.name, agent: null, ask: item.outside, there: item.there };
   if (item.net) return { name: item.who.name, agent: item.who.agent };
   const snap = ctx.ui.snap, run = ctx.runById(item.runId), agents = snap.specialists || [];
   if (run?.role === 'coordinator' && run.main) return { name: t('Rex Agent'), agent: agents.find(agent => agent.id === 'main') || null };
@@ -38,12 +41,14 @@ function who(ctx, item) {
   return { name: agent?.name || run?.title || t('Agent'), agent };
 }
 
-const online = ctx => netEntries(ctx.ui.snap).map(entry => ({ ...entry, title: entry.text, createdAt: entry.at }));
+const online = ctx => [...netEntries(ctx.ui.snap), ...outsideEntries(ctx.ui.snap), ...thereEntries(ctx.ui.snap)].map(entry => ({ ...entry, title: entry.text, createdAt: entry.at }));
 const asks = ctx => [...ctx.pending(), ...online(ctx)].sort((left, right) => String(left.createdAt).localeCompare(String(right.createdAt)));
 // The number the Needs you page shows: phones, sign-ins and wake-ups wait there too.
 const inLine = ctx => inboxEntries(ctx.ui.snap).filter(entry => !useHeld.getState().hidden.includes(entry.id)).length;
 const kindOf = item => {
   if (item.net) return 'net';
+  if (item.outside) return 'outside';
+  if (item.there) return 'there';
   if (item.kind === 'review') return 'review';
   const properties = Object.keys(item.request?.requestedSchema?.properties || {});
   return item.kind === 'approval' && !properties.length && !item.request?.questions?.length ? 'approval' : 'other';
@@ -60,7 +65,7 @@ function progWho(ctx, entry) {
 const progMinutes = entry => entry.activity?.at ? Math.max(0, Math.round((Date.now() - Date.parse(entry.activity.at)) / 60000)) : 0;
 function progActivityText(entry) {
   if (!entry.activity?.verb) return '';
-  const verb = [t(entry.activity.verb), entry.activity.tool].filter(Boolean).join(' · '), mins = progMinutes(entry);
+  const verb = doingText(entry.activity), mins = progMinutes(entry);
   return mins >= 1 ? `${verb} · ${t`${mins}m`}` : verb;
 }
 
@@ -77,6 +82,8 @@ function IslandReply({ item }) {
 function actions(ctx, item) {
   const kind = kindOf(item), openButton = <button type="button" className="isl-btn" data-island-open={item.id}>{t`Open`}</button>;
   if (kind === 'net') return <div className="isl-act"><button type="button" className="isl-btn primary" data-island-net={item.net.kind === 'talk' ? item.net.id : ''}>{t`Open`}</button></div>;
+  if (kind === 'there') return <div className="isl-act"><button type="button" className="isl-btn primary" data-island-open={item.id}>{t`Open`}</button></div>;
+  if (kind === 'outside') return <div className="isl-act"><button type="button" className="isl-btn primary" data-island-open={item.id}>{t`Read and answer`}</button></div>;
   if (state.change === item.id) return <IslandReply item={item} />;
   const reply = label => <button type="button" className="isl-btn" data-island-change-open>{label}</button>;
   if (kind === 'approval') return <form className="isl-act" data-interaction={item.id} data-island-form noValidate><button className="isl-btn" name="decision" value="decline" formNoValidate>{t`Deny`}</button>{reply(t('Reply'))}{openButton}<button className="isl-btn primary" name="decision" value="accept">{t`Approve`}</button></form>;
@@ -161,13 +168,26 @@ function expand() {
   state.hover = false; state.folded = false; state.userOpen = true; setOpen(true);
 }
 
-// The pill hangs over the middle of the page title row: the title and its note end before it, with "...".
+// The pill hangs over the middle of the page title row. Over the name of the page it moves to the right of it, as far as the buttons there leave room;
+// what still reaches under it ends before it, with "...".
 function clampTitle(tries = 8) {
   // A page opened straight from its address draws its title a moment after the pill.
   const title = document.querySelector('.stage-head .head-title'); if (!title) { if (tries > 0) setTimeout(() => clampTitle(tries - 1), 250); return; }
+  if (!island) return;
+  title.style.maxWidth = '';
+  const pill = island.getBoundingClientRect(), row = title.getBoundingClientRect(), name = title.querySelector('h1'), dock = island.parentElement;
+  // The size it grows to, not the one of this moment.
+  const wide = parseFloat(island.style.width) || pill.width, high = parseFloat(island.style.height) || pill.height, middle = document.documentElement.clientWidth / 2, free = middle - wide / 2 - 16 - row.left;
   // A pill that ends above the words (the thin line on a phone) covers nothing.
-  const pill = island?.getBoundingClientRect(), row = title.getBoundingClientRect(), covers = island && !island.hidden && pill.width > 0 && pill.bottom > (row.top + row.bottom) / 2 - 10;
-  title.style.maxWidth = covers ? `${Math.max(120, Math.floor(pill.left - row.left - 16))}px` : '';
+  const covers = !island.hidden && wide > 0 && pill.top + high > (row.top + row.bottom) / 2 - 10;
+  // The open card grows from where the pill hangs, and it still has to fit.
+  let aside = parseFloat(dock.style.getPropertyValue('--isl-x')) || 0;
+  if (!state.open) {
+    const need = name ? name.getBoundingClientRect().left - row.left + name.scrollWidth : 0, end = title.nextElementSibling?.getBoundingClientRect().right || 0;
+    aside = covers ? Math.max(0, Math.min(Math.ceil(need - free), Math.floor(end - 16 - middle - wide / 2), Math.floor(middle - 202))) : 0;
+    dock.style.setProperty('--isl-x', `${aside}px`);
+  }
+  title.style.maxWidth = covers ? `${Math.max(120, Math.floor(free + aside))}px` : '';
 }
 function fit() {
   const inner = island.firstElementChild; if (!inner) return;
@@ -182,7 +202,7 @@ function centerCurrent() {
   }
 }
 
-// The Agents online page shows its own new cards, so the pill only counts them there.
+// The Outside AIs page shows its own new cards, so the pill only counts them there.
 const onNet = () => /^#\/(?:net|exp)\b/.test(location.hash);
 export function syncIsland(ctx = ctxRef) {
   if (!ctx?.ui?.snap || !island) return;
@@ -191,13 +211,15 @@ export function syncIsland(ctx = ctxRef) {
   // The Needs you page says it all itself: nothing shows over it, and a new question joins the line there.
   const { atDesk } = useTaskUi.getState();
   if (atDesk) { state.open = false; state.userOpen = false; state.hover = false; }
-  if (state.seen && !atDesk) { const fresh = list.findIndex(item => !state.seen.has(item.id) && !(item.net && onNet())); if (fresh >= 0) { state.open = true; state.folded = false; state.userOpen = false; state.index = fresh; } }
+  if (state.seen && !atDesk) { const fresh = list.findIndex(item => !state.seen.has(item.id) && !((item.net || item.outside || item.there) && onNet())); if (fresh >= 0) { state.open = true; state.folded = false; state.userOpen = false; state.index = fresh; } }
   state.seen = new Set([...(state.seen || []), ...ids]);
+  // One card for all that waits there: put away and back again, it is new.
+  if (!ids.includes('there')) state.seen.delete('there');
   if (!list.length) { state.change = ''; if (!state.userOpen) state.open = false; }
   if (!prog.length && !list.length) state.open = false;
   const show = !atDesk && Boolean(state.done || list.length || prog.length || aloudHere(ctx));
   const working = Boolean(prog.length) && !list.length;
-  const progSig = !working ? prog.map(entry => `${entry.taskId}:${entry.agentId}`).join('|') : prog.map(entry => `${entry.taskId}:${entry.stepId}:${entry.round}:${entry.activity?.verb || ''}:${progMinutes(entry)}:${entry.changedAt}`).join('|');
+  const progSig = !working ? prog.map(entry => `${entry.taskId}:${entry.agentId}`).join('|') : prog.map(entry => `${entry.taskId}:${entry.stepId}:${entry.round}:${progActivityText(entry)}:${entry.changedAt}`).join('|');
   const sig = JSON.stringify([inLine(ctx), show, state.open, state.index, state.done, state.change, ids, list[state.index]?.title, (list[state.index]?.request?.pictures || []).map(picture => picture?.url).join(), progSig, aloudHere(ctx), speakingNow(), (ctx.ui.snap.specialists || []).map(agent => agent.id + agent.name).join()]);
   if (sig === state.sig) return;
   if (state.open && island.contains(document.activeElement) && document.activeElement.tagName === 'TEXTAREA') return;
@@ -280,7 +302,8 @@ export function wireIsland(ctx) {
   addEventListener('load', tagIslandPhone); addEventListener('pageshow', tagIslandPhone); addEventListener('resize', tagIslandPhone); addEventListener('orientationchange', tagIslandPhone);
   matchMedia('(display-mode: standalone)').addEventListener?.('change', tagIslandPhone);
   island = document.createElement('div'); island.id = 'island'; island.className = 'island'; island.dataset.feature = 'island'; island.hidden = true;
-  for (const kind of ['resize', 'hashchange']) addEventListener(kind, () => setTimeout(() => clampTitle(), 150));
+  // A page opened for the first time may draw its name a little later.
+  for (const kind of ['resize', 'hashchange']) addEventListener(kind, () => { for (const wait of [150, 700]) setTimeout(() => clampTitle(), wait); });
   new MutationObserver(() => requestAnimationFrame(() => clampTitle())).observe(island, { attributes: true, attributeFilter: ['hidden'] });
   island.setAttribute('role', 'region'); island.setAttribute('aria-label', t('Needs you')); island.setAttribute('aria-live', 'polite');
   const dock = document.createElement('div'); dock.className = 'island-dock'; dock.append(island);

@@ -13,6 +13,7 @@ export function plainProblem(error, folder, free = freeSpace) {
   return message;
 }
 import { spawn } from 'node:child_process';
+import { selectCommand } from './open-default.js';
 
 const releaseKeys = ['MCowBQYDK2VwAyEAJmCa3mqqjlD4lVjyGWHafrS3Sye2kdJDtyPJ1WndQtw=', 'MCowBQYDK2VwAyEA6MpHcyNjV9KlhtbrEsVhnAh+xCmlLoOXY0bJduoeXjk=']
   .map(key => createPublicKey(`-----BEGIN PUBLIC KEY-----
@@ -100,14 +101,18 @@ export class Updates {
     const stopped = (log.match(new RegExp(`${mark}(.+)`, 'g')) || []).at(-1)?.slice(mark.length).trim() || '';
     // Security software either refuses the start or ends the installer before its first line: both leave no installer line.
     const refused = new RegExp(`server: the installer did not start: .*(?:${SECURITY.source})`, 'i').test(log), vanished = /server: the server started the installer/.test(log) && !/ installer: /.test(log);
+    // Which program still had a file open: the last such line counts only when that is why the installer stopped.
+    const held = /^a file of Rex Desk is still open/.test(stopped) ? (log.match(/ installer: in the way: (?:close|restart).*/g) || ['']).at(-1).match(/in the way: (close|restart) ?(.*)$/) : null;
+    const inTheWay = held ? { name: held[2].trim().slice(0, 120), close: held[1] === 'close' } : null;
     const why = gone ? 'gone' : helper || stopped ? 'not-installed' : refused || vanished ? 'blocked' : /server: the installer did not start:/.test(log) ? 'not-started' : 'not-installed';
     const manual = helper && /^https:\/\//.test(String(settings.manual || '')) ? String(settings.manual) : '';
+    const heldReason = inTheWay && `A file of Rex Desk was still open in ${inTheWay.name || 'another program'}, so the update stopped. ${inTheWay.close ? `Close ${inTheWay.name}` : 'Restart the computer'}, then try again.`;
     const reason = why === 'gone' ? 'The downloaded installer is gone, so the update could not run. Check for updates to download it again.'
       : why === 'blocked' ? BLOCKED
       : why === 'not-started' ? 'The installer did not start. Press Install manually to run it yourself.'
-        : stopped ? `The installer stopped: ${stopped}` : 'The update did not install. Press Install manually to run the installer yourself.';
+        : heldReason || (stopped ? `The installer stopped: ${stopped}` : 'The update did not install. Press Install manually to run the installer yourself.');
     if (helper) return { version: String(settings.version), why: manual ? 'not-installed' : why, reason: stopped ? `The update stopped: ${stopped}` : 'The update did not install.', stopped, helper: this.platform.startsWith('darwin') ? 'mac' : 'linux', manual, installer: gone ? '' : installer, log: log.trim().split(/\r?\n/).slice(-6).join('\n') };
-    return { version: String(settings.version), why, reason, stopped, installer: gone ? '' : installer, log: log.trim().split(/\r?\n/).slice(-6).join('\n') };
+    return { version: String(settings.version), why, reason, stopped, ...(inTheWay ? { inTheWay } : {}), installer: gone ? '' : installer, log: log.trim().split(/\r?\n/).slice(-6).join('\n') };
   }
   note(text) { try { mkdirSync(this.directory, { recursive: true }); appendFileSync(path.join(this.directory, 'install-update.log'), `${new Date().toISOString().slice(0, 19)} server: ${text}\r\n`); } catch {} }
   status() {
@@ -170,9 +175,9 @@ export class Updates {
     try { writeFileSync(file, bytes); } catch (error) { rmSync(file, { force: true }); throw new Error(plainProblem(error, this.directory, this.freeSpace || freeSpace)); } this.file = file; this.state.ready = true;
   }
   // The installer is started detached by this server, never through a PowerShell/Task Scheduler helper (Kaspersky blocked it).
-  async install() {
+  async install({ language = '' } = {}) {
     if (this.installing) throw new Error('The update is already installing. Rex Desk restarts by itself when it is done.');
-    this.installing = true;
+    this.installing = true; this.language = ['en', 'km', 'ko'].includes(language) ? language : '';
     try { return await this.startInstall(); } catch (error) { this.installing = false; throw error; }
   }
   async startInstall() {
@@ -192,14 +197,14 @@ export class Updates {
       this.remember(version, app);
       const helper = path.join(this.directory, 'install-update.sh');
       writeFileSync(helper, macInstallScript({ serverPid: process.pid, archive: this.file, app, log: path.join(this.directory, 'install-update.log') }));
-      (this.spawner || spawn)('/bin/sh', [helper], { detached: true, stdio: 'ignore' }).unref();
+      const child = (this.spawner || spawn)('/bin/sh', [helper], { detached: true, stdio: 'ignore' }); child.on?.('error', error => this.note(`the installer did not start: ${error.message}`)); child.unref();
       return 'helper';
     }
     if (this.platform.startsWith('linux')) {
       this.remember(version, this.executable);
       const helper = path.join(this.directory, 'install-update.sh');
       writeFileSync(helper, appImageInstallScript({ serverPid: process.pid, update: this.file, appImage: this.executable, log: path.join(this.directory, 'install-update.log') }));
-      (this.spawner || spawn)('/bin/sh', [helper], { detached: true, stdio: 'ignore' }).unref();
+      const child = (this.spawner || spawn)('/bin/sh', [helper], { detached: true, stdio: 'ignore' }); child.on?.('error', error => this.note(`the installer did not start: ${error.message}`)); child.unref();
       return 'helper';
     }
     const folder = path.dirname(this.executable);
@@ -211,14 +216,13 @@ export class Updates {
     const manual = this.state.available?.manual || '';
     writeFileSync(path.join(this.directory, 'install-update.json'), JSON.stringify({ version, installer: this.file, app, at: new Date().toISOString(), ...(manual ? { manual } : {}) }));
   }
-  // Explorer's /select takes the path in quotes as one word (windowsVerbatimArguments); a name holding a quote is refused.
   reveal() {
     const file = this.state.installFailed?.installer || this.file || '', folder = path.resolve(this.directory);
     this.note('the person opened the installer folder to install by hand');
     if (!file || !existsSync(file) || path.dirname(path.resolve(file)) !== folder) throw new Error('The installer is not in the updates folder any more. Check for updates to download it again.');
     const windows = this.platform.startsWith('win32');
     if (windows && /["\r\n]/.test(file)) return Promise.resolve({ opened: false, folder });
-    const [command, args, options] = windows ? ['explorer.exe', [`/select,"${path.resolve(file)}"`], { windowsVerbatimArguments: true }]
+    const [command, args, options] = windows ? selectCommand(path.resolve(file), { platform: 'win32' })
       : [this.platform.startsWith('darwin') ? 'open' : 'xdg-open', [folder], {}];
     return new Promise(resolve => {
       let child;
@@ -236,7 +240,7 @@ export class Updates {
         if (SECURITY.test(`${error?.code || ''} ${reason}`)) { this.state.installFailed = { version: this.state.available?.version || '', why: 'blocked', reason: BLOCKED, stopped: '', installer: this.file, log: '' }; reject(new Error(BLOCKED)); return; }
         reject(new Error(`The installer did not start (${reason}). Press Install manually to run it yourself.`)); };
       // Runs from the updates folder: a program working in Rex Desk's own folder keeps it from being renamed.
-      try { child = (this.spawner || spawn)(this.file, ['/P', '/R', `/D=${folder}`], { cwd: this.directory, env: { ...process.env, REX_INSTALL_LOG: path.join(this.directory, 'install-update.log') }, detached: true, stdio: 'ignore', windowsHide: false, windowsVerbatimArguments: true, argv0: `"${this.file}"` }); }
+      try { child = (this.spawner || spawn)(this.file, ['/P', '/R', `/D=${folder}`], { cwd: this.directory, env: { ...process.env, REX_INSTALL_LOG: path.join(this.directory, 'install-update.log'), REX_INSTALL_LANG: this.language || '' }, detached: true, stdio: 'ignore', windowsHide: false, windowsVerbatimArguments: true, argv0: `"${this.file}"` }); }
       catch (error) { failed(error); return; }
       child.once('error', failed);
       child.once('spawn', () => { this.note(`the server started the installer (process ${child.pid})`); child.unref(); resolve(); });

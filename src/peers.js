@@ -1,12 +1,13 @@
+import { saidBy } from './outside.js';
 import { seal } from './sealed.js';
 import { doing, step, waitStep } from './stall-watch.js';
-import os from 'node:os';
 import path from 'node:path';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { link, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { HUMAN } from './rooms.js';
-import { keepLines } from './store.js';
+import { hostName, keepLines, networkCards, savesLater } from './store.js';
+import { UnsavedNotice, NONE_LEFT, errorText, plainError, whyUnread, READ_FAILED } from './unsaved-notice.js';
 import { effortsFor, modesFor, offeredModel } from './choices.js';
 import { MERGED_FILES, mergeNotes, mergeForgotten, parseNotes, noteKey } from './notes-merge.js';
 const parseNotesHas = (text, match) => [...parseNotes(text).sections.values()].some(items => items.some(line => match(noteKey(line))));
@@ -15,18 +16,25 @@ import { PhoneHttps } from './phone-https.js';
 import { chatLinks } from './chat-links.js';
 
 const now = () => new Date().toISOString();
+// What starts or stops work on another computer. After a day it is not done any more; an answer or a result still arrives.
+const ORDERS = new Set(['say', 'assign', 'chat-say', 'chat-stop', 'shadow', 'team-start']);
+// Typed on another computer is not typed here: a marked chat waits for this computer's person.
+const fromAway = ({ typed, ...input } = {}) => input;
 const STALE_CHAT_MS = 24 * 3600000, SWEEP_MS = 5 * 60000, SWEEP_BACK_MS = 3 * 3600000;
 // Messages sent within one millisecond keep their send order through n, which only grows on the computer that sent them.
 let sent = 0;
 const sendOrder = () => (sent = Math.max(sent + 1, Date.now() * 1000));
 const byTime = commands => commands.filter(Boolean).sort((left, right) => String(left.at || '').localeCompare(String(right.at || '')) || (Number(left.n) || 0) - (Number(right.n) || 0));
 const CHAT_DEEP_MS = 6 * 3600000, CHAT_DEEP_SPAN = 24 * 3600000;
-const SAFETY_MS = 5 * 60000, SETTLE_MS = 60000, MORE_MS = 2000, FALLBACK_MS = 20000, BEAT_MS = 60000, CLOUD_BEAT_MS = 5 * 60000, NOTE_BYTES = 16000;
+const SAFETY_MS = 5 * 60000, SAVE_WAIT_MS = 60000, SETTLE_MS = 60000, MORE_MS = 2000, FALLBACK_MS = 20000, BEAT_MS = 60000, CLOUD_BEAT_MS = 5 * 60000, NOTE_MS = 5000;
+// The server drops a note over 64 KB, and sealing makes a text a third longer.
+const NOTE_BYTES = 48000;
+const emptyNote = () => ({ shared: '', chat: '', rows: [], records: new Map(), size: 0 });
 const LOOK_MS = FALLBACK_MS;
 const older = (left, right) => !left ? right || '' : !right ? left : left < right ? left : right;
 const justBelow = version => Math.max(0, (parseInt(String(version).split('.')[0], 36) || 0) - 1).toString(36).padStart(9, '0');
-const statusKey = agents => JSON.stringify(Object.entries(agents || {}).sort(([left], [right]) => left.localeCompare(right)).map(([id, item]) => [id, item?.state || '', item?.label || '', item?.runId || '', item?.taskId || '']));
-const SWEEP_WAIT_MS = 90000, STEP_MS = 30000, ONLINE_MS = 15000, CLOUD_MS = 90000, PAGE = 400, QUEUE_DAYS = 7, COPY_KEEP = 160, COPY_TEXT = 6000, COPY_TOOL = 1500, REPEAT_MS = 10 * 60000, PICTURE_BYTES = 2 * 1024 * 1024, CARRY_BYTES = 8 * 1024 * 1024, MOVE_BYTES = 1024 * 1024, TURN_MS = 25;
+const statusKey = agents => JSON.stringify(Object.entries(agents || {}).sort(([left], [right]) => left.localeCompare(right)).map(([id, item]) => [id, item?.state || item || '', item?.label || '', item?.runId || '', item?.taskId || '']));
+const SWEEP_WAIT_MS = 90000, STEP_MS = 30000, ONLINE_MS = 15000, CLOUD_MS = 90000, PAGE = 400, QUEUE_DAYS = 7, COPY_KEEP = 160, COPY_TEXT = 6000, COPY_TOOL = 1500, REPEAT_MS = 10 * 60000, PICTURE_BYTES = 2 * 1024 * 1024, CARRY_BYTES = 8 * 1024 * 1024, MOVE_BYTES = 1024 * 1024, TURN_MS = 25, CHAT_BIT = 5;
 const isPageArtifact = item => Boolean(item.page) || /\.html?$/i.test(item.file);
 const PICTURE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 // What a chat shared (names, not the files) rides with its copy, so the chat info lists on another computer show every shared
@@ -39,21 +47,23 @@ export const chatFileId = file => {
   const upload = /[\\/]uploads[\\/]([^\\/]+)[\\/]([^\\/]+)$/.exec(String(file || ''));
   return upload ? createHash('sha1').update(`upload:${upload[1].toLowerCase()}/${upload[2].toLowerCase()}`).digest('hex') : legacyFileId(file);
 };
+const uploadOf = item => /[\\/]uploads[\\/]([0-9a-f-]{36})[\\/][^\\/]+$/i.exec(String(item?.path || ''));
 const uploadName = item => path.basename(String(item.name || '')).replace(/[^\p{L}\p{N}._ -]+/gu, '_') || 'file';
 export const evidenceId = (runId, file) => createHash('sha1').update(`evidence:${runId}/${path.basename(String(file))}`).digest('hex');
 // Tailscale gives every device an address in 100.64.0.0/10.
-export const tailscaleAddresses = (interfaces = os.networkInterfaces()) => Object.values(interfaces).flat().filter(item => item && item.family === 'IPv4' && !item.internal)
+export const tailscaleAddresses = (interfaces = networkCards()) => Object.values(interfaces).flat().filter(item => item && item.family === 'IPv4' && !item.internal)
   .map(item => item.address).filter(address => { const [first, second] = address.split('.').map(Number); return first === 100 && second >= 64 && second <= 127; });
 const same = (left, right) => { const a = Buffer.from(String(left || '')), b = Buffer.from(String(right || '')); return a.length === b.length && a.length > 0 && timingSafeEqual(a, b); };
 const cleanUrl = value => { const text = String(value || '').trim().replace(/\/+$/, ''); const url = new URL(/^https?:\/\//i.test(text) ? text : `http://${text}`); if (!url.port) url.port = '4317'; return `${url.protocol}//${url.host}`; };
 
 export class Peers {
   constructor(desk, { transport, tailscale } = {}) {
-    this.desk = desk; this.store = desk.store; this.live = new Map(); this.timers = new Map(); this.notes = new Map();
+    this.desk = desk; this.store = desk.store; this.live = new Map(); this.timers = new Map(); this.notes = new Map(); this.unsavedNotice = new UnsavedNotice(this);
     this.transport = transport || ((peer, method, route, data) => this.http(peer, method, route, data));
     this.https = new PhoneHttps({ store: this.store, port: () => this.port, ...(tailscale ? { run: tailscale } : {}), onAddress: url => { this.secure = url; } });
   }
-  get self() { return { id: this.store.nodeId, name: this.settings().name || os.hostname() }; }
+  // Asked for every agent and chat at each page load, so its name comes from the kept list, not from the database.
+  get self() { return { id: this.store.nodeId, name: this.store.peek('peers', 'main')?.name || hostName() }; }
   settings() { return this.store.get('peers', 'main') || { name: '', remote: false, peers: [], cursors: {}, files: {} }; }
   save(patch) { return this.store.put('peers', 'main', { ...this.settings(), ...patch }); }
   key() {
@@ -100,8 +110,8 @@ export class Peers {
   status(port) {
     const settings = this.settings();
     return { self: { ...this.self, named: Boolean(settings.name), addresses: port ? this.addresses(port) : [] }, remote: Boolean(settings.remote), https: this.https.view(), key: this.key(), tailscale: tailscaleAddresses().length > 0,
-      peers: [...settings.peers.map(peer => ({ id: peer.id, name: peer.name, url: peer.url, online: this.online(peer.id), via: this.direct(peer.id) ? 'tailscale' : this.seen(peer.id) ? 'turso' : '', lastSeen: this.live.get(peer.id)?.at ? new Date(this.live.get(peer.id).at).toISOString() : peer.lastSeen || '', error: peer.error || '' })),
-        ...[...(this.cloudSeen || new Map()).values()].filter(row => !settings.peers.some(peer => peer.id === row.node)).map(row => ({ id: row.node, name: row.name, url: 'through Turso', online: this.seen(row.node), via: 'turso', lastSeen: new Date(this.lastHeard(row.node) || row.at).toISOString(), error: '' }))],
+      peers: [...settings.peers.map(peer => ({ id: peer.id, name: peer.name, url: peer.url, online: this.online(peer.id), via: this.direct(peer.id) ? 'tailscale' : this.seen(peer.id) ? 'turso' : '', lastSeen: this.live.get(peer.id)?.at ? new Date(this.live.get(peer.id).at).toISOString() : peer.lastSeen || '', error: peer.error || '', ...this.waitsAt(peer.id) })),
+        ...[...(this.cloudSeen || new Map()).values()].filter(row => !settings.peers.some(peer => peer.id === row.node)).map(row => ({ id: row.node, name: row.name, url: 'through Turso', online: this.seen(row.node), via: 'turso', lastSeen: new Date(this.lastHeard(row.node) || row.at).toISOString(), error: '', ...this.waitsAt(row.node) }))],
       join: this.store.get('meta', 'account-join') || null };
   }
 
@@ -115,7 +125,7 @@ export class Peers {
     this.remember({ id: answer.id, name: answer.name, url: target }); void this.pullFrom(this.byNode(answer.id)).catch(() => {});
     return this.status();
   }
-  remove(nodeId) { this.save({ peers: this.settings().peers.filter(peer => peer.id !== nodeId) }); this.live.delete(nodeId); return this.status(); }
+  remove(nodeId) { this.save({ peers: this.settings().peers.filter(peer => peer.id !== nodeId) }); this.live.delete(nodeId); this.dropUnwritten(file => file.node === nodeId); return this.status(); }
   remember({ id, name, url }) {
     if (!id || id === this.self.id) return;
     const peers = this.settings().peers, known = peers.find(peer => peer.id === id);
@@ -134,7 +144,8 @@ export class Peers {
     const mine = this.desk.specialists.list().filter(agent => !this.isRemote(agent)), ids = new Set(mine.map(agent => agent.id));
     const runs = this.store.list('run').filter(run => ids.has(run.specialistId) || ids.has(run.roomAgent)).sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt))).slice(0, 60);
     const runIds = new Set(runs.map(run => run.id));
-    return { agents: Object.fromEntries(mine.map(agent => [agent.id, this.desk.specialists.status(agent)])), runs,
+    // schedIds: a new schedule keeps the id the asking computer gave it.
+    return { schedIds: true, agents: { ...Object.fromEntries(mine.map(agent => [agent.id, this.desk.specialists.status(agent)])), ...this.waitingMark() }, runs,
       interactions: this.store.list('interaction').filter(item => item.state === 'pending' && runIds.has(item.runId)) };
   }
   sharedFiles() {
@@ -155,21 +166,31 @@ export class Peers {
     return { files, filesCursor: cursor };
   }
 
+  // The whole error goes to the local log once an hour for each cause, and for no more than 20 causes an hour of one part. kind: what makes two the same, when the text does not.
+  logCause(part, what, error, kind = errorText(error)) {
+    if (this.stopped || this.store.closed) return;
+    const all = this.causes ||= new Map(), causes = all.get(part) || new Map(), at = Date.now(); all.set(part, causes);
+    for (const [name, logged] of causes) if (at - logged >= 3600000) causes.delete(name);
+    if (causes.has(kind) || causes.size >= 20) return;
+    causes.set(kind, at); console.error(`${now()} ${what}: ${errorText(error)}`);
+  }
   async pullFrom(peer) {
     doing('sync: reading another computer');
     if (!peer) return;
+    const start = Date.now();
     const settings = this.settings(), merged = Boolean(settings.notesMerged?.[peer.id]);
     let cursor = settings.cursors?.[peer.id] || 0, filesCursor = merged ? settings.files?.[peer.id] || 0 : 0, page;
     try {
       do {
         page = await this.transport(peer, 'GET', `/api/peer/pull?since=${cursor}&files=${filesCursor}`);
-        if (page.node?.id && peer.id && page.node.id !== peer.id) throw new Error('A different computer answers at that address now.');
-        await this.applyAll(page.changes || []); this.applyFiles(page.files || []);
+        if (page.node?.id && peer.id && page.node.id !== peer.id) throw plainError('A different computer answers at that address now.');
+        await this.applyAll(page.changes || [], { part: peer.id }); this.applyFiles(page.files || []);
         cursor = page.cursor; filesCursor = page.filesCursor || filesCursor;
       } while (page.more);
       const fresh = this.settings();
       this.store.put('peers', 'main', { ...fresh, cursors: { ...fresh.cursors, [peer.id]: cursor }, files: { ...fresh.files, [peer.id]: filesCursor }, notesMerged: { ...fresh.notesMerged, [peer.id]: true },
         peers: fresh.peers.map(item => item.id === peer.id ? { ...item, name: page.node?.name || item.name, lastSeen: now(), error: '' } : item) });
+      this.unsavedNotice.saved(peer.id, start);
       const was = this.online(peer.id);
       this.live.set(peer.id, { at: Date.now(), ...page.live });
       if (!was) this.store.emit('change', { kind: 'peers' });
@@ -177,15 +198,52 @@ export class Peers {
       if (this.stopped || this.store.closed) return;
       const was = this.online(peer.id);
       if (was) { this.live.set(peer.id, { ...this.live.get(peer.id), at: 0 }); this.store.emit('change', { kind: 'peers' }); }
-      const fresh = this.settings();
-      if (fresh.peers.find(item => item.id === peer.id)?.error !== error.message) this.store.put('peers', 'main', { ...fresh, peers: fresh.peers.map(item => item.id === peer.id ? { ...item, error: error.message } : item) });
+      this.logCause(peer.id, `Reading from another computer failed (${peer.name || peer.id})`, error);
+      const fresh = this.settings(), words = whyUnread(error, this.unsavedNotice.places());
+      if (fresh.peers.find(item => item.id === peer.id)?.error === words) return;
+      this.store.put('peers', 'main', { ...fresh, peers: fresh.peers.map(item => item.id === peer.id ? { ...item, error: words, plain: words } : item) });
     }
   }
   // Settles when every change is in. A packet starts only when the one before it is done, so two never mix.
   applyAll(changes, options) {
+    const all = changes, damaged = changes.filter(change => change.damaged); if (damaged.length) changes = changes.filter(change => !change.damaged);
     for (const change of changes) { this.store.sawStamp(change.v); this.store.sawStamp(change.value?._v); }
-    const job = (this.applying || Promise.resolve()).then(() => this.applyPacket(changes, options)); this.applying = job.catch(() => {});
+    const job = (this.applying || Promise.resolve()).then(async () => { await this.applyPacket(changes, options); for (const change of damaged) this.leaveOut(change); this.unsavedNotice.came(all); }); this.applying = job.catch(error => { if (savesLater(error)) { this.unsaved = true; this.unsavedNotice.failed(options?.part || 'shared', error, Date.now(), all); } });
     return job;
+  }
+  // A record that can never be saved does not hold up the others: it is left out and written down once, also after a restart.
+  // When that line cannot be saved either, this fails, so the packet comes again and nothing is dropped in silence.
+  leaveOut({ kind, id, v, value }) {
+    v ||= value?._v; // the direct link sends the version only inside the record
+    const key = [kind, id, v].join('|');
+    const known = this.store.get('meta', 'sync-damaged')?.keys || []; if (known.includes(key)) return;
+    const from = this.deviceName(String(v || '').split('.').slice(2).join('.')), what = kind === 'chat' ? 'A chat message' : 'A record';
+    const message = `${what} from ${from} is damaged and cannot be saved here, so it was left out (${kind} ${String(id).slice(0, 80)}). Everything else came in.`;
+    try { this.store.transaction(() => { this.store.put('meta', 'sync-damaged', { keys: [...known, key].slice(-500) }); this.store.event('', 'error', { message }); }); }
+    catch (error) { if (savesLater(error) || this.stopped || this.store.closed) throw error; console.error(`${now()} ${message}`); }
+  }
+  // A few messages at a time, so the desk answers in between: on a busy hard disk one page took 9 seconds. One packet after the other.
+  takeChat(rows, name = 'sync chat: messages') {
+    const job = (this.takingChat || Promise.resolve()).then(async () => {
+      const told = new Set(), groups = []; for (let at = 0; at < rows.length; at += CHAT_BIT) groups.push(rows.slice(at, at + CHAT_BIT));
+      try {
+        await this.inTurns(name, groups, group => {
+          const damaged = [];
+          this.store.applyChatEvents(group, { told, damaged: row => { damaged.push(row); } });
+          for (const row of damaged) this.leaveOut({ kind: 'chat', id: row.uid, v: row.v });
+        });
+        this.unsavedNotice.came(rows); return told.size;
+      } catch (error) { if (savesLater(error)) { this.unsaved = true; this.unsavedNotice.failed('chat', error, Date.now(), rows); } throw error; }
+      finally { if (!this.store.closed) for (const runId of told) this.store.emit('change', { kind: 'event', runId }); }
+    });
+    this.takingChat = job.catch(() => {}); return job;
+  }
+  // While saving fails, each look at the same place waits longer, up to a minute.
+  saveWait(part) {
+    const failed = this.saveFails ||= {};
+    if (!this.unsaved) { delete failed[part]; return 0; }
+    this.unsaved = false; failed[part] = (failed[part] || 0) + 1;
+    return Math.min(SAVE_WAIT_MS, (this.moreMs ?? MORE_MS) * 2 ** (failed[part] - 1));
   }
   // The desk answers between two turns. When it closes in between, this fails: the read position is not saved, so the rest comes again.
   async inTurns(name, items, work) {
@@ -205,20 +263,41 @@ export class Peers {
     await this.inTurns('sync: removed notes', groups, group => {
       const gone = group.filter(change => { const note = this.store.get('memnote', change.id); return note && !this.store.keepsNote?.(note) && !this.store.newerThan('memnote', change.id, change.v); }).map(change => change.id);
       if (gone.length < 2) return;
-      const drop = () => this.store.deleteMany('memnote', gone, { cloud: !cloud }), copies = this.desk.vaultCopies; if (copies) copies.quietly(drop); else drop();
+      const drop = () => this.store.deleteMany('memnote', gone, { cloud: !cloud }), copies = this.desk.vaultCopies;
+      try { if (copies) copies.quietly(drop); else drop(); } catch (error) { if (savesLater(error)) throw error; return; }
       for (const id of gone) taken.add(id);
     });
     changes = changes.filter(change => !(change.kind === 'memnote' && taken.has(change.id)));
-    const uploads = [], arrived = [], toAgent = change => change.kind === 'roommsg' && Boolean(change.value?.to?.some(target => target !== HUMAN)), command = change => change.kind === 'peercmd';
+    const listed = this.listFiles(changes);
+    try { await this.applyListed(changes, new Set(listed)); } finally { for (const id of listed) this.arriving.delete(id); }
+  }
+  async applyListed(changes, listed) {
+    const uploads = [], arrived = [], toAgent = change => change.kind === 'roommsg' && Array.isArray(change.value?.to) && change.value.to.some(target => target !== HUMAN), command = change => change.kind === 'peercmd';
     const apply = change => {
-      const value = change.kind === 'roommsg' && change.value ? { ...change.value, tasks: this.desk.rooms.tasksIn(change.value.text) } : change.value;
-      const result = this.store.applyRemote(change.kind, change.id, value, change.deleted, change.v);
+      let value = change.value, result, had = true;
+      try {
+        if (value && (typeof value !== 'object' || Array.isArray(value))) throw new TypeError('Not a record.');
+        if (change.kind === 'roommsg' && value) { value = { ...value, tasks: this.desk.rooms.tasksIn(value.text) }; had = Boolean(this.store.get('roommsg', change.id)); }
+        result = this.store.applyRemote(change.kind, change.id, value, change.deleted, change.v);
+      } catch (error) {
+        // Saved, and only something that listens for it failed: it counts as in, or a message would never be handed over.
+        const saved = had ? null : this.store.get('roommsg', change.id);
+        if (saved && saved._v === value._v) result = { changed: true, isNew: true };
+        else if (savesLater(error) || this.stopped || this.store.closed) throw error;
+        else { this.leaveOut(change); return { changed: false, value }; }
+      }
       if (result.changed && change.kind === 'task') this.tasksArrived = true;
       if (result.changed && change.kind === 'chatfile' && value?.data) { uploads.push(value); this.unmoved = (this.unmoved || 0) + value.data.length; }
       return { ...result, value };
     };
     await this.inTurns('sync: records', changes.filter(change => !toAgent(change) && !command(change)), apply);
-    for (const item of uploads) await this.bringUpload(item);
+    try {
+      for (const item of uploads) {
+        const error = await this.bringUpload(item); if (this.stopped || this.store.closed) throw new Error('The desk is closing.');
+        if (!listed.has(item.id) || this.unwritten.has(item.id)) this.fileTried(item.id, error);
+      }
+    } finally { if (uploads.length) this.keepUnwritten(); }
+    for (const change of changes) if (change.kind === 'specialist' && change.deleted && !this.store.get('specialist', change.id)) this.dropUnwritten(file => file.agentId === change.id);
     // Stored and handed over in one turn: a message known here but never handed over would be lost when the desk closes in between.
     await this.inTurns('sync: room messages', changes.filter(toAgent), change => { const { isNew, value } = apply(change); if (isNew) this.handOver(value); });
     // Commands go in together, so a look at the waiting ones never finds the second without the first.
@@ -300,7 +379,7 @@ export class Peers {
   }
   async command(agent, action, input) {
     const text = String(input?.text || '');
-    const repeat = action === 'say' && text && this.store.list('peercmd').find(item => item.agentId === agent.id && item.action === 'say' && String(item.input?.text || '') === text && Date.now() - Date.parse(item.at || 0) < REPEAT_MS);
+    const repeat = action === 'say' && text && this.store.list('peercmd').find(item => item.agentId === agent.id && item.action === 'say' && String(item.input?.text || '') === text && Boolean(item.input?.person) === Boolean(input?.person) && Date.now() - Date.parse(item.at || 0) < REPEAT_MS);
     if (repeat) return { queued: true, repeat: true, message: `${agent.name} already has this message.` };
     if (this.direct(agent.node) && this.byNode(agent.node)) {
       const route = action === 'say' ? `/api/specialists/${agent.id}/say` : `/api/specialists/${agent.id}/assign`;
@@ -313,9 +392,11 @@ export class Peers {
   async runCommand(command) {
     if (!command || command.done || command.target !== this.self.id || this.running?.has(command.id)) return;
     (this.running ||= new Set()).add(command.id);
-    let result = {}, error = '';
+    let result = {}, error = '', late = false;
     try {
-      if (command.action === 'say') result = await this.desk.specialistTurn(command.agentId, { prompt: (await this.unpackFiles(command.input)).slice(0, 8000) });
+      late = ORDERS.has(command.action) && Date.now() - Date.parse(command.at || 0) > STALE_CHAT_MS;
+      if (late) throw new Error('it waited more than a day while this computer was off, so it was not passed to the agent. Send it again if it still matters.');
+      if (command.action === 'say') result = await this.desk.specialistTurn(command.agentId, { prompt: (await this.unpackFiles(command.input)).slice(0, 8000), ...saidBy(fromAway(command.input)) });
       else if (command.action === 'assign') result = await this.desk.assignTask({ specialistId: command.agentId, ...this.localTask(command.input) });
       else if (command.action === 'chat-stop') { result = await this.desk.stop(command.runId); const agentId = this.store.get('run', command.runId)?.specialistId; if (agentId && !this.desk.shadow.isClone(agentId) && this.desk.shadow.clonesOf(agentId).length) await this.desk.shadow.stopAll({ agentId, by: 'you on another computer' }); }
       else if (command.action === 'shadow') result = await this.desk.shadow.fromPeer(command.input || {});
@@ -324,7 +405,6 @@ export class Peers {
       else if (command.action === 'answer' && command.input?.answer?.sealed) result = this.desk.saveSealedFile(command.input.interactionId, command.input.answer.sealed);
       else if (command.action === 'answer') result = this.desk.answer(command.input?.interactionId, command.input?.answer || {});
       else if (command.action === 'chat-say') {
-        if (Date.now() - Date.parse(command.at || 0) > STALE_CHAT_MS) throw new Error('it waited more than a day while this computer was off, so it was not passed to the agent. Send it again if it still matters.');
         const run = this.store.get('run', command.runId) || this.chatOf(command.agentId), text = await this.unpackFiles(command.input);
         if (!run) throw new Error('That chat is no longer on this computer.');
         if (/^\/clone(\s|$)/i.test(String(text).trim())) {
@@ -336,7 +416,7 @@ export class Peers {
         if (command.input?.echo?.uid) this.store.applyChatEvents([{ ...command.input.echo, run_id: run.id, deleted: 0 }]);
         if (run.sentIds?.includes(command.id)) result = run;
         else {
-          const picked = this.pickedHere(run, command.input);
+          const picked = { ...this.pickedHere(run, command.input), ...saidBy(fromAway(command.input)) };
           result = await this.inOrder(run.id, () => {
             // A turn still live counts as busy even when its saved state already says it ended: resuming it would refuse the message.
             const busy = this.desk.live.has(run.id) || ['starting', 'running', 'queued', 'waiting', 'verifying'].includes(this.store.get('run', run.id)?.state);
@@ -346,7 +426,8 @@ export class Peers {
         }
       }
     } catch (failure) { error = failure.message; }
-    if (error) { const runId = command.runId || result?.id; if (runId && this.store.get('run', runId)) this.store.event(runId, 'error', { message: `A message from ${this.deviceName(command.node) || 'your other computer'} could not be delivered: ${error}` }, true); }
+    if (late && command.action === 'team-start') this.desk.team?.send(command.node, 'team-result', command.agentId, { id: command.input?.id, state: 'failed', answer: `Not started: ${error}`, question: '' });
+    if (error && !(late && command.action === 'chat-stop')) { const runId = command.runId || result?.id || (late && this.chatOf(command.agentId)?.id); if (runId && this.store.get('run', runId)) this.store.event(runId, 'error', { message: `A message from ${this.deviceName(command.node) || 'your other computer'} could not be delivered: ${error}` }, true); }
     const sealed = command.action === 'answer' && command.input?.answer?.sealed;
     this.store.put('peercmd', command.id, { ...this.store.get('peercmd', command.id), ...(sealed ? { input: { interactionId: command.input.interactionId } } : {}), done: true, doneAt: now(), error, runId: result?.id || '' });
     this.running.delete(command.id);
@@ -381,18 +462,19 @@ export class Peers {
   // The shared cursor skips a row uploaded minutes after it was stamped, so messages to this computer are looked for again.
   async sweepCommands() {
     if (!this.store.cloud?.ready || !this.store.cloud.pullCommands) return 0;
-    const back = this.swept ? SWEEP_BACK_MS : STALE_CHAT_MS, since = (Date.now() - back).toString(36).padStart(9, '0');
+    const start = Date.now(), back = this.swept ? SWEEP_BACK_MS : STALE_CHAT_MS, since = (Date.now() - back).toString(36).padStart(9, '0');
     const rows = await this.store.cloud.pullCommands(since);
     if (!Array.isArray(rows)) return 0;
-    this.swept = true;
     const missing = rows.filter(row => row.value?.target === this.self.id && !row.value.done && !this.store.get('peercmd', row.id)?.done);
-    if (missing.length) await this.applyAll(missing);
+    if (missing.length) await this.applyAll(missing, { part: 'commands' });
+    this.unsavedNotice.saved('commands', start); this.swept = true;
     return missing.length;
   }
   pendingCommands() { for (const command of byTime(this.store.list('peercmd').filter(item => !item.done && item.target === this.self.id))) void this.runCommand(command); }
 
   async pullChats({ from = '', after = '', overlap = 120000 } = {}) {
     if (!this.store.cloud?.ready || !this.store.cloud.pullChat) return false;
+    const start = Date.now();
     const settings = step('sync chat: read peer settings', () => this.settings()), again = settings.chatNode !== this.self.id || settings.chatRead !== 2;
     let since = again ? '' : String(settings.chatAt || ''), newest = since, total = 0; const read = String(settings.chatAt || '');
     const safety = overlap > 0, going = safety && !again && settings.chatDeepFrom ? String(settings.chatDeepFrom) : '';
@@ -402,21 +484,29 @@ export class Peers {
     else if (since && !settled) { const time = parseInt(since.split('.')[0], 36) || 0; since = Math.max(0, time - (deep ? CHAT_DEEP_SPAN : overlap)).toString(36).padStart(9, '0'); }
     if (from && since && from <= since) since = justBelow(from);
     if (after) since = String(after);
-    let finished = false;
-    for (let page = 0; page < 40; page++) {
-      const rows = await waitStep(`sync chat: cloud page ${page + 1}`, () => this.store.cloud.pullChat(since));
-      if (!Array.isArray(rows)) return false;
-      const count = rows?.scanned ?? rows?.length ?? 0, last = rows?.last || (rows?.length ? String(rows.at(-1).v) : '');
+    let finished = false, failed = null, away = false, pages = 0;
+    for (; pages < 40; pages++) {
+      let rows;
+      try {
+        rows = await waitStep(`sync chat: cloud page ${pages + 1}`, () => this.store.cloud.pullChat(since));
+        if (Array.isArray(rows) && rows.length) total += await this.takeChat(rows, `sync chat: messages of page ${pages + 1}`);
+      } catch (error) { failed = error; break; }
+      if (!Array.isArray(rows)) { away = true; break; }
+      const count = rows?.scanned ?? rows?.length ?? 0, last = rows?.last || (rows?.length ? String(rows.at(-1).v) : ''), sure = rows?.sure ?? last;
       if (!count) { finished = true; break; }
-      if (rows.length) total += step(`sync chat: applyChatEvents (${rows.length} rows, page ${page + 1})`, () => this.store.applyChatEvents(rows));
       step('sync chat: mark computers heard', () => { for (const row of rows) { const [time, , ...node] = String(row.v).split('.'); if (String(row.v) <= read || Date.now() - (parseInt(time, 36) || 0) > CLOUD_MS) continue; this.hear(node.join('.')); } });
-      newest = last > newest ? last : newest; since = last;
+      newest = sure > newest ? sure : newest; since = last;
       if (count < 500) { finished = true; break; }
     }
-    const start = after || from, through = !deep && finished && start && settings.chatDeepFrom && start <= String(settings.chatDeepFrom);
+    // What was read before a page failed counts: without that, one lost answer sent the next look back to the first page.
+    if ((failed || away) && (!pages || this.stopped || this.store.closed)) { if (failed) throw failed; return false; }
+    const begin = after || from, through = !deep && finished && begin && settings.chatDeepFrom && begin <= String(settings.chatDeepFrom);
     const look = deep && !finished ? { chatDeepFrom: since } : again || deep || through ? { chatDeepAt: Date.now(), chatDeepFrom: '' } : {};
     const calm = safety ? { chatSettled: newest && Date.now() >= (parseInt(newest.split('.')[0], 36) || 0) + overlap + SETTLE_MS ? newest : '' } : {};
     if (again || deep || newest !== String(settings.chatAt || '') || (safety && calm.chatSettled !== String(settings.chatSettled || ''))) step('sync chat: save read position', () => this.save({ chatAt: newest, chatNode: this.self.id, chatRead: 2, ...look, ...calm }));
+    if (failed) throw failed;
+    if (away) return false;
+    if (finished) this.unsavedNotice.saved('chat', start);
     return finished ? { done: true, total } : { done: false, next: since, total };
   }
   pushChats() {
@@ -435,6 +525,7 @@ export class Peers {
 
   async pullTurso({ from = '', after = '', overlap = 120000 } = {}) {
     if (!this.store.cloud?.ready) return false;
+    const start = Date.now();
     const settings = step('sync shared: read peer settings', () => this.settings()), again = settings.tursoNode !== this.self.id, at = again ? 0 : settings.tursoAt || 0;
     const settled = overlap > 0 && !again && at > 0 && Boolean(settings.tursoSettled) && (parseInt(String(settings.tursoSettled).split('.')[0], 36) || 0) === at;
     let since = settled ? String(settings.tursoSettled) : `${Math.max(0, at - overlap).toString(36).padStart(9, '0')}`, newest = at, newestV = settled ? since : '';
@@ -446,22 +537,26 @@ export class Peers {
         const rows = await waitStep(`sync shared: cloud page ${page + 1}`, () => this.store.cloud.pullShared(since));
         if (!Array.isArray(rows)) return false;
         if (rows.filter(row => row.kind === 'memnote' && row.deleted).length > 25) await this.desk.vaultCopies?.load();
-        await this.applyAll(rows, { cloud: true });
+        await this.applyAll(rows, { cloud: true }); this.store.cloud.tookIn?.(rows);
         for (const row of rows || []) { const [time, , ...node] = String(row.v).split('.'), stamp = parseInt(time, 36) || 0, from = node.join('.'); if (from && stamp > ((this.newestFrom ||= new Map()).get(from) || 0)) { if (this.newestFrom.has(from)) this.hear(from); this.newestFrom.set(from, stamp); } }
-        const count = rows?.scanned ?? rows?.length ?? 0, last = rows?.last || (rows?.length ? String(rows.at(-1).v) : '');
-        if (last) { newest = Math.max(newest, parseInt(last.split('.')[0], 36) || 0); if (last > newestV) newestV = last; }
+        const count = rows?.scanned ?? rows?.length ?? 0, last = rows?.last || (rows?.length ? String(rows.at(-1).v) : ''), sure = rows?.sure ?? last;
+        if (sure) { newest = Math.max(newest, parseInt(sure.split('.')[0], 36) || 0); if (sure > newestV) newestV = sure; }
         if (count < 400) { finished = true; break; }
         since = last;
       }
       const calm = overlap > 0 ? { tursoSettled: newestV && Date.now() >= (parseInt(newestV.split('.')[0], 36) || 0) + overlap + SETTLE_MS ? newestV : '' } : {};
       if (again || newest > at || (overlap > 0 && calm.tursoSettled !== String(settings.tursoSettled || ''))) step('sync shared: save read position', () => this.save({ tursoAt: newest, tursoNode: this.self.id, ...calm }));
+      if (finished) this.unsavedNotice.saved('shared', start);
       return finished ? true : { done: false, next: since };
-    } catch { return false; }
+    } catch (error) { this.logCause('shared', 'Reading changes from the cloud failed', error); return false; }
   }
   mineStatus() {
     const mine = this.store.list('specialist').filter(agent => agent.kind !== 'main' && !this.isRemote(agent));
-    return Object.fromEntries(mine.map(agent => [agent.id, this.desk.specialists.status(agent)]));
+    return { ...Object.fromEntries(mine.map(agent => [agent.id, this.desk.specialists.status(agent)])), ...this.waitingMark() };
   }
+  // All another computer learns of a question here: that one waits.
+  waitingMark() { return this.desk.question?.someoneWaits() ? { outsideWaiting: 1 } : {}; }
+  waitsAt(nodeId) { const row = this.direct(nodeId) ? this.live.get(nodeId) : this.seen(nodeId) ? this.cloudSeen?.get(nodeId) : null; return row?.agents?.outsideWaiting ? { outsideWaiting: true } : {}; }
   async presence({ write = true, read = true } = {}) {
     if (!this.store.cloud?.ready) return;
     try {
@@ -590,24 +685,76 @@ export class Peers {
     return text;
   }
   saveUpload(item, failed = {}) {
-    const sent = /[\\/]uploads[\\/]([0-9a-f-]{36})[\\/][^\\/]+$/i.exec(String(item?.path || ''));
+    const sent = uploadOf(item);
     if (!sent || !item.data) return '';
     const name = uploadName(item), data = Buffer.from(item.data, 'base64');
     const same = file => { try { return readFileSync(file).equals(data); } catch { return false; } };
-    let target = path.join(this.store.media('uploads'), sent[1], name);
+    let target;
+    try { target = path.join(this.store.media('uploads'), sent[1], name); } catch (error) { failed.error = error.code || error.message; failed.cause = error; return ''; }
     if (existsSync(target) && !same(target)) target = path.join(this.store.media('uploads'), `${sent[1]}-${createHash('sha256').update(data).digest('hex').slice(0, 12)}`, name);
-    if (existsSync(target)) { if (same(target)) return target; failed.error = 'a different file is already in its place'; return ''; }
-    try { mkdirSync(path.dirname(target), { recursive: true }); writeFileSync(target, data, { flag: 'wx' }); return target; } catch (error) { if (same(target)) return target; failed.error = error.code || error.message; return ''; }
+    if (existsSync(target)) { if (same(target)) return target; failed.error = 'a different file is already in its place'; failed.cause = Object.assign(new Error(failed.error), { code: 'EEXIST', syscall: 'open' }); return ''; }
+    try { mkdirSync(path.dirname(target), { recursive: true }); writeFileSync(target, data, { flag: 'wx' }); return target; } catch (error) { if (same(target)) return target; failed.error = error.code || error.message; failed.cause = error; return ''; }
   }
   // The usual case, a file that is not here yet, is written off this thread and shows only once it is whole. saveUpload settles every other case.
+  // Gives back why the file is not on the disk, or nothing.
   async bringUpload(item) {
-    const sent = /[\\/]uploads[\\/]([0-9a-f-]{36})[\\/][^\\/]+$/i.exec(String(item.path || '')); if (!sent) return;
-    const target = path.join(this.store.media('uploads'), sent[1], uploadName(item)), part = `${target}.${randomUUID()}.part`, data = Buffer.from(item.data, 'base64');
+    const sent = uploadOf(item); if (!sent) return null;
+    let folder; try { folder = this.store.media('uploads'); } catch (error) { return error; }
+    const target = path.join(folder, sent[1], uploadName(item)), part = `${target}.${randomUUID()}.part`, data = Buffer.from(item.data, 'base64');
     try {
-      const here = await readFile(target).catch(() => null); if (here?.equals(data)) return;
-      if (!here) { await mkdir(path.dirname(target), { recursive: true }); await writeFile(part, data, { flag: 'wx' }); await link(part, target); return; }
+      const here = await readFile(target).catch(() => null); if (here?.equals(data)) return null;
+      if (!here) { await mkdir(path.dirname(target), { recursive: true }); await writeFile(part, data, { flag: 'wx' }); await link(part, target); return null; }
     } catch { /* a disk without links, or another file came first */ } finally { await rm(part, { force: true }).catch(() => {}); }
-    if (!this.store.closed) this.saveUpload(item);
+    if (this.store.closed) return null;
+    const failed = {}; this.saveUpload(item, failed); return failed.cause || null;
+  }
+  // Chat files whose record is in but that are not on the disk yet. Their record does not come a second time, so they are kept by name, also over a restart.
+  get unwritten() {
+    if (!this.unwrittenIds) { const ids = this.store.get('unwritten', 'files')?.ids || []; this.unwrittenIds = new Set(ids); this.unwrittenKept = [...ids].sort().join(); }
+    return this.unwrittenIds;
+  }
+  // Once for all that changed, and only when something did.
+  keepUnwritten({ strict = false } = {}) {
+    const ids = [...this.unwritten], text = [...ids].sort().join(); if (text === this.unwrittenKept || this.store.closed) return;
+    try { this.store.put('unwritten', 'files', { ids }); this.unwrittenKept = text; } catch (error) { if (strict) throw error; this.logCause('files list', 'The list of files to write cannot be saved', error); }
+  }
+  // On the list before their records are saved, so none is forgotten when Rex Desk closes in between.
+  listFiles(changes) {
+    const files = changes.filter(({ kind, id, value, deleted }) => kind === 'chatfile' && !deleted && value?.data && uploadOf(value) && (!this.store.field('chatfile', id, 'size') || String(this.store.field('chatfile', id, '_v') || '') < String(value._v || ''))).map(change => change.id);
+    this.arriving ||= new Set(); if (!files.length) return files;
+    for (const id of files) { this.unwritten.add(id); this.arriving.add(id); }
+    try { this.keepUnwritten({ strict: true }); } catch (error) { for (const id of files) this.arriving.delete(id); throw error; }
+    return files;
+  }
+  // Files of a chat or a computer that was removed are not tried any more.
+  dropUnwritten(gone) {
+    const before = this.unwritten.size; if (!before) return;
+    for (const id of [...this.unwritten]) { const file = this.store.get('chatfile', id); if (file && gone(file)) this.unwritten.delete(id); }
+    if (this.unwritten.size === before) return;
+    this.keepUnwritten(); if (!this.unwritten.size) this.unsavedNotice.files.dropped();
+  }
+  fileTried(id, error) {
+    const ids = this.unwritten;
+    if (ids.has(id) || error) this.savedLast = !error;
+    if (error) { ids.delete(id); ids.add(id); this.logCause('files', 'A file from another computer cannot be saved', error, `${error.code} ${error.syscall}`); this.unsavedNotice.failed('files', error); } else if (!ids.delete(id)) return;
+    if (!ids.size) this.unsavedNotice.saved('files', Infinity);
+  }
+  // Again until each is written. After a few that fail the rest waits for the next time, and those go first then.
+  async writeFiles() {
+    if (!this.unwritten.size) { this.keepUnwritten(); this.unsavedNotice.saved('files', Infinity); return; }
+    let failures = 0;
+    try {
+      for (const id of [...this.unwritten].filter(name => !this.arriving?.has(name))) {
+        if (failures >= 3 || this.stopped || this.store.closed) return;
+        if (!this.unwritten.has(id)) continue; // taken off meanwhile
+        const item = this.store.get('chatfile', id);
+        if (!item?.data) { this.unwritten.delete(id); if (!this.unwritten.size) { if (this.savedLast) this.unsavedNotice.saved('files', Infinity); else this.unsavedNotice.files.dropped(NONE_LEFT); } continue; }
+        const error = await this.bringUpload(item);
+        if (this.stopped || this.store.closed) return;
+        if (!this.unwritten.has(id)) continue;
+        this.fileTried(id, error); if (error) failures += 1;
+      }
+    } finally { this.keepUnwritten(); }
   }
   async arrivedFiles(text, { wait = 15000, step = 500, remote = false } = {}) {
     const missing = () => [...String(text ?? '').matchAll(/^- (.+)$/gm)].map(match => match[1].trim())
@@ -623,6 +770,7 @@ export class Peers {
       const item = [chatFileId(file), legacyFileId(file)].map(id => this.store.get('chatfile', id)).find(found => found?.data);
       if (!item) return remote ? `- ${file.split(/[\\/]/).pop()} (this file did not arrive from the other computer; it is not on this one)` : line;
       const failed = {}, saved = this.saveUpload({ ...item, path: file }, failed);
+      if (saved) { this.fileTried(item.id, null); this.keepUnwritten(); }
       return saved ? `- ${saved}` : `- ${file.split(/[\\/]/).pop()} (this file came from the other computer but could not be saved on this one: ${failed.error || 'unknown error'})`;
     });
   }
@@ -644,6 +792,8 @@ export class Peers {
     const folder = path.join(this.store.media('artifacts'), runId), target = path.join(folder, path.basename(file));
     mkdirSync(folder, { recursive: true }); writeFileSync(target, Buffer.from(item.data, 'base64')); return true;
   }
+  // A picture or page of a chat as it is in the database, for when the drive with the files cannot be reached.
+  evidenceKept(runId, file) { const item = this.store.get('chatfile', evidenceId(runId, file)); return item?.data ? Buffer.from(item.data, 'base64') : null; }
   evidencePicture(runId, file) {
     const item = this.store.get('chatfile', evidenceId(runId, file));
     return item?.data && PICTURE.test(item.name) ? { name: item.name, data: Buffer.from(item.data, 'base64') } : null;
@@ -729,8 +879,9 @@ export class Peers {
     const id = sendId ? `send-${sendId}` : randomUUID(), packed = action === 'stop' ? { text, files: [] } : this.packFiles(text, copy.node, copy.agentId);
     const options = action === 'stop' ? {} : Object.fromEntries(['model', 'effort', 'permissionMode'].filter(key => input[key]).map(key => [key, String(input[key])]));
     if (Object.keys(options).length) Object.assign(packed, options, { provider: String(input.provider || '') });
+    Object.assign(packed, saidBy(input));
     if (action !== 'stop' && this.store.syncedChat(copy.id)) {
-      if (!shown?.uid) this.store.event(copy.id, 'human-message', { text: keepLines(text), via: 'rex', from: this.self.id }, true);
+      if (!shown?.uid) this.store.event(copy.id, 'human-message', { text: keepLines(text), via: 'rex', from: this.self.id, ...saidBy(input) }, true);
       const row = shown?.uid ? shown : this.store.db.prepare('SELECT uid, kind, visible, value, created_at FROM events WHERE run_id=? ORDER BY sequence DESC LIMIT 1').get(copy.id);
       if (row?.uid) { packed.uid = row.uid; packed.echo = { ...row }; }
     }
@@ -741,24 +892,55 @@ export class Peers {
 
   linked() { return Boolean(this.store.cloud?.ready && this.desk.phoneRelay?.online); }
   note(extra = {}) {
-    const cloud = this.store.cloud; if (!cloud?.ready || !this.desk.phoneRelay?.online) return false;
+    const cloud = this.store.cloud; if (this.left || !cloud?.ready || !this.desk.phoneRelay?.online) return false;
     const body = { w: cloud.workspace, n: this.self.id, at: Date.now(), ...extra };
     let text = JSON.stringify(body);
-    if (text.length > NOTE_BYTES) { delete body.rows; delete body.records; body.more = true; text = JSON.stringify(body); }
-    return this.desk.phoneRelay.sync(this.store.encrypt(text));
+    if (Buffer.byteLength(text) > NOTE_BYTES) { delete body.rows; delete body.records; body.more = true; text = JSON.stringify(body); }
+    if (!this.desk.phoneRelay.sync(this.store.encrypt(text))) return false;
+    clearTimeout(this.noteTimer);
+    this.noteTimer = setTimeout(() => { this.noteTimer = null; this.sendWaiting(); }, this.noteMs ?? NOTE_MS); this.noteTimer.unref?.();
+    return true;
   }
+  // Every note costs the server calls: the first change after a quiet moment goes at once, what follows within NOTE_MS goes together.
   uploaded({ shared = '', chat = '', rows = [], records = [] } = {}) {
     if (!shared && !chat) return;
-    if (this.note({ shared, chat, rows, records })) return;
-    const kept = this.unsent || {};
-    this.unsent = { shared: older(kept.shared, shared), chat: older(kept.chat, chat) };
+    const wait = this.waiting ||= emptyNote();
+    wait.shared = older(wait.shared, shared); wait.chat = older(wait.chat, chat);
+    for (const [list, keep] of [[records, item => {
+      const key = JSON.stringify([item.kind, item.id]), had = wait.records.get(key);
+      if (had && item.v < had.v) return;
+      wait.records.delete(key); wait.records.set(key, item);
+    }], [rows, item => wait.rows.push(item)]]) for (const item of list) {
+      if (wait.size > NOTE_BYTES) break;
+      wait.size += Buffer.byteLength(JSON.stringify(item)); keep(item);
+    }
+    if (!this.noteTimer || !this.linked() || records.some(item => this.urgent(item))) this.sendWaiting();
   }
+  // What a person sent to an agent on another computer does not wait, also in a room. What agents say to each other there does.
+  urgent({ kind, value, deleted }) {
+    if (deleted) return false;
+    return kind === 'peercmd' || (kind === 'roommsg' && ['human', 'telegram'].includes(value?.from?.type) && Array.isArray(value.to) && value.to.some(target => target !== HUMAN && this.isRemote(this.store.get('specialist', target))));
+  }
+  beat(p) {
+    if (!this.linked()) return false;
+    if (!this.noteTimer) return this.note({ p });
+    (this.waiting ||= emptyNote()).p = p;
+    return true;
+  }
+  sendWaiting() {
+    const wait = this.waiting; this.waiting = null; if (!wait) return;
+    const { shared, chat, rows, records, size, p } = wait, changes = !shared && !chat ? {} : size > NOTE_BYTES ? { shared, chat, more: true } : { shared, chat, rows, records: [...records.values()] };
+    if (!this.note({ ...changes, ...(p ? { p } : {}) })) this.keepUnsent(wait);
+  }
+  keepUnsent({ shared, chat }) { if (shared || chat) this.unsent = { shared: older(this.unsent?.shared, shared), chat: older(this.unsent?.chat, chat) }; }
   relayUp() {
-    const kept = this.unsent || {}; this.unsent = null;
-    this.note({ shared: kept.shared || '', chat: kept.chat || '', p: { name: this.self.name, agents: this.mineStatus() } });
+    if (this.waiting) this.keepUnsent(this.waiting);
+    const kept = this.unsent || {}; this.waiting = this.unsent = null;
+    if (!this.note({ shared: kept.shared || '', chat: kept.chat || '', p: { name: this.self.name, agents: this.mineStatus() } })) this.keepUnsent(kept);
     this.catchUp = true; this.kick?.();
   }
-  goodbye() { try { this.note({ bye: true }); } catch {} }
+  // What waits goes before the goodbye: a computer that hears the goodbye reads nothing else in that note.
+  goodbye() { try { this.sendWaiting(); this.note({ bye: true }); } catch {} this.left = true; clearTimeout(this.noteTimer); }
   onSync(text) {
     let body; try { body = JSON.parse(this.store.decrypt(String(text))); } catch { return; }
     if (!body || body.w !== this.store.cloud?.workspace || !body.n || body.n === this.self.id) return;
@@ -774,9 +956,11 @@ export class Peers {
     const due = this.due ||= {};
     if (Array.isArray(body.records) && body.records.length) {
       // Marked as read only once they are in: until then the next read of the cloud still brings them.
-      this.applyAll(body.records).then(() => { const seen = this.store.cloud?.pulled; if (seen) for (const item of body.records) seen.set(`${item.kind}\u001f${item.id}`, item.v); }, () => {});
+      this.applyAll(body.records).then(() => { this.store.cloud?.tookIn?.(body.records.map(item => ({ kind: item.kind, id: item.id, read: item.v }))); }, () => { if (body.shared && !this.stopped) this.hint('shared', String(body.shared)); });
     }
-    if (Array.isArray(body.rows) && body.rows.length) step('sync note: chat messages', () => this.store.applyChatEvents(body.rows));
+    if (Array.isArray(body.rows) && body.rows.length) {
+      this.takeChat(body.rows, 'sync note: chat messages').catch(() => { if (body.chat && !this.stopped) this.hint('chat', String(body.chat)); });
+    }
     if (body.shared && (body.more || !Array.isArray(body.records))) this.hint('shared', String(body.shared));
     if (body.chat && (body.more || !Array.isArray(body.rows))) this.hint('chat', String(body.chat));
     if ('shared' in due || 'chat' in due) this.kick?.();
@@ -793,28 +977,34 @@ export class Peers {
   }
 
   start() {
+    // What an older version stored here gets the plain words too.
+    const known = this.settings(), old = peer => peer.error && peer.plain !== peer.error;
+    if (known.peers.some(old)) this.save({ peers: known.peers.map(peer => old(peer) ? { ...peer, error: READ_FAILED, plain: READ_FAILED } : peer) });
     this.pendingCommands(); this.watchChats(); this.refreshSecure();
     const bounded = (step, ms = this.stepMs ?? STEP_MS) => Promise.race([Promise.resolve().then(step).catch(() => {}), new Promise(resolve => { const timer = setTimeout(resolve, ms); timer.unref?.(); })]);
     const tick = async () => {
       for (const peer of this.settings().peers) {
         if (this.timers.get(peer.id) > Date.now()) continue;
         await bounded(() => this.pullFrom(peer));
-        this.timers.set(peer.id, Date.now() + (this.direct(peer.id) ? 2500 : 10000));
+        this.timers.set(peer.id, Date.now() + Math.max(this.saveWait(peer.id), this.direct(peer.id) ? 2500 : 10000));
       }
       this.desk.phoneRelay?.ensure?.();
       const linked = this.linked(), safety = linked && !this.quietPeer() ? SAFETY_MS : FALLBACK_MS, due = this.due ||= {}, catchUp = this.catchUp; this.catchUp = false;
-      for (const [part, pull] of [['shared', options => this.pullTurso(options)], ['chat', options => this.pullChats(options)]]) {
+      for (const [part, pull] of [['shared', options => this.pullTurso(options)], ['chat', options => this.pullChats(options).catch(error => { this.logCause('chat', 'Reading chat messages from the cloud failed', error); throw error; })]]) {
+        // A look that takes longer than this loop waits for it goes on by itself. A second one beside it would read the same pages.
+        const looks = this.looks ||= {}; if (part === 'chat' && looks.chat) continue;
         const timer = part === 'shared' ? 'turso' : 'chat', from = due[part], more = this.more ||= {}, cursor = this.cursor ||= {}, after = cursor[part];
         const read = async options => {
           const reading = this.reading ||= {}, late = this.lateHint ||= {};
           reading[part] = true; delete late[part];
           let result;
-          try { result = await bounded(async () => { const answer = await pull(options); return answer === false ? null : answer && typeof answer === 'object' ? answer : { done: true }; }); }
+          try { result = await bounded(async () => { looks[part] = Promise.resolve(pull(options)); const answer = await looks[part].finally(() => { delete looks[part]; }); return answer === false ? null : answer && typeof answer === 'object' ? answer : { done: true }; }); }
           finally { reading[part] = false; doing(''); }
-          const later = late[part]; delete late[part];
+          const later = late[part], wait = this.saveWait(part); delete late[part];
           if (result?.done) { delete cursor[part]; if (due[part] === from) delete due[part]; }
           else if (result?.next) { cursor[part] = String(result.next); due[part] ||= String(result.next); more[part] = Date.now() + (this.moreMs ?? MORE_MS); }
           if (later) this.hint(part, later);
+          if (wait) more[part] = Date.now() + wait;
         };
         const options = after ? { after } : from ? { from } : undefined;
         if (catchUp || (this.timers.get(timer) || 0) <= Date.now()) { this.timers.set(timer, Date.now() + safety); await read(options); }
@@ -824,14 +1014,15 @@ export class Peers {
       if ((this.timers.get('chatpush') || 0) <= Date.now()) { this.timers.set('chatpush', Date.now() + 60000); await bounded(async () => { step('sync: settling split chats', () => this.desk.chatSplits?.settleAll()); await this.desk.chatSplits?.detect(); step('sync: pushing chat messages', () => this.pushChats()); }); }
       if (this.tasksArrived || (this.timers.get('tasks') || 0) <= Date.now()) { this.tasksArrived = false; this.timers.set('tasks', Date.now() + 60000); await bounded(() => this.desk.localTasks?.settle()); }
       if ((this.timers.get('commands') || 0) <= Date.now()) { this.timers.set('commands', Date.now() + 3000); this.pendingCommands(); }
-      if (this.store.cloud?.ready && (this.timers.get('sweep') || 0) <= Date.now()) { this.timers.set('sweep', Date.now() + SWEEP_MS); await bounded(() => this.sweepCommands()); }
+      if (this.store.cloud?.ready && (this.timers.get('sweep') || 0) <= Date.now()) { this.timers.set('sweep', Date.now() + SWEEP_MS); await bounded(() => this.sweepCommands().catch(error => this.logCause('commands', 'Looking for messages from the cloud failed', error))); }
       const cloud = this.store.cloud?.ready, changed = cloud && this.sentStatus !== undefined && statusKey(this.mineStatus()) !== this.sentStatus;
-      if (linked && (changed || (this.timers.get('beat') || 0) <= Date.now())) { this.timers.set('beat', Date.now() + BEAT_MS); const agents = this.mineStatus(); if (this.note({ p: { name: this.self.name, agents } })) this.sentStatus = statusKey(agents); }
+      if (linked && (changed || (this.timers.get('beat') || 0) <= Date.now())) { this.timers.set('beat', Date.now() + BEAT_MS); const agents = this.mineStatus(); if (this.beat({ name: this.self.name, agents })) this.sentStatus = statusKey(agents); }
       if (changed || catchUp || (this.timers.get('presence') || 0) <= Date.now()) {
         const read = !linked || catchUp || this.quietPeer() || (this.timers.get('presence') || 0) <= Date.now();
         this.timers.set('presence', Date.now() + (linked ? CLOUD_BEAT_MS : 30000)); this.timers.set('look', Date.now() + LOOK_MS); await bounded(() => this.presence({ read }));
       }
       else if (cloud && (this.timers.get('look') || 0) <= Date.now() && (linked ? this.quietPeer() : [...(this.cloudSeen?.keys() || [])].some(node => this.seen(node)))) { this.timers.set('look', Date.now() + LOOK_MS); await bounded(() => this.presence({ write: false })); }
+      if ((this.timers.get('files') || 0) <= Date.now()) { this.timers.set('files', Date.now() + 60000); await bounded(() => this.writeFiles()); }
       if ((this.timers.get('secure') || 0) <= Date.now()) { this.timers.set('secure', Date.now() + 300000); void this.https.check(); }
     };
     const run = () => { if (this.ticking) { this.again = true; return; } this.ticking = true; void tick().finally(() => { this.ticking = false; if (this.again) { this.again = false; run(); } }); };
@@ -840,14 +1031,14 @@ export class Peers {
     this.loop = setInterval(run, 1000);
     this.loop.unref?.();
   }
-  stop() { clearInterval(this.loop); this.stopped = true; if (this.store.cloud?.onUploaded) this.store.cloud.onUploaded = null; }
+  stop() { clearInterval(this.loop); clearTimeout(this.noteTimer); this.stopped = true; if (this.store.cloud?.onUploaded) this.store.cloud.onUploaded = null; }
   selfUrl() { return this.port ? this.addresses(this.port).find(address => address.startsWith('http://')) || '' : ''; }
   async http(peer, method, route, data) {
     const response = await fetch(`${peer.url}${route}`, { method, signal: AbortSignal.timeout(6000),
       headers: { 'content-type': 'application/json', 'x-rex-desk': '1', 'x-rex-peer-key': this.key(), 'x-rex-peer-node': this.self.id, 'x-rex-peer-name': encodeURIComponent(this.self.name), 'x-rex-peer-url': this.selfUrl() },
       body: data === undefined || method === 'GET' ? undefined : JSON.stringify(data) });
-    const text = await response.text(); let answer = {}; try { answer = text ? JSON.parse(text) : {}; } catch { throw new Error(`${peer.url} is not a Rex Desk.`); }
-    if (response.status === 401) throw new Error('That computer has a different key. Copy the key from it and press Join.');
+    const text = await response.text(); let answer = {}; try { answer = text ? JSON.parse(text) : {}; } catch { throw plainError(`${peer.url} is not a Rex Desk.`); }
+    if (response.status === 401) throw plainError('That computer has a different key. Copy the key from it and press Join.');
     if (!response.ok) throw new Error(answer.error || `${peer.url} answered ${response.status}.`);
     return answer;
   }

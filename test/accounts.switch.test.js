@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { Store } from '../src/store.js';
 import { Desk } from '../src/coordinator.js';
-import { canonical, AgentProfiles, inheritedProfile } from '../src/agents.js';
+import { canonical, AgentProfiles, carrySession, inheritedProfile } from '../src/agents.js';
 import { temporary } from './helpers.js';
 
 test('a turn cut off by a usage limit moves to another signed-in Claude account and continues', async () => {
@@ -53,6 +53,69 @@ test('an agent moved to another Claude account takes its conversation along', as
   assert.equal(carrySession('abc', cwd, second, { profiles }), false, 'already there, nothing to copy');
   assert.equal(carrySession('missing', cwd, second, { profiles }), false);
   assert.ok(!existsSync(pathModule.join(second, 'projects', folder, 'missing.jsonl')));
+});
+
+// Two Claude accounts on one computer, each with its own folder of talks.
+function claudeAccounts() {
+  const root = temporary('carry'), cwd = path.join(root, 'work'), folder = path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-');
+  const first = path.join(root, 'first'), second = path.join(root, 'second'), file = (account, name = 'abc.jsonl') => path.join(account, 'projects', folder, name);
+  const write = (account, text, minutesAgo, name) => { const target = file(account, name), at = new Date(Date.now() - minutesAgo * 60000); mkdirSync(path.dirname(target), { recursive: true }); writeFileSync(target, text); utimesSync(target, at, at); };
+  return { first, second, file, write, read: (account, name) => readFileSync(file(account, name), 'utf8'), names: account => readdirSync(path.dirname(file(account))).sort(),
+    carry: (account, options) => carrySession('abc', cwd, account, { profiles: [{ profile: first }, { profile: second }], ...options }) };
+}
+
+test('an agent that comes back to an account it used before remembers what was said in between', () => {
+  const { first, second, file, write, read, names, carry } = claudeAccounts();
+  write(first, 'one\ntwo\nonly here\n', 600); write(second, 'one\ntwo\nthree\nfour\n', 1);
+  assert.equal(carry(first), true);
+  assert.equal(read(first), 'one\ntwo\nthree\nfour\n', 'the talk written last counts');
+  assert.equal(read(first, 'abc.older.jsonl'), 'one\ntwo\nonly here\n', 'nothing is thrown away');
+  assert.equal(read(second), 'one\ntwo\nthree\nfour\n');
+  appendFileSync(file(first), 'five\n');
+  assert.equal(carry(second), false, 'both accounts hold the same file, nothing to bring');
+  assert.equal(read(second), 'one\ntwo\nthree\nfour\nfive\n');
+  assert.deepEqual([names(first), names(second)], [['abc.jsonl', 'abc.older.jsonl'], ['abc.jsonl']]);
+});
+
+test('an account whose own talk is the newest keeps it', () => {
+  const { first, second, write, read, names, carry } = claudeAccounts();
+  write(first, 'one\n', 600); write(second, 'one\ntwo\n', 1);
+  assert.equal(carry(second), false);
+  assert.equal(read(second), 'one\ntwo\n');
+  assert.deepEqual(names(second), ['abc.jsonl']);
+});
+
+test('where one file cannot have two names the talk is copied, and the side written last still counts', () => {
+  const { first, second, write, read, carry } = claudeAccounts(), link = () => { throw Object.assign(new Error('cross-device link not permitted'), { code: 'EXDEV' }); };
+  write(first, 'one\n', 30.0001);
+  assert.equal(carry(second, { link }), true);
+  assert.equal(carry(second, { link }), false, 'the copy is as new as the first one');
+  assert.equal(carry(first, { link }), false);
+  write(second, 'one\ntwo\n', 5);
+  assert.equal(carry(first, { link }), true);
+  assert.equal(read(first), 'one\ntwo\n');
+  write(first, 'one\ntwo\nthree\n', 1);
+  assert.equal(carry(second, { link }), true);
+  assert.equal(read(second), 'one\ntwo\nthree\n');
+});
+
+test('when the newer talk cannot be brought, the one that was there stays in its place', () => {
+  const { first, second, write, read, names, carry } = claudeAccounts();
+  write(first, 'one\n', 600); write(second, 'one\ntwo\n', 1);
+  assert.throws(() => carry(first, { link: () => {} }));
+  assert.equal(read(first), 'one\n');
+  assert.deepEqual(names(first), ['abc.jsonl']);
+});
+
+test('the helpers of a chat come along, also one that started later on the other account', () => {
+  const { first, second, file, write, read, carry } = claudeAccounts(), one = 'abc/subagents/agent-1.jsonl', two = 'abc/subagents/agent-2.jsonl', output = 'abc/tool-results/long.txt';
+  write(first, 'talk\n', 5); write(first, 'helper one\n', 5, one); write(first, 'a long answer\n', 5, output);
+  assert.equal(carry(second), true);
+  assert.deepEqual([read(second, one), read(second, output)], ['helper one\n', 'a long answer\n']);
+  const later = new Date(Date.now() + 60000); write(second, 'helper two\n', 0, two); utimesSync(path.dirname(file(second, two)), later, later);
+  assert.equal(carry(first), false, 'the talk itself is the same file');
+  assert.equal(read(first, two), 'helper two\n');
+  assert.ok(!existsSync(file(first, 'abc/subagents/agent-1.older.jsonl')));
 });
 
 test('a Codex turn cut off by a usage limit moves to another signed-in Codex account and continues with a handoff', async () => {
@@ -197,13 +260,13 @@ test('a Claude chat whose earlier conversation is gone starts fresh with a hando
   const desk = new Desk(store, { root: temporary('root'), memoryDirectory: temporary('memory'),
     runnerFactory: options => ({ start: async prompt => {
       turns.push({ prompt, sessionId: options.run.sessionId });
-      if (options.run.sessionId === '83419032-61d0-43e0-9fdb-66ebd828b76a') throw new Error('Claude Code returned an error result: No conversation found with session ID: 83419032-61d0-43e0-9fdb-66ebd828b76a');
+      if (options.run.sessionId === '00000000-0000-4000-8000-000000000001') throw new Error('Claude Code returned an error result: No conversation found with session ID: 00000000-0000-4000-8000-000000000001');
       options.event('agent-text', { text: 'Done.' });
     }, interrupt() {}, close() {} }) });
   const waitFor = async predicate => { for (let attempt = 0; attempt < 200; attempt++) { if (predicate()) return; await new Promise(resolve => setTimeout(resolve, 25)); } throw new Error('timed out'); };
   const run = await desk.startMain({ prompt: 'Hello' });
   await waitFor(() => desk.run(run.id).state === 'finished');
-  store.put('run', run.id, { ...desk.run(run.id), sessionId: '83419032-61d0-43e0-9fdb-66ebd828b76a' });
+  store.put('run', run.id, { ...desk.run(run.id), sessionId: '00000000-0000-4000-8000-000000000001' });
   await desk.resume(run.id, { prompt: 'Are you there?' });
   await waitFor(() => turns.length === 3 && desk.run(run.id).state === 'finished');
   assert.ok(!turns[2].sessionId, 'the retry starts a fresh session');
@@ -211,5 +274,22 @@ test('a Claude chat whose earlier conversation is gone starts fresh with a hando
   assert.ok(store.events(run.id, { limit: 100 }).some(event => event.kind === 'account-switched' && event.why === 'session-lost'), 'the person is told in one line');
   assert.ok(!store.events(run.id, { limit: 100 }).some(event => event.kind === 'error'), 'no error left in the chat');
   assert.equal(desk.run(run.id).sessionLostRetry, undefined);
+  desk.closed = true;
+});
+
+test('a limit that is hit while no page is open: the account is asked once, so the chat knows when it ends, and it still counts as empty', async () => {
+  const store = new Store(temporary('acct-ask')), desk = new Desk(store, { root: temporary('root'), memoryDirectory: temporary('memory'), runnerFactory: () => ({ start: async () => {}, interrupt() {}, close() {} }) });
+  const { accounts } = threeAccounts(store, desk), [first] = accounts, ends = Date.now() + 3 * 86400000, asked = [], started = new Date(Date.now() - 5000).toISOString();
+  writeFileSync(path.join(first, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'made-up' } }));
+  desk.limitsFetcher = async url => { asked.push(url); return { ok: true, json: async () => ({ five_hour: { utilization: 30, resets_at: new Date(Date.now() + 3600000).toISOString() }, seven_day: { utilization: 99.4, resets_at: new Date(ends).toISOString() } }) }; };
+  store.saveConfig({ ...store.publicConfig(), agentProfiles: { claude: first } }); store.put('accounts', 'auto', { id: 'auto', off: true });
+  store.put('run', 'one', { id: 'one', role: 'coordinator', main: true, provider: 'claude', state: 'running', turnStartedAt: started, turnAccount: first, createdAt: started });
+  desk.recordUsage('claude', first, { rateLimitType: 'seven_day', status: 'rejected', resetsAt: ends });
+  store.event('one', 'agent-text', { text: "You've hit your weekly limit · resets Thu 9am" }, true);
+  assert.deepEqual(asked, [], 'not before a limit is hit');
+  assert.equal((await desk.switchIfLimited('one')).wait, true); assert.equal(asked.length, 1);
+  assert.equal(store.get('accounts', 'limited').until[keyOf(first)], ends);
+  const { windows } = store.get('usage', `claude:${first}`); assert.equal(windows.seven_day.status, 'rejected'); assert.equal(windows.five_hour.used, 30);
+  store.event('one', 'agent-text', { text: 'Claude AI usage limit reached.' }, true); await desk.switchIfLimited('one'); assert.equal(asked.length, 1, 'the answer is still fresh');
   desk.closed = true;
 });

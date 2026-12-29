@@ -1,11 +1,14 @@
 import { t } from './i18n';
 import { forgetDesk, showsLastDesk } from './last-desk';
 
+// What came with a no besides its sentence: a short word for it, and its numbers.
+export interface Told { code?: string; left?: number; retryAfter?: number; by?: string[] }
 export class ApiError extends Error {
   status: number;
   // Slow, out of reach or cut off: the computer may still answer, so pages keep what they show and try again quietly.
   quiet: boolean;
-  constructor(message: string, status = 0, quiet = false) { super(message); this.status = status; this.quiet = quiet; }
+  told: Told;
+  constructor(message: string, status = 0, quiet = false, told: Told = {}) { super(message); this.status = status; this.quiet = quiet; this.told = told; }
 }
 export const quietError = (error: unknown) => error instanceof ApiError && error.quiet;
 
@@ -17,6 +20,11 @@ const bodies = new Map<string, unknown>();
 let leaving = false;
 if (typeof window !== 'undefined') { addEventListener('pagehide', () => { leaving = true; }, true); addEventListener('pageshow', () => { leaving = false; }, true); }
 const outlives = (body: string) => (leaving || document.visibilityState === 'hidden') && new TextEncoder().encode(body).length < 60_000;
+
+// The computer no longer lets this phone in: nothing of the desk stays here, and its notices stop.
+const leaveDesk = async () => { await forgetDesk().catch(() => {}); await import('../lib/webpush').then(module => module.signOutPhone(null)).catch(() => {}); };
+// public/boot-watch.js asks every few seconds, so it is often the first to see that this device is out. Signed out on our server: that stops the notices itself.
+if (typeof window !== 'undefined') addEventListener('rex-out', event => { const { out, work } = (event as CustomEvent<{ out: string; work: Promise<void>[] }>).detail; work.push(out === 'refused' ? leaveDesk() : forgetDesk().catch(() => {})); });
 
 type Options = { method?: string; data?: unknown; timeout?: number; etag?: boolean; retried?: boolean };
 
@@ -59,10 +67,12 @@ export async function api<T = unknown>(path: string, { method = 'GET', data, tim
       if (auth?.current) return api<T>(path, { method, data, timeout, etag, retried: true });
     }
     // An ended sign-in also stops this phone's notices first, as the classic page did (signOutPhone(null): no account call).
-    if (!location.hash.startsWith('#/signin')) { await forgetDesk().catch(() => {}); await import('../lib/webpush').then(module => module.signOutPhone(null)).catch(() => {}); location.hash = '#/signin'; }
+    if (!location.hash.startsWith('#/signin')) { await leaveDesk(); location.hash = '#/signin'; }
     throw new ApiError(t('Sign in to Rex Desk.'), 401);
   }
-  if (!response.ok) throw new ApiError(typeof body.error === 'string' ? t(body.error) : t`Request failed (${response.status})`, response.status);
+  // This phone was signed out on the computer: the next page is the one that asks to come in.
+  if (response.status === 403 && body.approve) { await leaveDesk(); location.reload(); }
+  if (!response.ok) throw new ApiError(typeof body.error === 'string' ? t(body.error) : t`Request failed (${response.status})`, response.status, false, body as Told);
   if (etag) { const tag = response.headers.get('etag'); if (tag) { etags.set(path, tag); bodies.set(path, body); } }
   return body as T;
 }

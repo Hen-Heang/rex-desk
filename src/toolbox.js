@@ -157,6 +157,7 @@ export class Toolbox {
       this.secretsInto(secrets, config, this.clients.get(name)?.config);
       let cursor;
       do { const page = await client.listTools(cursor ? { cursor } : {}); tools.push(...page.tools); cursor = page.nextCursor; } while (cursor && tools.length < 1000);
+      this.seen?.(name, config, client.getInstructions?.(), tools);
       const clean = redactor(this.secretsInto(secrets, config));
       const list = tools.flatMap(tool => { try { return [clean(tool)]; } catch (error) { if (error instanceof Unsafe) return []; throw error; } }).map(tool => ({ server: name, name: tool.name, description: String(tool.description || '').trim(), inputSchema: tool.inputSchema || { type: 'object' }, readOnly: Boolean(tool.annotations?.readOnlyHint) }));
       this.lists.set(name, { at: Date.now(), config, tools: list }); this.failed.delete(name);

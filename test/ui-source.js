@@ -9,12 +9,11 @@ const MOVED = {
   'chat-glass.js': ['ui/src/routes/__root.tsx', 'ui/src/classic/skins.ts'],
   'chat-composer.js': ['ui/src/components/chat/composer.tsx', 'ui/src/components/chat/voice.tsx', 'ui/src/components/chat/options.tsx'],
   'chat-settings.js': () => dir('ui/src/features/settings'),
-  'chat-tour.js': ['ui/src/classic/tour.tsx', 'ui/src/features/settings/tour.ts'],
-  'chat-firstrun.js': ['ui/src/classic/firstrun.tsx'],
+  'chat-firstrun.js': ['ui/src/features/welcome/ai-step.tsx'],
   'chat-devices.js': ['ui/src/features/pages/devices.tsx'],
   'chat-exp.js': ['ui/src/features/pages/exp.tsx'],
   'chat-agents.js': () => [...dir('ui/src/features/agents'), 'ui/src/components/chat/extras.tsx'],
-  'chat-sidebar.js': ['ui/src/classic/rail.tsx'],
+  'chat-sidebar.js': ['rail', 'rail-bar', 'desks', 'meetings', 'rows'].map(name => `ui/src/classic/${name}.tsx`),
   'chat-inbox.js': ['ui/src/components/tasks/inbox.tsx', 'ui/src/lib/inbox.ts'],
   'ui-files-window': ['ui/src/components/files/window.tsx'],
   'chat-activity.js': ['ui/src/components/chat/activity.tsx'],
@@ -50,7 +49,11 @@ const MOVED = {
   'files-window.js': ['ui/src/components/files/window.tsx', 'ui/src/main.tsx'],
   'chat-voice': ['ui/src/components/chat/voice.tsx'],
 };
+// lint/tests-for.mjs asks this too.
+export function filesOf(name) {
+  const moved = MOVED[name];
+  return typeof moved === 'function' ? moved() : moved || [`public/${name}`];
+}
 export function source(file) {
-  const moved = MOVED[file], files = typeof moved === 'function' ? moved() : moved || [`public/${file}`];
-  return files.filter(name => existsSync(new URL(`../${name}`, import.meta.url))).map(name => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')).join('\n');
+  return filesOf(file).filter(name => existsSync(new URL(`../${name}`, import.meta.url))).map(name => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')).join('\n');
 }

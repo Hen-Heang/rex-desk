@@ -1,6 +1,6 @@
 import { ProfilePopHost } from '../features/agents/pop-host';
 import { cardState, updateDeferred, updateShow, watchCard } from '../lib/update';
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Outlet, createRootRouteWithContext, useRouterState } from '@tanstack/react-router';
 import type { QueryClient } from '@tanstack/react-query';
 import { useIsRestoring } from '@tanstack/react-query';
@@ -9,6 +9,7 @@ import { ErrorView, NotFound, PageSkeleton } from '../components/views';
 import { t } from '../lib/i18n';
 import { workingCount } from '../lib/clones';
 import { useSnapshot } from '../lib/query';
+import { lookWhenFront } from '../lib/signing';
 import { bootMarkup } from '../lib/boot';
 import { useUi } from '../lib/ui-store';
 import { useTaskUi } from '../lib/task-store';
@@ -17,14 +18,17 @@ import { Rail } from '../classic/rail';
 import { usePaneKeys, usePanes } from '../classic/panes';
 import { LeadButtons } from '../classic/stage';
 import { useKeyboard } from '../lib/keyboard';
-import { TourGate } from '../classic/tour';
+import { WelcomeGate } from '../features/welcome/gate';
 import { StarCard } from '../components/star';
 import { OverlayHost } from '../components/overlay';
 import { Palette } from '../components/palette';
 import { KeysHelp } from '../components/keys-help';
+import { TerminalWindow } from '../components/terminal/window';
+import { terminalsHere } from '../lib/terminals';
 import { Study, StudyWindow, studyWindowHere } from '../components/study';
 import { SyncNote, UpdateCard } from '../components/update';
 import { NoticesHost, toggleNotices } from '../components/notices';
+import { PhoneDoor } from '../components/phone-door';
 import { TopPin } from '../components/chat/head';
 import { AwayWords, BarNotes, InNoteSlot, NoteBar, NoteSlot, noteTab } from '../components/desk-note';
 import { SolidSlider } from '../components/solid-slider';
@@ -59,6 +63,7 @@ function Shell({ children }: { children?: React.ReactNode }) {
   return <FirstDesk><SignedIn path={path}>{children}</SignedIn></FirstDesk>;
 }
 
+const LockFirst = lazy(() => import('../features/settings/lock-first'));
 // Until the desk answers once (a slow start after an update can take a while), the start screen stays: never an empty desk or an error.
 function FirstDesk({ children }: { children: React.ReactNode }) {
   const { data, isError, refetch } = useSnapshot();
@@ -83,10 +88,13 @@ function SignedIn({ children, path }: { path: string; children?: React.ReactNode
   const { data: snap } = useSnapshot();
   const detached = useDetached(), chat = chatKey(path, mainRunOf(snap));
   useKeyboard(path, chat);
+  useEffect(lookWhenFront, []);
   const [listFirst] = useState(startsOnList);
   const first = useRef(true);
   useEffect(() => { if (first.current) { first.current = false; return; } document.querySelector('.chat-shell')?.classList.remove('show-rail'); }, [path]);
-  const away = !detachedHere && chat && detached.has(chat);
+  // The address changes first and the page on screen follows once the next one has loaded: until then a chat with its own window must not show its message box here.
+  const shown = useRouterState({ select: state => state.matches.at(-1)?.pathname || state.location.pathname });
+  const away = detachedHere ? '' : [chat, chatKey(shown, mainRunOf(snap))].find(key => key && detached.has(key)) || '';
   // Anything that still navigates this chat window away (a key, the palette, code) goes to the main window, and this one stays on its chat.
   useEffect(() => {
     if (!leavesChat(path)) return;
@@ -98,20 +106,23 @@ function SignedIn({ children, path }: { path: string; children?: React.ReactNode
       {detachedHere ? <DetachedFrame chat={chat} /> : <><WinBar /><RailEdge /></>}
       {winBarKind() ? null : <NoteBar />}
       <div className={`chat-shell${listFirst ? ' show-rail' : ''}`}>
-        {detachedHere ? null : <aside data-feature="rail" className="rail" id="rail"><Rail /></aside>}
-        <main className="stage" id="stage">{away ? <DetachedNote chat={chat} name={chatName(snap, chat)} /> : children ?? <Outlet />}</main>
+        {detachedHere ? null : <aside data-feature="rail" data-spot="list" className="rail" id="rail"><Rail /></aside>}
+        <main className="stage" id="stage">{away ? <DetachedNote chat={away} name={chatName(snap, away)} /> : children ?? <Outlet />}</main>
       </div>
       <ProfilePopHost />
       <Offline />
-      <TourGate />
+      {snap?.lockFirst ? <Suspense fallback={null}><LockFirst /></Suspense> : null}
+      <WelcomeGate />
       {document.documentElement.classList.contains('embed') ? null : <StarCard />}
       <OverlayHost />
       <Palette />
       <KeysHelp />
+      {terminalsHere() && !detachedHere && !document.documentElement.classList.contains('embed') ? <TerminalWindow path={path} /> : null}
       <Study />
       <UpdateCard />
       {winBarKind() ? null : <SyncNote />}
       <NoticesHost />
+      {document.documentElement.classList.contains('embed') ? null : <PhoneDoor />}
       <div id="toast" role="status" aria-live="polite" className={toast ? `on${toast.bad ? ' bad' : ''}${toast.action ? ' has-action' : ''}` : ''}><span>{toast?.text || ''}</span>{toast?.action ? <button type="button" className="toast-act" onClick={() => { const run = toast.action!.run; useUi.setState({ toast: null }); run(); }}>{toast.action.label}</button> : null}</div>
     </>
   );

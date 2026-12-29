@@ -28,7 +28,7 @@ const SPACING = new Set([0, 1, 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 4
 const RADIUS = new Set([0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 999, 9999]);
 const COLOR = /(?:^|[\s:'"(,=])(#[0-9a-fA-F]{3,4}|#[0-9a-fA-F]{6}|#[0-9a-fA-F]{8})(?![\w-])|\b(?:rgba?|hsla?)\(\s*\d/;
 const COLOR_PLACE = /color|background|border|fill|stroke|shadow|outline|caret|accent|[:=]\s*['"]?#/i;
-const DECORATION = /(?:linear|radial|conic)-gradient\(|(?<![.\w])blur\(|backdrop-?filter|backdropFilter|text-?shadow|textShadow|box-?[sS]hadow[^;\n]*\b0 0 (?:[2-9]\d|1[2-9])px/;
+const DECORATION = /(?:linear|radial|conic)-gradient\(|(?<![.\w])blur\(|backdrop-?filter(?!\s*:\s*none)|backdropFilter|text-?shadow|textShadow|box-?[sS]hadow[^;\n]*\b0 0 (?:[2-9]\d|1[2-9])px/;
 const SPACE_PROP = /(?:^|[\s{;'"])(margin|padding|gap|row-gap|column-gap|rowGap|columnGap)(?:-(?:top|right|bottom|left|inline|block))?(?:Top|Right|Bottom|Left)?\s*:\s*([^;}\n,]+)/g;
 const RADIUS_PROP = /(?:^|[\s{;'"])(border-radius|borderRadius)\s*:\s*([^;}\n,]+)/g;
 const PX = /(-?\d+(?:\.\d+)?)px/g;
@@ -37,7 +37,7 @@ const CAPPED = /max-width\s*:\s*(?!none\b)|maxWidth\s*:\s*(?!['"]none)|\bmax-w-/
 const SIDES_AUTO = /margin\s*:\s*['"]?(?:auto|[^;'"}\n]*?\s+auto(?:\s+[^;'"}\s]+)?)\s*['"]?\s*(?:[;,}\n]|$)|margin-?[iI]nline\s*:\s*['"]?auto\b|\bmx-auto\b/;
 const BOTH_SIDES = /margin-?(?:left|Left)\s*:\s*['"]?auto\b[\s\S]*margin-?(?:right|Right)\s*:\s*['"]?auto\b|margin-?(?:right|Right)\s*:\s*['"]?auto\b[\s\S]*margin-?(?:left|Left)\s*:\s*['"]?auto\b/;
 const LAYOUT_REASON = /(?:\/\/|\/\*)\s*layout:\s*\S.{8,}/;
-const LAYOUT_CSS = ['public/chat.css', 'public/chat-groups.css', 'public/glass.css', 'public/playbook.css', 'public/themes.css'];
+const LAYOUT_CSS = ['public/chat.css', 'public/chat-groups.css', 'public/glass.css', 'public/playbook.css', 'public/sidebar.css', 'public/themes.css'];
 
 const id = (file, rule, text) => createHash('sha1').update(`${file}|${rule}|${text.replace(/\s+/g, ' ').trim()}`).digest('hex').slice(0, 10);
 const files = (directory, out = []) => {

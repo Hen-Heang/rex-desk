@@ -9,7 +9,9 @@ import { useQueryClient } from '@tanstack/react-query';
 import { api } from '../../lib/api';
 import { nav } from '../../classic/open';
 import { phone } from '../../lib/keyboard';
-import { useFiles } from '../files/window';
+import { openFile, saveFile, showList, unsavedFile, useFiles } from '../files/window';
+import { FolderIcon, openFolder, useProject, useSnap } from '../files/list';
+import { addRef, dropRef, holdRefs, refPath, refsOf, refTag, setRefs, useRefs, useRefsOf, type Ref } from '../../lib/refs';
 
 // A hint, not a card: it never hands off by itself (public/chat-composer.js handoffHintHtml).
 function HandoffHint({ run }: { run?: { id: string; handoffHint?: string } | null }) {
@@ -51,7 +53,12 @@ export type Tag = { name: string; hint?: string };
 const DRAFTS = 'rex-drafts';
 const drafts = new Map<string, string>((() => { try { return Object.entries(JSON.parse(sessionStorage.getItem(DRAFTS) || '{}')).filter(([, text]) => typeof text === 'string') as [string, string][]; } catch { return []; } })());
 let draftsTimer = 0;
-const saveDrafts = () => { clearTimeout(draftsTimer); try { sessionStorage.setItem(DRAFTS, JSON.stringify(Object.fromEntries([...drafts].filter(([, text]) => text)))); } catch { /* storage full or blocked */ } };
+// Words that left the box and are not sent yet: a page that loads again right then finds them in the box.
+const onTheWay = new Map<string, string>();
+const joined = (first: string, then: string) => !then.trim() ? first : first.trim() ? `${first.trimEnd()}\n${then}` : then;
+// The box on the screen for each chat, so what comes back shows there.
+const boxes = new Map<string, (text: string, files: Upload[], spoken: boolean) => void>();
+const saveDrafts = () => { clearTimeout(draftsTimer); try { sessionStorage.setItem(DRAFTS, JSON.stringify(Object.fromEntries([...new Set([...drafts.keys(), ...onTheWay.keys()])].map(chat => [chat, joined(onTheWay.get(chat) || '', drafts.get(chat) || '')]).filter(([, text]) => text)))); } catch { /* storage full or blocked */ } };
 const keepDrafts = () => { clearTimeout(draftsTimer); draftsTimer = window.setTimeout(saveDrafts, 300); };
 addEventListener('pagehide', saveDrafts);
 export const setDraft = (chatKey: string, text: string) => { drafts.set(chatKey, text); keepDrafts(); };
@@ -61,10 +68,17 @@ const uploadsOf = (paths: string[]): Upload[] => paths.map(path => ({ name: name
 export const putBack = (chatKey: string, text: string, paths: string[] = []) => { setDraft(chatKey, text); returned.set(chatKey, uploadsOf(paths)); };
 // Files saved with an unfinished answer show in its box again, unless the box already knows better.
 export const seedFiles = (chatKey: string, paths: string[]) => { if (paths.length && !returned.has(chatKey)) returned.set(chatKey, uploadsOf(paths)); };
+/** Words a button elsewhere in the window puts into the box, behind what stands there. The person sends them. */
+export function addWords(chatKey: string, text: string) {
+  const whole = joined(drafts.get(chatKey) || '', text), show = boxes.get(chatKey);
+  if (show) show(whole, [], false); else setDraft(chatKey, whole);
+}
 // What was left in a box that is not on the screen now.
 export const leftIn = (chatKey: string) => ({ text: (drafts.get(chatKey) || '').trim(), files: (returned.get(chatKey) || []).filter(file => file.path).map(file => file.path) });
 // For a page whose own buttons answer too: what is still in the box, and emptying it once it went along.
 export type BoxHandle = { read: () => { text: string; files: string[]; uploading: boolean }; clear: () => void };
+// A slow line must not hold a message back: without an answer in this time it goes as it is.
+const THERE_MS = 4000;
 const IMAGE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
 async function upload(file: File): Promise<Upload> {
@@ -87,6 +101,9 @@ export function Composer({ chatKey, placeholder, disabled = false, commands, onS
   const box = useRef<HTMLTextAreaElement>(null), picker = useRef<HTMLInputElement>(null), shell = useRef<HTMLDivElement>(null);
   const [text, setText] = useState(() => drafts.get(chatKey) || '');
   const [files, setFiles] = useState<Upload[]>([]);
+  // A second box on the screen (a question, a task) takes copies only: the list adds to the chat's own box.
+  const refs = useRefsOf(embedded ? '' : chatKey), { own, away } = useProject(refs.length > 0), snap = useSnap();
+  useFiles(state => refs.length ? state.rev : 0);
   const [busy, setBusy] = useState(false);
   const [pick, setPick] = useState(0);
   const [plusOpen, setPlusOpen] = useState(false);
@@ -140,18 +157,35 @@ export function Composer({ chatKey, placeholder, disabled = false, commands, onS
   }, [live]);
   const spoken = (words: string) => { live.onText(words); if (words) dictated.current = true; };
   const hint = useVoiceHint();
-  useHoldToTalk({ enabled: !embedded && !text && !files.length && !disabled && !matches.length, box, anchor: shell, onStart: live.onStart, onLive: live.onLive, onText: spoken });
+  useHoldToTalk({ enabled: !embedded && !text && !files.length && !refs.length && !disabled && !matches.length, box, anchor: shell, onStart: live.onStart, onLive: live.onLive, onText: spoken });
 
   async function add(list: FileList | File[]) {
+    let all = true;
     for (const file of Array.from(list)) {
       const entry: Upload = { name: file.name || 'pasted-file', path: '' };
       setFiles(current => [...current, entry]);
       try { const done = await upload(file); setFiles(current => current.map(item => item === entry ? done : item)); }
-      catch (error) { setFiles(current => current.filter(item => item !== entry)); say((error as Error).message, true); }
+      catch (error) { setFiles(current => current.filter(item => item !== entry)); say((error as Error).message, true); all = false; }
     }
+    return all;
   }
 
-  const empty = () => { endDictation(); live.reset(); change(''); setFiles([]); returned.delete(chatKey); inside.current = { text: '', files: [] }; };
+  const show = useRef((_text: string, _files: Upload[], _spoken: boolean) => {});
+  show.current = (value, more, spokenIn) => { change(value); setFiles(current => [...more, ...current]); if (spokenIn) dictated.current = true; };
+  useEffect(() => {
+    if (embedded) return;
+    const mine = (...what: Parameters<typeof show.current>) => show.current(...what); boxes.set(chatKey, mine);
+    return () => { if (boxes.get(chatKey) === mine) boxes.delete(chatKey); };
+  }, [chatKey, embedded]);
+
+  const take = useRef(add); take.current = add;
+  useEffect(() => {
+    if (embedded) return;
+    const mine = { chat: chatKey, add: (list: File[]) => take.current(list) }; useRefs.setState({ box: mine });
+    return () => { if (useRefs.getState().box === mine) useRefs.setState({ box: null }); };
+  }, [chatKey, embedded]);
+
+  const empty = () => { endDictation(); live.reset(); change(''); setFiles([]); if (!embedded) setRefs(chatKey, []); returned.delete(chatKey); inside.current = { text: '', files: [] }; };
   useImperativeHandle(handle, () => ({
     read: () => { const words = inside.current.text.trim(), all = inside.current.files; return { text: words + (words && dictated.current ? VOICE_NOTE : ''), files: all.filter(file => file.path).map(file => file.path), uploading: all.some(file => !file.path) }; },
     clear: empty,
@@ -162,17 +196,35 @@ export function Composer({ chatKey, placeholder, disabled = false, commands, onS
     const command = slash && matches.length ? matches[Math.min(pick, matches.length - 1)] : null;
     if (command) { change(command.fill || ''); if (!command.fill) await command.run(); return; }
     const typed = text.trim(), ready = files.filter(file => file.path);
-    if (!typed && !ready.length) return;
+    if (!typed && !ready.length && !refs.length) return;
     if (files.some(file => !file.path)) { say(t('Wait for the upload to finish.'), true); return; }
     setBusy(true);
-    const words = typed + (typed && dictated.current ? VOICE_NOTE : '');
-    // Emptied before the send answers, so keys typed meanwhile start a new message instead of joining this one.
+    const spokenIn = dictated.current, words = typed + (typed && spokenIn ? VOICE_NOTE : '');
+    // Emptied before anything is asked, so keys typed meanwhile start a new message instead of joining this one or getting lost.
+    const ours = refs.filter(ref => ref.project);
+    if (ours.length) { onTheWay.set(chatKey, text); holdRefs(chatKey, refs); }
     empty();
-    const sent = await onSend(words, ready.map(file => file.path)).catch(error => { say((error as Error).message, true); return false; });
-    setBusy(false);
-    if (!sent && !(drafts.get(chatKey) || '')) {
-      if (openChat.current === chatKey) { change(text); setFiles(ready); } else setDraft(chatKey, text);
+    // All of it comes back, in front of what was typed or added meanwhile, also when another box shows this chat by now.
+    const bring = (list: Ref[]) => {
+      const whole = joined(text, drafts.get(chatKey) || ''), show = boxes.get(chatKey);
+      if (show) show(whole, ready, spokenIn); else { setDraft(chatKey, whole); if (ready.length) returned.set(chatKey, [...ready, ...(returned.get(chatKey) || [])]); }
+      setRefs(chatKey, [...list, ...refsOf(chatKey).filter(ref => !list.some(old => old.path === ref.path))]);
+    };
+    if (ours.length) {
+      saveDrafts();
+      // The desk tells nothing about folders outside the projects, so those are not asked. The agent would look for a file that is gone. Without an answer the message goes as it is. A page that loads again breaks the question off just before it goes: the pause keeps the words stored until then.
+      const { there } = await api<{ there: Record<string, boolean> }>('/files/there', { method: 'POST', timeout: THERE_MS, data: { paths: ours.map(ref => ref.path) } }).catch(async () => { await new Promise(done => setTimeout(done, 300)); return { there: {} as Record<string, boolean> }; }), gone = ours.filter(ref => there[ref.path] === false);
+      if (gone.length) {
+        bring(refs.map(ref => ({ ...ref, gone: there[ref.path] === false }))); onTheWay.delete(chatKey); holdRefs(chatKey, []); saveDrafts();
+        setBusy(false); return;
+      }
+      onTheWay.delete(chatKey); holdRefs(chatKey, []); saveDrafts();
     }
+    const sent = await onSend(words, [...refs.map(refPath), ...ready.map(file => file.path)]).catch(error => { say((error as Error).message, true); return false; });
+    setBusy(false);
+    if (!sent && !embedded) bring(refs);
+    // The page of a question puts its own words back.
+    else if (!sent && !(drafts.get(chatKey) || '')) { if (openChat.current === chatKey) { change(text); setFiles(ready); } else setDraft(chatKey, text); }
     box.current?.focus();
   }
 
@@ -181,8 +233,16 @@ export function Composer({ chatKey, placeholder, disabled = false, commands, onS
   // nav.open, not the router hook: the box also draws in the island, outside the router.
   const open = (type: string, id = '') => nav.open?.(type, id);
   const attach: Command = { name: t('Attach a file or image'), hint: '', run: () => picker.current?.click() };
+  // For a folder outside the projects: the computer's own folder window opens, and the agent gets the path, never a copy.
+  const attachFolder = async () => {
+    const { path } = await api<{ path: string }>('/files/pick-folder', { method: 'POST', data: { title: t('Attach a folder') } }).catch(error => { say((error as Error).message, true); return { path: '' }; });
+    if (path) addRef(chatKey, { path, name: path.split(/[\\/]/).filter(Boolean).at(-1) || path, dir: true, project: '', projectName: '' });
+    box.current?.focus();
+  };
   const plusItems: Command[] = embedded ? [attach] : [
     attach,
+    ...(snap && !snap.elsewhere && !away && !phone() ? [{ name: t('Attach a folder'), hint: '', run: attachFolder }] : []),
+    { name: t('Attach from the project'), hint: '', run: () => showList() },
     { name: t('Start a room'), hint: '', run: () => open('room-new') },
     { name: t('Create an agent'), hint: '', run: () => open('agent-new') },
     { name: t('Scan for projects'), hint: '', run: () => open('settings', 'projects') },
@@ -232,22 +292,37 @@ export function Composer({ chatKey, placeholder, disabled = false, commands, onS
     {noSend ? null : <button type="button" className="send-btn" data-action="send" disabled={busy || disabled} onClick={() => void send()} aria-label={t('Send')} title={t('Send')}>{ICON.up}</button>}</>;
   const filePicker = <input ref={picker} type="file" id={embedded ? undefined : 'file-input'} multiple hidden onChange={event => { if (event.target.files) void add(event.target.files); event.target.value = ''; }} />;
 
+  const gone = refs.filter(ref => ref.gone).map(ref => ref.name).join(', ');
+  const chips = <><div className="attach-chips" id={embedded ? undefined : 'attach-chips'}>
+    {refs.map(ref => {
+      const tag = refTag(ref, refs, own?.path || ''), unsaved = !ref.dir && unsavedFile(ref.path);
+      return (
+        <span key={ref.path} className={`attach ref ${ref.gone ? 'bad' : ''}`} title={ref.path}>
+          {IMAGE.test(ref.path) && !ref.dir ? <img className="thumb" src={`/api/files/raw?path=${encodeURIComponent(ref.path)}`} alt="" /> : <span>{ref.dir ? <FolderIcon size={14} /> : ICON.file}</span>}
+          {ref.project ? <button type="button" className="nm" onClick={() => void (ref.dir ? openFolder(ref.path) : openFile(ref.path))}>{ref.name}{tag ? <small className="ref-tag">{tag}</small> : null}</button> : <span className="nm">{ref.name}{tag ? <small className="ref-tag">{tag}</small> : null}</span>}
+          {ref.gone ? <span className="ref-warn">{t('Not found')}</span> : unsaved ? <><span className="ref-warn">{t('Not saved')}</span><button type="button" className="ref-save" title={t('Your agent reads the saved file. Save it first.')} onClick={() => void saveFile(ref.path)}>{t('Save')}</button></> : null}
+          <button type="button" aria-label={t`Remove ${ref.name}`} title={t('Remove')} onClick={() => dropRef(chatKey, ref.path)}>×</button>
+        </span>
+      );
+    })}
+    {files.map((file, index) => (
+      <span key={`${file.name}:${index}`} className={`attach ${file.error ? 'bad' : ''}`}>
+        {file.path && IMAGE.test(file.path) ? <img className="thumb" src={uploadUrl(file.path)} alt="" /> : <span>{ICON.file}</span>}
+        <span className="nm">{file.name}</span>{file.path ? null : <span className="sp" />}
+        <button type="button" aria-label={t('Remove')} onClick={() => { returned.delete(chatKey); setFiles(current => current.filter((_, at) => at !== index)); if (file.path) onRemove?.(file.path); }}>×</button>
+      </span>
+    ))}
+  </div>{gone ? <p className="ref-gone" role="alert">{t`${gone} is not there any more. Take it out, then send.`}</p> : null}</>;
+
   return (
-    <div data-feature="composer" className={`composer${embedded ? ' composer-embedded' : ''}`} id={embedded ? undefined : 'composer'} ref={shell}
+    <div data-feature="composer" data-spot={embedded ? undefined : 'say'} className={`composer${embedded ? ' composer-embedded' : ''}`} id={embedded ? undefined : 'composer'} ref={shell}
       onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
       onDrop={event => { if (!event.dataTransfer.files.length) return; event.preventDefault(); void add(event.dataTransfer.files); }}>
       <div className="composer-inner">{top}{embedded ? null : <HandoffHint run={run as any} />}
-        <div className="attach-chips" id={embedded ? undefined : 'attach-chips'}>
-          {files.map((file, index) => (
-            <span key={`${file.name}:${index}`} className={`attach ${file.error ? 'bad' : ''}`}>
-              {file.path && IMAGE.test(file.path) ? <img className="thumb" src={uploadUrl(file.path)} alt="" /> : <span>{ICON.file}</span>}
-              <span className="nm">{file.name}</span>{file.path ? null : <span className="sp" />}
-              <button type="button" aria-label={t('Remove')} onClick={() => { returned.delete(chatKey); setFiles(current => current.filter((_, at) => at !== index)); if (file.path) onRemove?.(file.path); }}>×</button>
-            </span>
-          ))}
-        </div>
+        {embedded ? chips : null}
         {embedded ? <div className="box2">{menuHost}{plusButton}{field}{voiceAndSend}{filePicker}</div> : (
-          <div className="box2 float-box">{menuHost}{field}
+          <div className="box2 float-box">{menuHost}{chips}{field}
+            <div className="ref-drop" aria-hidden="true"><span>{t('Drop it here to add it to your message')}</span></div>
             <div className="float-bar">
               <span className="float-left">{plusButton}{options ? <SettingsChip chatKey={chatKey} run={run} options={options} disabled={disabled} /> : null}{ring}{foot}</span>
               <span className="float-right">{voiceAndSend}</span>

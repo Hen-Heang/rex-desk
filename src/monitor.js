@@ -1,6 +1,10 @@
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { freeMemory } from './free-memory.js';
+import { hideSecrets } from './hide-secrets.js';
+
+export { hideSecrets };
 
 const exec = promisify(execFile);
 const HELPER = /(@playwright[\\/]mcp|playwright-mcp|notebooklm-mcp|mcp-server|[\\/]mcp[\\/]|npx-cli\.js"? "-y" "@[^"]*mcp|chrome-devtools-mcp)/i;
@@ -19,10 +23,15 @@ export async function processList() {
     started: item.CreationDate ? new Date(Number(/\d+/.exec(String(item.CreationDate))?.[0]) || item.CreationDate).toISOString() : '', cmd: String(item.CommandLine || '') }));
 }
 
-export function classify(list, { selfPid = process.pid } = {}) {
+// Windows gives the number of an ended program out again: one that is older than its "parent" was started by somebody else.
+export const startedBy = (parent, item) => item.ppid === parent.pid && item.pid !== parent.pid && !(parent.started && item.started && item.started < parent.started);
+
+// personal: the process that holds the person's own terminals. What runs in them is theirs, not an agent's.
+export function classify(list, { selfPid = process.pid, personal = 0 } = {}) {
   const byPid = new Map(list.map(item => [item.pid, item])), alive = new Set(list.map(item => item.pid));
   const children = new Map(); for (const item of list) { if (!children.has(item.ppid)) children.set(item.ppid, []); children.get(item.ppid).push(item); }
-  const ancestors = item => { const chain = []; for (let seen = 0, current = byPid.get(item.ppid); current && seen < 40; seen++) { chain.push(current); current = byPid.get(current.ppid); } return chain; };
+  const parentOf = item => { const parent = byPid.get(item.ppid); return parent && startedBy(parent, item) ? parent : undefined; };
+  const ancestors = item => { const chain = []; for (let seen = 0, current = parentOf(item); current && seen < 40; seen++) { chain.push(current); current = parentOf(current); } return chain; };
   const under = item => ancestors(item).some(parent => parent.pid === selfPid);
   const inAgent = item => ancestors(item).some(parent => /^claude(\.exe)?$/i.test(parent.name));
   const tree = item => { const all = [item]; for (let index = 0; index < all.length; index++) for (const child of children.get(all[index].pid) || []) all.push(child); return all; };
@@ -31,7 +40,7 @@ export function classify(list, { selfPid = process.pid } = {}) {
     for (const parent of chain) for (const [pattern, label] of SHELLS) if (pattern.test(parent.name)) return `${label} (its window app already closed)`; return 'an app that already closed'; };
   const groups = { agents: [], previews: [], browsers: [], terminals: [], leftovers: [], servers: [] };
   for (const item of list) {
-    if (item.pid === selfPid) continue;
+    if (item.pid === selfPid || (personal && (item.pid === personal || ancestors(item).some(parent => parent.pid === personal)))) continue;
     const name = item.name.toLowerCase(), mine = under(item), claude = /^claude(\.exe)?$/.test(name);
     if (claude && !inAgent(item)) {
       const all = tree(item), total = { ...item, mb: all.reduce((sum, entry) => sum + entry.mb, 0), cpu: all.reduce((sum, entry) => sum + (entry.cpu || 0), 0), helpers: all.length - 1 };
@@ -50,11 +59,6 @@ export function classify(list, { selfPid = process.pid } = {}) {
   return groups;
 }
 
-// A command line shown on the page never carries a key: header values (also through cmd's ^ escapes), key=, token= values and known key shapes are cut.
-export const hideSecrets = cmd => String(cmd || '')
-  .replace(/(authorization[\s^"']*[:=][\s^"']*(?:(?:bearer|basic|token)[\s^"']+)?)[^\s"'^]+/gi, '$1…')
-  .replace(/((?:api[_-]?key|token|secret|password|key)\s*[=:]\s*)[^\s"'&^]+/gi, '$1…')
-  .replace(/\b(?:[a-z]{2,6}_(?:live|test)_|gh[pousr]_|github_pat_|xox[abpr]-|sk-(?:ant-|proj-)?)[\w-]{6,}/gi, '…');
 // A tool server (MCP) Rex Desk started for an agent is not a preview.
 export const previewLabel = item => /mcp|[\\/]src[\\/]stdio\.js/i.test(item.cmd) ?'Tool server (MCP)' : /java/i.test(item.name) ? 'Tomcat preview' : 'Preview server';
 
@@ -64,13 +68,13 @@ export class Monitor {
   constructor(desk) { this.desk = desk; this.cache = null; this.cleaned = []; this.lastCpu = new Map(); }
   async snapshot({ fresh = false } = {}) {
     if (!fresh && this.cache && Date.now() - this.cache.at < 8000) return this.cache.value;
-    const list = await processList(), groups = classify(list), at = Date.now();
+    const list = await processList(), groups = classify(list, { personal: this.desk.terminals?.pid }), at = Date.now();
     const busy = item => { const before = this.lastCpu.get(item.pid); return before ? ((item.cpu - before.cpu) / ((at - before.at) / 1000)) > 0.03 : null; };
     const runs = [...this.desk.live.keys()].map(id => this.desk.store.get('run', id)).filter(Boolean);
     const runOf = item => runs.map(run => ({ run, gap: Math.abs(Date.parse(run.turnStartedAt || run.startedAt || 0) - Date.parse(item.started || 0)) })).sort((a, b) => a.gap - b.gap)[0]?.run;
     const nameOf = run => { const id = run?.roomAgent || run?.specialistId || (run?.main ? 'main' : ''); return id === 'main' ? 'Rex Agent' : id ? this.desk.store.get('specialist', id)?.name || run.title : run?.title || ''; };
     const shape = (item, extra = {}) => ({ pid: item.pid, name: item.name.replace(/\.exe$/i, ''), mb: item.mb, started: item.started, cmd: hideSecrets(item.cmd).slice(0, 220), helpers: item.helpers || 0, busy: busy(item), ...extra });
-    const value = { at: new Date(at).toISOString(), totalMb: Math.round(os.totalmem() / 1048576), freeMb: Math.round(os.freemem() / 1048576), deskMb: list.find(item => item.pid === process.pid)?.mb || Math.round(process.memoryUsage().rss / 1048576),
+    const value = { at: new Date(at).toISOString(), totalMb: Math.round(os.totalmem() / 1048576), freeMb: Math.round(freeMemory() / 1048576), deskMb: list.find(item => item.pid === process.pid)?.mb || Math.round(process.memoryUsage().rss / 1048576),
       liveRuns: runs.map(run => ({ id: run.id, title: run.title, agent: nameOf(run), state: run.state })),
       groups: {
         agents: groups.agents.map(item => { const run = runOf(item); return shape(item, { label: nameOf(run) || 'Rex Desk agent', detail: run ? `${run.roomAgent ? 'group chat' : run.taskId ? 'task' : 'personal chat'} · ${run.title}` : 'agent', runId: run?.id || '' }); }),
@@ -99,14 +103,19 @@ export class Monitor {
     if (!item) throw new Error('That process is not on the Monitor any more, or Rex Desk does not end it.');
     await this.endTree(item.pid); this.cache = null; return { ended: true, pid: item.pid, what: item.label };
   }
-  async clean({ reason = 'auto' } = {}) {
+  // Previews and test browsers of runs that ended: Rex Desk started them and knows their ids, so no list of processes is needed.
+  async freeOwn() {
     const desk = this.desk, done = [];
     for (const runId of [...desk.evidence.previews.keys()]) if (!desk.live.has(runId)) { desk.evidence.stopPreview(runId); done.push(`preview of ${desk.store.get('run', runId)?.title || runId}`); }
     for (const runId of [...desk.evidence.sessions.keys()]) if (!desk.live.has(runId)) { await desk.evidence.close(runId).catch(() => {}); done.push(`browser of ${desk.store.get('run', runId)?.title || runId}`); }
-    const value = await this.snapshot({ fresh: true });
+    return done;
+  }
+  freed(done, reason) { if (done.length) this.cleaned.push({ at: new Date().toISOString(), reason, what: done }); this.cache = null; return { cleaned: done }; }
+  // The person or Rex Agent asked: also tool servers whose app has closed.
+  async clean({ reason = 'auto' } = {}) {
+    const done = await this.freeOwn(), value = await this.snapshot({ fresh: true });
     for (const item of value.groups.leftovers) { await this.endTree(item.pid); done.push(`${item.label} (${item.mb} MB)`); }
-    if (done.length) this.cleaned.push({ at: new Date().toISOString(), reason, what: done });
-    this.cache = null; return { cleaned: done };
+    return this.freed(done, reason);
   }
   async summary() {
     const value = await this.snapshot({ fresh: true }), line = item => `- pid ${item.pid}: ${item.label} (${item.detail}) ${item.mb} MB${item.busy === true ? ', busy' : item.busy === false ? ', idle' : ''}`;
@@ -116,9 +125,10 @@ export class Monitor {
       part('Left behind (safe to end)', value.groups.leftovers), part('Other servers: another project or another copy of Rex Desk (ask the person before ending)', value.groups.servers), part('Claude Code opened outside Rex Desk (ask the person before ending)', value.groups.terminals),
       value.others.length ? `Biggest other programs: ${value.others.map(item => `${item.name} ${item.mb} MB`).join(', ')}` : ''].filter(Boolean).join('\n\n');
   }
+  // By itself it ends only what Rex Desk started. A list of all processes is made when somebody asks for it.
   async tick() {
     if (this.desk.store.config().autoFree === false || this.busy) return;
-    if (os.freemem() / os.totalmem() > 0.15) return;
-    this.busy = true; try { await this.clean({ reason: 'memory was low' }); } finally { this.busy = false; }
+    if (freeMemory() / os.totalmem() > 0.15) return;
+    this.busy = true; try { this.freed(await this.freeOwn(), 'memory was low'); } finally { this.busy = false; }
   }
 }

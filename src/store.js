@@ -1,4 +1,5 @@
 import { TIDY_INDEXES, logMover } from './db-tidy.js';
+import { StartCopy } from './start-copy.js';
 import { ChatReads } from './chat-reads.js';
 import { aiProvider } from './codex.js';
 import { connector, defaultBase, currentBase } from './connectors.js';
@@ -12,7 +13,7 @@ import { randomUUID, randomBytes, createCipheriv, createDecipheriv, createHash, 
 import { issueBranch } from './branches.js';
 import { validateFlowRuntime } from './flow-runtime.js';
 import { validateElectronRuntime } from './electron-runtime.js';
-import { TursoSync } from './turso.js';
+import { DESK_KINDS, TursoSync } from './turso.js';
 const writeLog = new AsyncLocalStorage();
 
 const deskStatuses = [['new', 'New'], ['investigating', 'Investigating'], ['waiting', 'Waiting'], ['ready', 'Ready to fix'],
@@ -20,20 +21,34 @@ const deskStatuses = [['new', 'New'], ['investigating', 'Investigating'], ['wait
 export const deskStatusLabels = Object.fromEntries(deskStatuses);
 export const deskStatus = value => (deskStatusLabels[String(value || '').trim().toLowerCase()] ? String(value).trim().toLowerCase() : '');
 export const now = () => new Date().toISOString();
+// A chat row from another computer does not say typed here.
+const notTypedHere = text => { const { typed, ...value } = JSON.parse(text) || {}; return typed === undefined ? text : JSON.stringify(value); };
 // The computer that wrote a copy last is in its stamp: time.count.computer.
 const savedBy = copy => String(copy._v || '').split('.')[2] || copy.node || '';
-export const thisComputer = () => process.env.REX_COMPUTER_NAME || os.hostname();
+// Windows is slow to tell the computer's name and its network cards, and one page load asks hundreds of times: an answer holds for 10 s.
+const held = ask => { let answer, at = -Infinity; return () => { if (performance.now() - at >= 10_000) { answer = ask(); at = performance.now(); } return answer; }; };
+export const hostName = held(() => os.hostname()), networkCards = held(() => os.networkInterfaces());
+export const thisComputer = () => process.env.REX_COMPUTER_NAME || hostName();
 const isLocalMain = run => run?.role === 'coordinator' && Boolean(run.main) && !run.roomAgent && run.computer === thisComputer();
 export const latestLocalMain = runs => runs.filter(isLocalMain).sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)))[0];
 export const keepLines = text => String(text || '').replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{4,}/g, '\n\n\n').trim();
-export const SHARED = new Set(['room', 'roommsg', 'specialist', 'peercmd', 'chatcopy', 'chatfile', 'chatsplit', 'task', 'pin', 'agentnote', 'agentnotehist', 'handover', 'memnote', 'memversion', 'memcheck']);
+export const SHARED = new Set(['room', 'roommsg', 'specialist', 'peercmd', 'chatcopy', 'chatfile', 'chatsplit', 'task', 'pin', 'agentnote', 'agentnotehist', 'handover', 'memnote', 'memversion', 'memcheck', 'aiday', 'sideboard', 'widget']);
+// What never leaves this computer; why stands in isPrivate.
+const STAYS = new Set(['widgetyes', 'livepage', 'livepageyes', 'mcpauth', 'copymark', 'chatlinks', 'blocksent', 'cli', 'vaultcopies', 'cloudkept', 'unwritten', 'schedwait']);
 // Linked memory notes, their versions and check questions: the ones a new computer downloads before chats.
 export const MEMORY_KINDS = new Set(['memnote', 'memversion', 'memcheck']);
-const memoryScope = (kind, value) => { const id = kind === 'memnote' ? value.id : value.noteId || String(value.id || '').split('|')[0]; const [layer, scope] = String(id || '').split(':'); return layer === 'agent' ? scope : ''; };
+export const projectOwner = slug => `project:${String(slug || '').toLowerCase()}`;
+const memoryScope = (kind, value) => { const id = kind === 'memnote' ? value.id : value.noteId || String(value.id || '').split('|')[0]; const [layer, scope] = String(id || '').split(':'); return layer === 'agent' ? scope : ['project', 'manager'].includes(layer) && scope ? projectOwner(scope) : ''; };
 export const BACKUP_PARTS = { chats: true, rooms: true, tasks: true, files: true };
 const BACKUP_PART = { roommsg: 'rooms', task: 'tasks', priority: 'tasks', chatfile: 'files', artifact: 'files' };
 export const shared = (kind, key) => SHARED.has(kind) && !(kind === 'specialist' && key === 'main') && !(kind === 'task' && !String(key).startsWith('local:')) && !(kind.startsWith('agentnote') && String(key).startsWith('main:'));
 export const id = () => randomUUID();
+// What is wrong with the record itself, by SQLite's own numbers: too big, a broken rule, a wrong type, a value out of range.
+const RECORD_FAULTS = new Set([18, 20, 25]);
+// Of the broken rules (19) only a missing value (1299) is the record's own. "Already exists" comes from a table of this computer, like the upload queue.
+const VALUE_MISSING = 1299;
+// Saving failed because of this computer (a full disk, a locked or closed database), so the same record can be saved later.
+export const savesLater = error => error?.code === 'ERR_SQLITE_ERROR' ? Number(error.errcode) !== VALUE_MISSING && !RECORD_FAULTS.has(Number(error.errcode) & 255) : error?.code === 'ERR_INVALID_STATE' || Boolean(error?.syscall);
 const commentKey = item => `${item?.at}\u001f${item?.by}\u001f${item?.text}`;
 function mergeComments(base, other) {
   const known = new Set((base.comments || []).map(commentKey)), extra = (other.comments || []).filter(item => !known.has(commentKey(item)));
@@ -91,8 +106,19 @@ const cloneLimit = (value, fallback, most) => { const number = value === null ||
 export const handoffTokens = value => value === 0 || value === '0' ? 0 : Math.min(2000000, Math.max(50000, Math.round(Number(value) || 120000)));
 const reachPlatforms = (saved = {}) => Object.fromEntries(['youtube', 'github', 'reddit', 'web'].map(id => [id, (saved || {})[id] !== false]));
 
+export function sealText(key, text) {
+  const nonce = randomBytes(12), cipher = createCipheriv('aes-256-gcm', key, nonce), sealed = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]);
+  return [nonce, cipher.getAuthTag(), sealed].map(item => item.toString('base64')).join('.');
+}
+export function openText(key, text) {
+  const [nonce, tag, data] = text.split('.').map(item => Buffer.from(item, 'base64'));
+  const cipher = createDecipheriv('aes-256-gcm', key, nonce);
+  cipher.setAuthTag(tag);
+  return Buffer.concat([cipher.update(data), cipher.final()]).toString('utf8');
+}
 export class Store extends EventEmitter {
-  constructor(directory, { key, auth, cloud } = {}) {
+  // startCopy: the small file with the records a start reads was looked at and is good (start-copy.js).
+  constructor(directory, { key, auth, cloud, startCopy = false } = {}) {
     super(); this.setMaxListeners(30); // One for each part of the desk that follows changes.
     this.directory = path.resolve(directory);
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
@@ -112,6 +138,7 @@ export class Store extends EventEmitter {
       CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, kind TEXT, visible INTEGER, value TEXT, created_at TEXT);
       CREATE INDEX IF NOT EXISTS event_run ON events(run_id, sequence);
       CREATE INDEX IF NOT EXISTS event_run_time ON events(run_id, created_at);`);
+    this.start = startCopy ? StartCopy.open(this.db, path.join(this.directory, 'desk.sqlite')) : null;
     this.fresh = !this.get('config', 'main');
     if (this.fresh) this.put('config', 'main', defaults);
     let token = this.get('secret', 'mcp-token');
@@ -162,14 +189,29 @@ export class Store extends EventEmitter {
     }
   }
 
-  get(kind, key) {
-    const row = this.db.prepare('SELECT value FROM records WHERE kind=? AND id=?').get(kind, key);
-    return row ? JSON.parse(row.value) : undefined;
+  // Reads a kind from the small file, or from the database when that has it alone. A small file that cannot be read any more (a bad spot on the disk)
+  // is left at once: the database has all of it. When the database cannot answer either, its error is the one that counts.
+  either(kind, small, big) {
+    if (!this.start?.has(kind)) return big();
+    try { return small(this.start); } catch (error) { const found = big(); this.leaveStart(error.message); return found; }
   }
+  leaveStart(why) {
+    const copy = this.start; if (!copy) return; this.start = null; try { copy.close(); } catch { /* Closed already. */ }
+    console.error(`${now()} Start copy: ${why}. The desk reads from its database now, and a new copy is made later.`);
+  }
+  // A record as it was written.
+  text(kind, key) { const big = () => (this.readOne ||= this.db.prepare('SELECT value FROM records WHERE kind=? AND id=?')).get(kind, key)?.value; return this.either(kind, start => start.get(kind, key), big); }
+  get(kind, key) { const text = this.text(kind, key); return text === undefined ? undefined : JSON.parse(text); }
+  // Every record of a kind as it was written: id to text.
+  texts(kind) { const big = () => ({ rows: new Map(this.db.prepare('SELECT id, value FROM records WHERE kind=?').all(kind).map(row => [row.id, row.value])), more: false }); return this.either(kind, start => start.list(kind), big); }
+  // The answer to a query of one kind: from the small file, as long as none of its records changed since.
+  rowsOf(kind, sql, ...given) { const big = () => this.db.prepare(sql).all(...given); return this.either(kind, start => (start.whole(kind) ? start.copy.prepare(sql).all(...given) : big()), big); }
+  // Every record there is, as "SELECT kind,id,value FROM records" gives them.
+  everyRecord() { const kinds = this.either('', start => start.kinds(), () => null); return kinds ? kinds.flatMap(kind => [...this.texts(kind).rows].map(([id, value]) => ({ kind, id, value }))) : this.db.prepare('SELECT kind,id,value FROM records').all(); }
   list(kind) {
     this.lists ??= new Map();
     let cached = this.lists.get(kind);
-    if (!cached) { cached = { rows: new Map(this.db.prepare('SELECT id, value FROM records WHERE kind=?').all(kind).map(row => [row.id, JSON.parse(row.value)])), sorted: true }; this.lists.set(kind, cached); }
+    if (!cached) { const { rows, more } = this.texts(kind); cached = { rows: new Map([...rows].map(([id, text]) => [id, JSON.parse(text)])), sorted: !more }; this.lists.set(kind, cached); }
     if (!cached.sorted) { cached.rows = new Map([...cached.rows].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))); cached.sorted = true; }
     return [...cached.rows.values()];
   }
@@ -182,7 +224,7 @@ export class Store extends EventEmitter {
   clearListCache() { this.lists?.clear(); }
   // After rows were written straight into the table: whoever keeps something worked out from memory notes works it out again.
   rewritten() { this.clearListCache(); this.chats?.clear(); for (const kind of ['memversion', 'memnote']) this.emit('change', { kind, id: '' }); }
-  listBy(kind, field, value) { return this.db.prepare(`SELECT value FROM records WHERE kind=? AND json_extract(value, '$.' || ?)=?`).all(kind, field, value).map(row => JSON.parse(row.value)); }
+  listBy(kind, field, value) { return this.rowsOf(kind, `SELECT value FROM records WHERE kind=? AND json_extract(value, '$.' || ?)=?`, kind, field, value).map(row => JSON.parse(row.value)); }
   // Indexes db-tidy.js builds once in the background on an existing database; code uses them only when they are there.
   // One record from the kept list, for code that reads the same many records on every page request. Never change what it returns.
   peek(kind, key) { if (!this.lists?.has(kind)) this.list(kind); return this.lists.get(kind).rows.get(key); }
@@ -192,7 +234,11 @@ export class Store extends EventEmitter {
     if (this.inTransaction) return callback();
     this.db.exec('BEGIN IMMEDIATE'); this.inTransaction = true;
     try { const result = callback(); this.inTransaction = false; this.db.exec('COMMIT'); return result; }
-    catch (error) { this.inTransaction = false; this.db.exec('ROLLBACK'); this.lists?.clear(); throw error; }
+    catch (error) { this.inTransaction = false; this.lists?.clear();
+      // On a full disk SQLite may have rolled back by itself; the first error is the one that counts.
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
   }
   // Every shared change carries a stamp, and the newest stamp wins on every computer and in the cloud. So a stamp made here is
   // always later than every one this computer has seen, whatever its clock says: a change made after reading another one
@@ -232,6 +278,7 @@ export class Store extends EventEmitter {
     this.put('memcheck', check, { id: check, noteId: merged.id, kind: 'merge', question: `Two computers changed "${merged.name}" at the same time. Which one is right?`, choices: [local.body, remote.body], nodes: [local, remote].map(savedBy), sure: true, state: 'open', at: now() });
   }
   applyRemote(kind, key, value, deleted = false, version = '') {
+    if (kind === 'artifact' && deleted) { const had = Boolean(this.get(kind, key)); if (had) this.delete(kind, key, version); return { changed: had }; }
     if (!shared(kind, key)) return { changed: false };
     this.sawStamp(version); this.sawStamp(value?._v);
     const local = this.get(kind, key);
@@ -257,6 +304,8 @@ export class Store extends EventEmitter {
         if (!merged) return { changed: false };
         this.remote = false; this.put(kind, key, { ...local, comments: merged }); return { changed: true };
       }
+      // Out of the cloud and back before this computer heard of it: what it has goes up again too.
+      if (kind === 'specialist' && local && !value.noCloud && (local.noCloud || (value.outAt && local.outAt !== value.outAt)) && !this.get('cloudkept', key)) for (const name of [key, ...(value.projectSlug ? [projectOwner(value.projectSlug)] : [])]) if (!this.get('cloudkept', name)) this.put('cloudkept', name, { id: name, at: now() });
       const merged = kind === 'task' && local && mergeComments(value, local);
       this.put(kind, key, merged ? { ...value, comments: merged } : value);
       if (merged) { this.remote = false; this.put(kind, key, this.get(kind, key)); }
@@ -265,18 +314,23 @@ export class Store extends EventEmitter {
   }
   privateAgent(agentId) {
     if (!agentId || agentId === 'main') return false;
-    return this.privateSets().agents.has(agentId);
-  }
-  privateSets() {
     if (!this.privateAgents) {
-      const kept = this.list('specialist').filter(agent => agent.noCloud && agent.kind !== 'main');
-      this.privateAgents = new Set(kept.map(agent => agent.id));
-      this.privateAgents.projects = new Set(kept.map(agent => String(agent.projectSlug || '').toLowerCase()).filter(Boolean));
+      const agents = this.list('specialist').filter(agent => agent.kind !== 'main'), manned = new Set(agents.map(agent => projectOwner(agent.projectSlug)));
+      // A project whose last agent was removed stays as it was set, and so does an agent that is gone.
+      this.privateAgents = new Set([...agents.filter(agent => agent.noCloud).flatMap(agent => [agent.id, ...(agent.projectSlug ? [projectOwner(agent.projectSlug)] : [])]), ...this.list('cloudkept').map(done => done.id).filter(id => id.startsWith('project:') ? !manned.has(id) : !this.get('specialist', id))]);
     }
-    return { agents: this.privateAgents, projects: this.privateAgents.projects };
+    return this.privateAgents.has(agentId);
   }
-  privateProject(slug) { return Boolean(slug) && this.privateSets().projects.has(String(slug).toLowerCase()); }
-  privateRoom(roomId) { return Boolean(roomId && (this.get('room', roomId)?.members || []).some(id => this.privateAgent(id))); }
+  // What is out of the cloud when it is deleted stays out: its folders, and records that name its chat, are still here.
+  keepOut(agentId, runId = '') {
+    if (!this.privateAgent(agentId)) return;
+    const done = this.get('cloudkept', agentId); if (done && !runId) return;
+    this.put('cloudkept', agentId, { ...done, id: agentId, ...(runId ? { runs: [...new Set([...(done?.runs || []), runId])] } : {}) });
+  }
+  deletedRun(runId) { return this.list('cloudkept').filter(done => done.runs?.includes(runId)).map(done => done.id); }
+  privateOwners() { this.privateAgent('-'); return [...this.privateAgents]; }
+  privateProject(slug) { return Boolean(slug) && this.privateAgent(projectOwner(slug)); }
+  privateRoom(roomId) { return Boolean(roomId) && (this.get('room', roomId)?.members || []).some(id => this.privateAgent(id)); }
   syncedChat(runId) {
     if (!runId || this.backupOff('chats')) return false;
     const run = this.get('run', runId);
@@ -293,26 +347,41 @@ export class Store extends EventEmitter {
   privateRun(runId) {
     if (!runId) return false;
     const run = this.get('run', runId);
-    return Boolean(run) && (this.privateAgent(run.specialistId) || this.privateAgent(run.roomAgent) || this.privateRoom(run.roomOf));
+    return Boolean(run?.sealed) || (run ? this.agentsOf('run', run) : this.deletedRun(runId)).some(id => this.privateAgent(id)) || this.privateRoom(run?.roomOf);
   }
   backupOff(part) { return this.get('backup', 'parts')?.[part] === false; }
-  isPrivate(kind, value) {
+  // The agents a record belongs to. Their cloud setting is the setting of the record.
+  // Memory of a project belongs to "project:<name>", which is out of the cloud when its agents are.
+  agentsOf(kind, value) {
+    if (kind === 'run') return [value.specialistId, value.roomAgent].filter(Boolean);
+    if (['chatcopy', 'peercmd', 'chatfile', 'schedmsg', 'schedgone', 'pin', 'agentnote', 'agentnotehist', 'chatsplit', 'handover', 'movesend', 'delivery', 'tginbox', 'report-state', 'aiday', 'widget'].includes(kind)) return value.agentId ? [value.agentId] : [];
+    if (MEMORY_KINDS.has(kind)) return [memoryScope(kind, value)].filter(Boolean);
+    if (kind === 'notice') return [value.agentId, ...(value.about || [])].filter(Boolean);
+    if (kind === 'babysit-log') return [value.agent, value.sitter].filter(Boolean);
+    if (kind === 'team-task') return [value.managerId, value.workerId].filter(Boolean);
+    if (kind === 'team-report') return [value.managerId, ...this.agentsOf('team-task', this.get('team-task', value.taskId) || {})].filter(Boolean);
+    if (kind === 'interaction' || kind === 'artifact' || kind === 'wait') { const run = value.runId && this.get('run', value.runId); return [...(run ? this.agentsOf('run', run) : value.runId ? this.deletedRun(value.runId) : []), value.babysit?.agent].filter(Boolean); }
+    return [];
+  }
+  // gone: false leaves out agents that were removed: what is left of them is cleared as for any other agent.
+  isPrivate(kind, value, { gone = true } = {}) {
     if (!value) return false;
-    // blocksent keeps the last soul, memory and lessons an agent was sent, and cli the versions installed here: they stay on this computer.
-    if (kind === 'mcpauth' || kind === 'copymark' || kind === 'chatlinks' || kind === 'blocksent' || kind === 'cli' || kind === 'vaultcopies') return true;
+    // Sealed: the talk with an AI from outside, and the connections to them.
+    if (value.sealed) return true;
+    // cloudkept says what this computer itself took out of the cloud, also which schedules are its own to bring back.
+    // unwritten names the chat files that are not on the disk of this computer yet.
+    // schedwait names the schedules that were edited here while the computer of their agent was not linked.
+    // blocksent keeps the last soul, memory and lessons an agent was sent, cli the versions installed here, widgetyes which switches a widget may use here, and livepage with livepageyes the running pages of this computer: they stay on this computer.
+    if (STAYS.has(kind)) return true;
     if (BACKUP_PART[kind] && this.backupOff(BACKUP_PART[kind])) return true;
+    // Rex Agent's own notes and widgets stay on this computer, like its board; its linked memory follows the person to every computer.
+    if (['agentnote', 'agentnotehist', 'widget'].includes(kind) && value.agentId === 'main') return true;
     // A room turn holds the whole room's talk, so one cloud-kept member keeps every member's turn there local.
-    if (kind === 'run') return this.privateAgent(value.specialistId) || this.privateAgent(value.roomAgent) || this.privateRoom(value.roomOf);
-    if (kind === 'chatcopy' || kind === 'peercmd' || kind === 'chatfile') return this.privateAgent(value.agentId);
-    if (kind === 'pin') return Boolean(value.agentId) && this.privateAgent(value.agentId);
-    if (kind === 'agentnote' || kind === 'agentnotehist') return value.agentId === 'main' || this.privateAgent(value.agentId);
-    // A private agent's memory never leaves this computer; Rex Agent's memory follows the person to every computer.
-    if (MEMORY_KINDS.has(kind)) return this.privateAgent(memoryScope(kind, value));
-    if (kind === 'interaction' || kind === 'artifact') return this.privateRun(value.runId);
-    if (kind === 'task') return this.privateProject(value.projectSlug) || this.privateAgent(value.assignee);
-    if (kind === 'room') return (value.members || []).some(id => this.privateAgent(id));
-    if (kind === 'roommsg') return this.privateRoom(value.roomId);
-    return false;
+    if (kind === 'run' && this.privateRoom(value.roomOf)) return true;
+    if (kind === 'task' && (this.privateProject(value.projectSlug) || this.privateAgent(value.assignee))) return true;
+    if (kind === 'room' && (value.members || []).some(id => this.privateAgent(id))) return true;
+    if (kind === 'roommsg' && this.privateRoom(value.roomId)) return true;
+    return this.agentsOf(kind, value).some(id => this.privateAgent(id) && (gone || id.startsWith('project:') || Boolean(this.get('specialist', id))));
   }
   async trackWrites(kinds, work) { const log = { kinds: new Set(kinds), writes: new Map() }; return writeLog.run(log, () => work(log)); }
   noteWrite(kind, key) {
@@ -321,9 +390,11 @@ export class Store extends EventEmitter {
     return log.writes.get(slot);
   }
   put(kind, key, value) {
-    if (kind === 'specialist') this.privateAgents = null;
+    if (kind === 'specialist' || kind === 'cloudkept') this.privateAgents = null;
     const noted = this.noteWrite(kind, key);
     if (shared(kind, key) && !this.remote && this.nodeId) { this.sawRecord(kind, key); value = { ...value, node: value.node || this.nodeId, _v: this.stamp() }; }
+    // Marking one as read here does not make it one of this computer.
+    if (DESK_KINDS.has(kind) && this.nodeId) value = { ...value, node: (['notice', 'tginbox', 'babysit-log'].includes(kind) && value.node) || this.nodeId };
     this.transaction(() => {
       this.logChange(kind, key);
       const text = JSON.stringify(value);
@@ -336,7 +407,19 @@ export class Store extends EventEmitter {
     this.emit('change', { kind, id: key });
     return value;
   }
-  delete(kind, key, version = '') { if (kind === 'specialist') this.privateAgents = null; const noted = this.noteWrite(kind, key); if (noted) noted.after = null; if (shared(kind, key)) this.sawRecord(kind, key); this.transaction(() => { this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run(kind, key); this.logChange(kind, key, true); this.cloud?.remove(kind, key, version); this.cacheDrop(kind, key); }); this.cloud?.schedule(); this.emit('change', { kind, id: key }); }
+  // What another computer answered, as it shows here: the cloud gets it from there.
+  keepCopy(kind, key, value) {
+    if (value) { const text = JSON.stringify(value); this.db.prepare('INSERT INTO records(kind,id,value) VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET value=excluded.value').run(kind, key, text); this.cacheSet(kind, key, text); }
+    else { this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run(kind, key); this.cacheDrop(kind, key); }
+    this.emit('change', { kind, id: key });
+  }
+  delete(kind, key, version = '') {
+    if (kind === 'specialist') this.keepOut(key); else if (kind === 'run') for (const id of this.agentsOf(kind, this.get(kind, key) || {})) this.keepOut(id, key);
+    if (kind === 'specialist' || kind === 'cloudkept') this.privateAgents = null; const noted = this.noteWrite(kind, key); if (noted) noted.after = null; if (shared(kind, key)) this.sawRecord(kind, key);
+    const kept = kind === 'artifact' && this.agentsOf(kind, this.get(kind, key) || {}).some(id => this.privateAgent(id)), sealed = Boolean(this.get(kind, key)?.sealed);
+    this.transaction(() => { this.db.prepare('DELETE FROM records WHERE kind=? AND id=?').run(kind, key); this.logChange(kind, key, true); if (!sealed) this.cloud?.remove(kind, key, version); if (kept) this.cloud?.noteRemoval?.(kind, key, version); this.cacheDrop(kind, key); });
+    this.cloud?.schedule(); this.emit('change', { kind, id: key });
+  }
   // Many records in one go, one transaction and one change notice: used for thousands of memory notes, where one by one would flood the app and the cloud.
   deleteMany(kind, keys, { cloud = true } = {}) {
     if (!keys.length) return;
@@ -392,6 +475,12 @@ export class Store extends EventEmitter {
     return this.db.prepare(`SELECT * FROM events WHERE run_id=? AND sequence>? ${visible ? 'AND visible=1' : ''} ORDER BY sequence DESC LIMIT ?`)
       .all(runId, after, limit).reverse().map(row => ({ sequence: row.sequence, uid: row.uid, kind: row.kind, visible: Boolean(row.visible), ...JSON.parse(row.value), createdAt: row.created_at }));
   }
+  // Every line of one kind since a moment, however many other lines came in between, in the order they were written: a line from another computer can arrive late.
+  eventsSince(runId, kind, since) {
+    return this.db.prepare('SELECT * FROM events INDEXED BY event_run_time WHERE run_id=? AND created_at>=? AND kind=? AND visible=1 ORDER BY created_at, sequence')
+      .all(runId, since, kind).map(row => ({ sequence: row.sequence, uid: row.uid, kind: row.kind, visible: true, ...JSON.parse(row.value), createdAt: row.created_at }));
+  }
+  newestEventAt(runId) { return this.db.prepare('SELECT MAX(created_at) AS at FROM events INDEXED BY event_run_time WHERE run_id=?').get(runId)?.at || ''; }
   lastEvent(runId, kind, accept = () => true) {
     for (const row of this.db.prepare('SELECT * FROM events WHERE run_id=? AND kind=? ORDER BY sequence DESC').iterate(runId, kind)) {
       const event = { sequence: row.sequence, uid: row.uid, kind: row.kind, visible: Boolean(row.visible), ...JSON.parse(row.value), createdAt: row.created_at };
@@ -406,39 +495,39 @@ export class Store extends EventEmitter {
     this.nodeId = fresh;
     return fresh;
   }
-  applyChatEvents(rows) {
+  // damaged(row): told of each message that can never be saved, and the others still come in. Without it such a message fails them all.
+  // told: a set that takes the chats that changed, for a caller that says so itself at the end.
+  applyChatEvents(rows, { damaged = null, told = null } = {}) {
     for (const row of rows) this.sawStamp(row.v);
-    const touched = new Set();
+    const touched = told || new Set();
     this.transaction(() => {
       const known = this.db.prepare('SELECT 1 FROM events WHERE run_id=? AND created_at=? AND kind=? AND value=? LIMIT 1');
       const add = this.db.prepare('INSERT OR IGNORE INTO events(run_id,kind,visible,value,created_at,uid) VALUES(?,?,?,?,?,?)');
       const taken = this.db.prepare('SELECT run_id, created_at, kind FROM events WHERE uid=?');
-      const ownId = (runId, kind, createdAt, uid) => { const other = taken.get(uid); return other && (other.run_id !== runId || other.created_at !== createdAt || other.kind !== kind) ? `${uid}~${createHash('sha1').update(`${runId}|${createdAt}|${kind}`).digest('hex').slice(0, 10)}` : uid; };
-      const insert = { run: (runId, kind, visible, value, createdAt, uid) => known.get(runId, createdAt, kind, value) ? { changes: 0 } : add.run(runId, kind, visible, value, createdAt, ownId(runId, kind, createdAt, uid)) };
+      const ownId = (runId, kind, createdAt, uid, other) => { return other ? `${uid}~${createHash('sha1').update(`${runId}|${createdAt}|${kind}`).digest('hex').slice(0, 10)}` : uid; };
+      // Most rows of a second look are here under their own id: that is one search instead of two.
+      const insert = { run: (runId, kind, visible, value, createdAt, uid) => {
+        const other = taken.get(uid);
+        if (other && other.run_id === runId && other.created_at === createdAt && other.kind === kind) return { changes: 0 };
+        return known.get(runId, createdAt, kind, value) ? { changes: 0 } : add.run(runId, kind, visible, value, createdAt, ownId(runId, kind, createdAt, uid, other));
+      } };
       const remove = this.db.prepare('DELETE FROM events WHERE uid=?');
       for (const row of rows) {
-        const result = Number(row.deleted) ? remove.run(row.uid) : insert.run(row.run_id, row.kind, Number(row.visible) ? 1 : 0, row.value, row.created_at, row.uid);
-        if (result.changes) touched.add(row.run_id);
+        try {
+          const value = Number(row.deleted) ? row.value : notTypedHere(row.value);
+          const result = Number(row.deleted) ? remove.run(row.uid) : insert.run(row.run_id, row.kind, Number(row.visible) ? 1 : 0, value, row.created_at, row.uid);
+          if (result.changes) touched.add(row.run_id);
+        } catch (error) { if (!damaged || savesLater(error)) throw error; damaged(row); }
       }
     });
-    for (const runId of touched) this.emit('change', { kind: 'event', runId });
+    if (!told) for (const runId of touched) this.emit('change', { kind: 'event', runId });
     return touched.size;
   }
   unsentEvents(runId, limit = 2000) {
     return this.db.prepare("SELECT * FROM events INDEXED BY event_unsent WHERE run_id=? AND visible=1 AND pushed IS NULL AND uid LIKE ? || '.%' ORDER BY sequence LIMIT ?").all(runId, this.nodeId, limit);
   }
-  encrypt(text) {
-    const nonce = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this.key, nonce);
-    const encrypted = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]);
-    return [nonce, cipher.getAuthTag(), encrypted].map(item => item.toString('base64')).join('.');
-  }
-  decrypt(text) {
-    const [nonce, tag, data] = text.split('.').map(item => Buffer.from(item, 'base64'));
-    const cipher = createDecipheriv('aes-256-gcm', this.key, nonce);
-    cipher.setAuthTag(tag);
-    return Buffer.concat([cipher.update(data), cipher.final()]).toString('utf8');
-  }
+  encrypt(text) { return sealText(this.key, text); }
+  decrypt(text) { return openText(this.key, text); }
   encryptBytes(bytes) {
     const nonce = randomBytes(12), cipher = createCipheriv('aes-256-gcm', this.key, nonce);
     const encrypted = Buffer.concat([cipher.update(bytes), cipher.final()]);
@@ -537,7 +626,7 @@ export class Store extends EventEmitter {
       username: String(account.username || '').trim().slice(0, 200) })).filter(account => account.username);
     const config = { ...defaults, name: String(input.name || 'Rex'), notify: input.notify !== false, autonomy: input.autonomy !== false, provider: aiProvider(input.provider || 'claude'),
       concurrency: input.concurrency, branchPrefix: String(input.branchPrefix || 'rex-desk').replace(/^\/+|\/+$/g, ''),
-      syncMinutes: input.syncMinutes, reportToOrbit: sources.some(source => source.sendReport && source.enabled !== false), autoPrLowRisk: Boolean(input.autoPrLowRisk), saver: input.saver !== false, showChanges: input.showChanges !== false, showTaskProgress: input.showTaskProgress !== false, autoFree: input.autoFree !== false, models: { claude: modelName('claude', input.models?.claude), codex: modelName('codex', input.models?.codex), gemini: modelName('gemini', input.models?.gemini), openrouter: modelName('openrouter', input.models?.openrouter) }, sources, repositories,
+      syncMinutes: input.syncMinutes, reportToOrbit: sources.some(source => source.sendReport && source.enabled !== false), autoPrLowRisk: Boolean(input.autoPrLowRisk), saver: input.saver !== false, showChanges: input.showChanges !== false, showTaskProgress: input.showTaskProgress !== false, autoFree: input.autoFree !== false, shareUsage: (input.shareUsage ?? this.config().shareUsage) !== false, models: { claude: modelName('claude', input.models?.claude), codex: modelName('codex', input.models?.codex), gemini: modelName('gemini', input.models?.gemini), openrouter: modelName('openrouter', input.models?.openrouter) }, sources, repositories,
       agentProfiles: { claude: agentProfile(input.agentProfiles?.claude, 'Claude Code', this.config().agentProfiles?.claude), codex: agentProfile(input.agentProfiles?.codex, 'Codex', this.config().agentProfiles?.codex), gemini: agentProfile(input.agentProfiles?.gemini, 'Gemini', this.config().agentProfiles?.gemini) },
       tourDismissed: Boolean(input.tourDismissed), keepHistory: [0, 365, 180, 90, 30].includes(Number(input.keepHistory)) ? Number(input.keepHistory) : 0, execution: 'headless', testAccounts: accounts,
       agentBrowser: ['obscura', 'chromium', 'off'].includes(input.agentBrowser) ? input.agentBrowser : 'obscura',
@@ -583,5 +672,5 @@ export class Store extends EventEmitter {
     return left.length === right.length && timingSafeEqual(left, right);
   }
   moveLogElsewhere(options) { this.mover ||= logMover(this.db, path.join(this.directory, 'desk.sqlite'), options); }
-  close() { this.closed = true; this.chats?.close(); this.mover?.stop(); this.mover = null; this.db.close(); }
+  close() { this.closed = true; this.chats?.close(); this.mover?.stop(); this.mover = null; this.start?.close(); this.start = null; this.readOne = null; this.db.close(); }
 }
