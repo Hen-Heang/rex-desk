@@ -330,7 +330,7 @@ export class Store extends EventEmitter {
   deletedRun(runId) { return this.list('cloudkept').filter(done => done.runs?.includes(runId)).map(done => done.id); }
   privateOwners() { this.privateAgent('-'); return [...this.privateAgents]; }
   privateProject(slug) { return Boolean(slug) && this.privateAgent(projectOwner(slug)); }
-  privateRoom(roomId) { return Boolean(roomId) && (this.get('room', roomId)?.members || []).some(id => this.privateAgent(id)); }
+  privateRoom(roomId) { return Boolean(roomId) && (this.get('room', roomId)?.members || []).some(member => this.privateAgent(member)); }
   syncedChat(runId) {
     if (!runId || this.backupOff('chats')) return false;
     const run = this.get('run', runId);
@@ -379,7 +379,7 @@ export class Store extends EventEmitter {
     // A room turn holds the whole room's talk, so one cloud-kept member keeps every member's turn there local.
     if (kind === 'run' && this.privateRoom(value.roomOf)) return true;
     if (kind === 'task' && (this.privateProject(value.projectSlug) || this.privateAgent(value.assignee))) return true;
-    if (kind === 'room' && (value.members || []).some(id => this.privateAgent(id))) return true;
+    if (kind === 'room' && (value.members || []).some(member => this.privateAgent(member))) return true;
     if (kind === 'roommsg' && this.privateRoom(value.roomId)) return true;
     return this.agentsOf(kind, value).some(id => this.privateAgent(id) && (gone || id.startsWith('project:') || Boolean(this.get('specialist', id))));
   }

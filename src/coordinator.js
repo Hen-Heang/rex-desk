@@ -2617,7 +2617,7 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     if (!this.stepOwnerIs(step, agentId)) throw new Error(stepNotYours(step, current.index === steps.length - 1));
     const target = back ? steps[current.index - 1] : steps[current.index + 1];
     if (!target) throw new Error(back ? 'This is the first step; there is nothing before it.' : `"${step.name}" is the last step; there is nothing after it.`);
-    if (!back && step.signal === 'criteria' && criteriaGate(task)) throw new Error(`${criteriaGate(task)} This step moves on by itself when every criterion is PASS with evidence (desk_criteria).`);
+    this.holdCriteriaStep(step, task, back);
     const who = this.store.get('specialist', agentId)?.name || 'owner';
     const by = `${back ? 'sent back' : 'owner'}: ${who}${note ? ` (${String(note).slice(0, 120)})` : ''}`.slice(0, 60);
     if (!back && this.explainerMissing(task, target, steps)) throw new Error(`Show the change first: "${target.name}" needs a code explainer page in Needs you. Make one (before and after, what changed and why) and share it with desk_show_page, needsOk true, on this task; then move the step.`);
@@ -2626,6 +2626,10 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     this.statusForStep(id, target, steps, by);
     this.store.event(runId || '', 'step-move', { taskId: id, from: step.name, to: target.name, round: moved.stepRound, signal: 'owner', by: who, back }, true);
     return { moved: true, taskId: id, from: step.name, to: target.name, round: moved.stepRound, back };
+  }
+  holdCriteriaStep(step, task, back) {
+    const unmet = !back && step.signal === 'criteria' && criteriaGate(task);
+    if (unmet) throw new Error(`${unmet} This step moves on by itself when every criterion is PASS with evidence (desk_criteria).`);
   }
   async assignTask({ specialistId, taskId, roomId = '', instructions = '', callerRunId = '', giverRunId = '', pick = false, wait = false }) {
     const agent = this.specialists.get(specialistId);
@@ -2834,34 +2838,54 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
       ...runOptions({ ...picked, provider }, this.store), ...(picked.model ? { modelPicked: true } : {}), ...(run.role === 'coordinator' && !roomTurn ? { prompt: growText(run.prompt, `${carried}${silent ? '' : `\n${prompt}`}`) } : {}), execution: 'headless' });
     void this.drain(); return this.run(runId);
   }
+  // listed: the project's own checks from .ax/project.yaml, unless the person set a test command.
+  testPlan(run) {
+    const saved = this.store.config().repositories.find(item => item.id === run.repositoryId), repository = effectiveRepository(saved);
+    const listed = saved?.testCommand ? [] : repository?.detected?.checks || [], chosen = repository?.testCommand || '';
+    let source = '';
+    if (saved?.testCommand) source = 'settings';
+    else if (listed.length) source = 'project.yaml';
+    else if (chosen) source = 'detected';
+    return { saved, listed, chosen, source };
+  }
+  async notTested(runId, run) {
+    const verification = { passed: false, result: 'NOT TESTED', exitCode: null, command: '', source: 'none', noTests: true, checks: [],
+      fingerprint: await fingerprint(run.worktree), filesChangedDuringTest: false, at: now() };
+    this.patchRun(runId, { verification }); this.store.event(runId, 'verification-result', verification, true);
+    const note = ['NOT TESTED: this project has no test command, so nothing ran and nothing counts as passed.',
+      'If it has tests, call desk_verify with command set to the command that runs them.',
+      'Otherwise say NOT TESTED in your report, and move the step with desk_step only once the person agrees to go on without tests.'].join(' ');
+    return { ...verification, note };
+  }
+  // named: a check from the project's own list, whose name goes into its evidence.
+  async runCheck(runId, run, check, { named, source }) {
+    const command = check.command.replaceAll('{port}', String(run.port));
+    this.store.event(runId, 'verification-started', { command, check: check.name }, true);
+    const env = { PORT: String(run.port), REX_BASE_COMMIT: run.baseCommit || '' };
+    const result = await shellCommand(command, { cwd: run.worktree, env, signal: this.live.get(runId)?.controller.signal,
+      onData: text => this.store.event(runId, 'test-output', { text }) }).done;
+    const ok = result.exitCode === 0 && !result.timedOut && !result.aborted;
+    const entry = { name: check.name, command, result: ok ? 'PASS' : 'FAIL', exitCode: result.exitCode,
+      ...(result.timedOut ? { timedOut: true } : {}), ...(result.aborted ? { aborted: true } : {}) };
+    const file = path.join(this.evidence.directory(runId), named ? `tests-${check.name}-${Date.now()}.txt` : `tests-${Date.now()}.txt`);
+    writeFileSync(file, `${JSON.stringify({ ...entry, source, at: now() }, null, 2)}\n\n${result.output}`);
+    const label = `${ok ? 'Passing' : 'Failing'} ${named ? check.name : 'test'} output`;
+    entry.evidenceId = this.evidence.attach(runId, file, label, 'text/plain', { result: ok ? 'passed' : 'failed' }).id;
+    return entry;
+  }
   async verify(runId, { command: proposed = '' } = {}) {
-    const run = this.run(runId), saved = this.store.config().repositories.find(item => item.id === run.repositoryId);
-    const repository = effectiveRepository(saved);
-    const listed = saved?.testCommand ? [] : repository?.detected?.checks || [];
-    let chosen = repository?.testCommand || '', source = saved?.testCommand ? 'settings' : listed.length ? 'project.yaml' : chosen ? 'detected' : '';
-    if (!chosen && !String(proposed).trim()) {
-      const verification = { passed: false, result: 'NOT TESTED', exitCode: null, command: '', source: 'none', noTests: true, checks: [], fingerprint: await fingerprint(run.worktree), filesChangedDuringTest: false, at: now() };
-      this.patchRun(runId, { verification }); this.store.event(runId, 'verification-result', verification, true);
-      return { ...verification, note: 'NOT TESTED: this project has no test command, so nothing ran and nothing counts as passed. If it has tests, call desk_verify with command set to the command that runs them. Otherwise say NOT TESTED in your report, and move the step with desk_step only once the person agrees to go on without tests.' };
-    }
-    if (!chosen) chosen = await this.approveTestCommand(runId, saved, String(proposed).trim()), source = 'approved';
-    const list = listed.length ? listed : [{ name: 'test', command: chosen }], checks = [];
+    const run = this.run(runId), plan = this.testPlan(run);
+    let { chosen, source } = plan;
+    if (!chosen && !String(proposed).trim()) return this.notTested(runId, run);
+    if (!chosen) chosen = await this.approveTestCommand(runId, plan.saved, String(proposed).trim()), source = 'approved';
+    const named = plan.listed.length > 0, list = named ? plan.listed : [{ name: 'test', command: chosen }], checks = [];
     const before = await fingerprint(run.worktree);
     let failed = null, exitCode = 0;
     for (const check of list) {
-      const command = check.command.replaceAll('{port}', String(run.port));
-      if (failed) { checks.push({ name: check.name, command, result: 'NOT TESTED', exitCode: null }); continue; }
-      this.store.event(runId, 'verification-started', { command, check: check.name }, true);
-      const result = await shellCommand(command, { cwd: run.worktree, env: { PORT: String(run.port), REX_BASE_COMMIT: run.baseCommit || '' }, signal: this.live.get(runId)?.controller.signal,
-        onData: text => this.store.event(runId, 'test-output', { text }) }).done;
-      const ok = result.exitCode === 0 && !result.timedOut && !result.aborted;
-      const entry = { name: check.name, command, result: ok ? 'PASS' : 'FAIL', exitCode: result.exitCode, ...(result.timedOut ? { timedOut: true } : {}), ...(result.aborted ? { aborted: true } : {}) };
-      checks.push(entry); exitCode = result.exitCode;
-      const what = listed.length ? check.name : 'test';
-      const file = path.join(this.evidence.directory(runId), listed.length ? `tests-${check.name}-${Date.now()}.txt` : `tests-${Date.now()}.txt`);
-      writeFileSync(file, `${JSON.stringify({ ...entry, source, at: now() }, null, 2)}\n\n${result.output}`);
-      entry.evidenceId = this.evidence.attach(runId, file, `${ok ? 'Passing' : 'Failing'} ${what} output`, 'text/plain', { result: ok ? 'passed' : 'failed' }).id;
-      if (!ok) failed = entry;
+      if (failed) { checks.push({ name: check.name, command: check.command.replaceAll('{port}', String(run.port)), result: 'NOT TESTED', exitCode: null }); continue; }
+      const entry = await this.runCheck(runId, run, check, { named, source });
+      checks.push(entry); exitCode = entry.exitCode;
+      if (entry.result !== 'PASS') failed = entry;
     }
     const after = await fingerprint(run.worktree), passed = !failed && before === after;
     const verification = { passed, result: passed ? 'PASS' : 'FAIL', exitCode, command: checks.map(check => check.command).join(' && '), source, checks,
@@ -2900,7 +2924,8 @@ ${feedbackText(answer)}` : declineNote(answer)}`] }); }
     await this.evidence.close(runId);
     const run = this.run(runId), current = await fingerprint(run.worktree);
     const task = this.store.get('task', run.taskId || this.stepTask(runId) || ''), unmet = criteriaGate(task);
-    const checks = { testsPassed: Boolean(run.verification?.passed && run.verification.fingerprint === current), currentFingerprint: current, ...(task?.criteria?.length ? { criteria: criteriaSummary(task.criteria) } : {}) };
+    const criteria = task?.criteria?.length ? { criteria: criteriaSummary(task.criteria) } : {};
+    const checks = { testsPassed: Boolean(run.verification?.passed && run.verification.fingerprint === current), currentFingerprint: current, ...criteria };
     const complete = checks.testsPassed && !unmet;
     const risk = await assessRisk(run, assessment, current);
     const report = this.evidence.report(runId, { summary, checks, risk });

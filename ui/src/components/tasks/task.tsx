@@ -7,7 +7,7 @@ import { markdown } from '../../lib/rich';
 import { stepText } from '../../lib/playbook';
 import { agentOnTask, agentsById, canWaitFor, holderOf, isLate, PRIORITIES, priorityWord, projectOf, STATUSES, statusWord, stepDots, taskName, taskNumber, workingNow } from '../../lib/tasks';
 import { patchTask, saveTask, useDeskAction } from '../../lib/task-actions';
-import type { Agent, Playbook, Snapshot, Task } from '../../lib/task-types';
+import type { Agent, Artifact, Criterion, Playbook, Snapshot, Task } from '../../lib/task-types';
 import { DayField, ICONS, MenuButton, useNarrow, type MenuRow } from '../controls';
 import { Picker } from '../picker';
 import { openProject } from '../playbook';
@@ -47,6 +47,39 @@ function Frame({ id, menu, details, box = null, children }: { id: string; menu: 
 }
 
 const criterionWord = (status: string) => ({ PASS: t('PASS'), FAIL: t('FAIL'), BLOCKED: t('BLOCKED') } as Record<string, string>)[status] || t('NOT TESTED');
+
+function CriterionProof({ item, artifacts }: { item: Criterion; artifacts: Artifact[] }) {
+  const found = (item.evidence || []).map(id => artifacts.find(artifact => artifact.id === id)).filter((artifact): artifact is Artifact => Boolean(artifact));
+  if (!found.length) return null;
+  return <small>{found.map(artifact => (
+    <a key={artifact.id} href={`/artifacts/${artifact.runId}/${encodeURIComponent(artifact.file)}`} target="_blank" rel="noopener noreferrer">{artifact.title || artifact.file}</a>
+  ))}</small>;
+}
+
+type Remover = (label: string, run: () => void) => ReactNode;
+function Criteria({ task, snap, save, x }: { task: Task; snap: Snapshot; save: (data: Record<string, unknown>) => Promise<void>; x: Remover }) {
+  const { refresh, say } = useDesk(), [text, setText] = useState(''), heading = useId();
+  const criteria = task.criteria || [], passed = criteria.filter(item => item.status === 'PASS').length;
+  const add = async (event: React.FormEvent) => {
+    event.preventDefault(); const typed = text.trim(); if (!typed) return;
+    setText(''); await saveTask(task.id, { criteria: [...criteria.map(item => item.text), typed] }).catch(error => { setText(typed); say((error as Error).message, true); }); await refresh();
+  };
+  const remove = (id: string) => void save({ criteria: criteria.filter(entry => entry.id !== id).map(entry => entry.text) });
+  const count = criteria.length ? <><span>{t`${passed} of ${criteria.length} PASS`}</span><progress value={passed} max={criteria.length} aria-label={t('Acceptance criteria')} /></> : null;
+  return (
+    <section className="lt-sec lt-criteria">
+      <h3 id={heading}>{t('Acceptance criteria')}{count}</h3>
+      <ul className="lt-check lt-crit">{criteria.map(item => (
+        <li key={item.id}><span className={`crit-st ${item.status.replace(' ', '-').toLowerCase()}`}>{criterionWord(item.status)}</span>
+          <div><span>{item.text}</span>{item.note ? <small>{item.note}</small> : null}<CriterionProof item={item} artifacts={snap.artifacts || []} /></div>
+          {x(t('Remove'), () => remove(item.id))}</li>
+      ))}<li><form onSubmit={event => void add(event)}><label>{ICONS.plus}
+        <input name="text" type="text" maxLength={300} placeholder={t('Add a criterion: how to tell it works…')} autoComplete="off" aria-labelledby={heading}
+          value={text} onChange={event => setText(event.target.value)} />
+      </label></form></li></ul>
+    </section>
+  );
+}
 
 const Prop = ({ label, mark = null, tone = '', children }: { label: string; mark?: ReactNode; tone?: string; children: ReactNode }) => <div className={`lt-prop ${tone}`}><span>{label}</span><div>{mark}{children}</div></div>;
 
@@ -144,8 +177,7 @@ function TrackerTask({ snap, task, book }: { snap: Snapshot; task: Task; book?: 
 type Extra = '' | 'pieces' | 'waits' | 'parent' | 'room';
 function LocalTask({ snap, task, book }: { snap: Snapshot; task: Task; book?: Playbook | null }) {
   const { open, refresh, say } = useDesk(), move = useLaneMove(), act = useDeskAction(), projects = useProjects();
-  const [step, setStep] = useState(''), [extra, setExtra] = useState<Extra>(''), [criterion, setCriterion] = useState(''), criteriaHeading = useId();
-  const criteria = task.criteria || [], passed = criteria.filter(item => item.status === 'PASS').length;
+  const [step, setStep] = useState(''), [extra, setExtra] = useState<Extra>('');
   const agents = snap.specialists || [], tasks = (snap.tasks || []).filter(item => item.local), list = task.checklist || [], ticked = list.filter(item => item.done).length;
   const parent = task.parentTaskId ? tasks.find(item => item.id === task.parentTaskId) : null;
   const blockers = (task.blockedBy || []).map(id => tasks.find(item => item.id === id)).filter((item): item is Task => Boolean(item));
@@ -170,10 +202,6 @@ function LocalTask({ snap, task, book }: { snap: Snapshot; task: Task; book?: Pl
   const addStep = async (event: React.FormEvent) => {
     event.preventDefault(); const text = step.trim(); if (!text) return;
     setStep(''); await saveTask(task.id, { checklist: [...list, { text, done: false }] }).catch(error => { setStep(text); say((error as Error).message, true); }); await refresh();
-  };
-  const addCriterion = async (event: React.FormEvent) => {
-    event.preventDefault(); const text = criterion.trim(); if (!text) return;
-    setCriterion(''); await saveTask(task.id, { criteria: [...criteria.map(item => item.text), text] }).catch(error => { setCriterion(text); say((error as Error).message, true); }); await refresh();
   };
   const comment = async (text: string, files: string[]) => {
     try { await api(`/local-tasks/${encodeURIComponent(task.id)}/comments`, { method: 'POST', data: { text: `${spokenText(text).text.trim()}${attachmentText(files)}`.trim() } }); await refresh(); return true; } catch (error) { say((error as Error).message, true); return false; }
@@ -217,15 +245,7 @@ function LocalTask({ snap, task, book }: { snap: Snapshot; task: Task; book?: Pl
       {extra === 'room' ? <Assign snap={snap} task={task} done={() => setExtra('')} /> : null}
       {inline}
       <Words id="lt-desc" className="lt-text" label={t('Description')} placeholder={t('Say what needs doing, and how to tell it is done.')} value={task.description || ''} onSave={value => void save({ description: value })} />
-      <section className="lt-sec lt-criteria">
-        <h3 id={criteriaHeading}>{t('Acceptance criteria')}{criteria.length ? <><span>{t`${passed} of ${criteria.length} PASS`}</span><progress value={passed} max={criteria.length} aria-label={t('Acceptance criteria')} /></> : null}</h3>
-        <ul className="lt-check lt-crit">{criteria.map(item => (
-          <li key={item.id}><span className={`crit-st ${item.status.replace(' ', '-').toLowerCase()}`}>{criterionWord(item.status)}</span>
-            <div><span>{item.text}</span>{item.note ? <small>{item.note}</small> : null}
-              {(item.evidence || []).length ? <small>{(item.evidence || []).map(id => (snap.artifacts || []).find(artifact => artifact.id === id)).filter(Boolean).map(artifact => <a key={artifact!.id} href={`/artifacts/${artifact!.runId}/${encodeURIComponent(artifact!.file)}`} target="_blank" rel="noopener noreferrer">{artifact!.title || artifact!.file}</a>)}</small> : null}</div>
-            {x(t('Remove'), () => void save({ criteria: criteria.filter(entry => entry.id !== item.id).map(entry => entry.text) }))}</li>
-        ))}<li><form onSubmit={event => void addCriterion(event)}><label>{ICONS.plus}<input name="text" type="text" maxLength={300} placeholder={t('Add a criterion: how to tell it works…')} autoComplete="off" aria-labelledby={criteriaHeading} value={criterion} onChange={event => setCriterion(event.target.value)} /></label></form></li></ul>
-      </section>
+      <Criteria task={task} snap={snap} save={save} x={x} />
       <section className="lt-sec">
         {list.length ? <h3>{t('Checklist')}<span>{t`${ticked} of ${list.length}`}</span><progress value={ticked} max={list.length} aria-label={t('Checklist')} /></h3> : null}
         <ul className="lt-check">{list.map((item, index) => (

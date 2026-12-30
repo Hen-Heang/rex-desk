@@ -21,7 +21,9 @@ const tryGit = (...parts) => { try { return git(...parts); } catch { return null
 const lines = text => (text || '').split('\n').map(line => line.trim()).filter(Boolean);
 const say = text => console.log(text);
 const stop = (text, code = 1) => { console.error(`\n✖ ${text}`); process.exit(code); };
-const run = (command, parts, shell = false) => spawnSync(command, parts, { cwd: root, stdio: 'inherit', shell }).status === 0;
+const run = (command, parts) => spawnSync(command, parts, { cwd: root, stdio: 'inherit' }).status === 0;
+// On Windows npm is a .cmd file, which starts only through a shell.
+const onWindows = process.platform === 'win32';
 const merging = () => existsSync(path.join(root, git('rev-parse', '--git-dir'), 'MERGE_HEAD'));
 const unmerged = () => lines(tryGit('diff', '--name-only', '--diff-filter=U'));
 
@@ -56,7 +58,8 @@ function merge() {
   const left = unmerged();
   if (left.length) {
     say(`\nThese files need your choice (both sides changed the same lines):\n${left.map(file => `  ${file}`).join('\n')}`);
-    stop(`Fix each <<<<<<< block, keeping your fork's change and the owner's where both are wanted, then run:\n  node scripts/sync-upstream.mjs --continue${flag('push') ? ' --push' : ''}${flag('watch') ? ' --watch' : ''}\nTo give up instead: git merge --abort`);
+    const again = `node scripts/sync-upstream.mjs --continue${flag('push') ? ' --push' : ''}${flag('watch') ? ' --watch' : ''}`;
+    stop(`Fix each <<<<<<< block, keeping your fork's change and the owner's where both are wanted, then run:\n  ${again}\nTo give up instead: git merge --abort`);
   }
   if (merging()) git('commit', '--no-edit', '--quiet');
   return before;
@@ -83,7 +86,7 @@ function check(before) {
   const tests = [...new Set([...always, ...touched, ...forkOwn])].filter(file => existsSync(path.join(root, file)));
   const results = [];
   results.push(['design check', run(process.execPath, ['scripts/design-check.mjs'])]);
-  if (flag('full')) results.push(['npm test', run('npm', ['test'], true)]);
+  if (flag('full')) results.push(['npm test', spawnSync('npm', ['test'], { cwd: root, stdio: 'inherit', shell: true }).status === 0]);
   else {
     say(`\nRunning ${tests.length} test files (the merge's, the fork's own, map and translations)…`);
     results.push([`${tests.length} test files`, run(process.execPath, ['--import', './test/setup-tmp.js', '--test', '--test-timeout=600000', '--test-force-exit', ...tests])]);
@@ -103,11 +106,12 @@ function push() {
   say('Waiting for CI on GitHub…');
   let id = '';
   for (let tries = 0; tries < 20 && !id; tries++) {
-    id = (spawnSync('gh', ['run', 'list', '--branch', branch, '--workflow', 'CI', '--commit', sha, '--limit', '1', '--json', 'databaseId', '--jq', '.[0].databaseId'], { cwd: root, encoding: 'utf8', shell: process.platform === 'win32' }).stdout || '').trim();
+    const asked = ['run', 'list', '--branch', branch, '--workflow', 'CI', '--commit', sha, '--limit', '1', '--json', 'databaseId', '--jq', '.[0].databaseId'];
+    id = (spawnSync('gh', asked, { cwd: root, encoding: 'utf8', shell: onWindows }).stdout || '').trim();
     if (!id) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 6000);
   }
   if (!id) stop('No CI run showed up for this commit. Look in the Actions tab on GitHub.');
-  const green = run('gh', ['run', 'watch', id, '--exit-status', '--interval', '30'], process.platform === 'win32');
+  const green = spawnSync('gh', ['run', 'watch', id, '--exit-status', '--interval', '30'], { cwd: root, stdio: 'inherit', shell: onWindows }).status === 0;
   if (!green) stop(`CI failed: gh run view ${id} --log-failed`);
   say(`\n✔ CI is green on ${branch}. Ready for master when you say so: git push origin ${branch}:master`);
 }

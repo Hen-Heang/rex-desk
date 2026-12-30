@@ -27,7 +27,10 @@ async function setup(name, files = {}) {
   store.put('run', 'run-v', { id: 'run-v', role: 'worker', taskId: 'task-1', repositoryId: 'repo', worktree: original, port: 1, state: 'running', createdAt: now() });
   return { store, desk: new Desk(store, { root: temporary(`${name}-root`), runnerFactory: idle }) };
 }
-const yaml = commands => `schemaVersion: 1\nproject:\n  name: fixture\ncommands:\n# a comment at the margin\n${Object.entries(commands).map(([key, value]) => `  ${key}: ${value}`).join('\n')}\ntools:\n  codebase:\n    enabled: true\n`;
+const yaml = commands => {
+  const lines = Object.entries(commands).map(([key, value]) => `  ${key}: ${value}`).join('\n');
+  return `schemaVersion: 1\nproject:\n  name: fixture\ncommands:\n# a comment at the margin\n${lines}\ntools:\n  codebase:\n    enabled: true\n`;
+};
 
 test('a project with no test command is NOT TESTED, never passed, and finish does not call it ready', async () => {
   const { store, desk } = await setup('no-tests');
@@ -45,9 +48,10 @@ test('.ax/project.yaml checks run one by one, each with its own evidence, and a 
   const { store, desk } = await setup('ax-fail', { '.ax/project.yaml': yaml({ build: exit(0), lint: exit(0), test: exit(3), typecheck: exit(0), security: 'npm audit' }) });
   const result = await desk.verify('run-v');
   assert.equal(result.passed, false); assert.equal(result.result, 'FAIL'); assert.equal(result.source, 'project.yaml');
-  assert.deepEqual(result.checks.map(check => [check.name, check.result]), [['build', 'PASS'], ['lint', 'PASS'], ['typecheck', 'PASS'], ['test', 'FAIL']], 'security is not a check, and the order is the pipeline order');
+  const order = [['build', 'PASS'], ['lint', 'PASS'], ['typecheck', 'PASS'], ['test', 'FAIL']];
+  assert.deepEqual(result.checks.map(check => [check.name, check.result]), order, 'security is not a check, and the order is the pipeline order');
   assert.equal(result.exitCode, 3);
-  const evidence = store.list('artifact').filter(item => item.runId === 'run-v').map(item => item.title).sort();
+  const evidence = store.list('artifact').filter(item => item.runId === 'run-v').map(item => item.title).sort((a, b) => a.localeCompare(b));
   assert.deepEqual(evidence, ['Failing test output', 'Passing build output', 'Passing lint output', 'Passing typecheck output']);
   store.close();
 });
@@ -92,7 +96,8 @@ test('desk_set_playbook keeps each step\'s signal: given, or kept from the step 
   const [here, there] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(there), client.connect(here)]);
   const set = input => client.callTool({ name: 'desk_run', arguments: { use: 'desk_set_playbook', input } });
-  const answer = await set({ project: 'app', steps: [{ name: 'Plan' }, { name: 'Build', signal: 'tests' }, { name: 'Review', owner: 'reviewer', signal: 'review' }, { name: 'Ship', signal: 'publish' }] });
+  const steps = [{ name: 'Plan' }, { name: 'Build', signal: 'tests' }, { name: 'Review', owner: 'reviewer', signal: 'review' }, { name: 'Ship', signal: 'publish' }];
+  const answer = await set({ project: 'app', steps });
   assert.notEqual(answer.isError, true, JSON.stringify(answer.content));
   const saved = memory.playbook('app');
   assert.deepEqual(saved.steps.map(step => step.signal), ['owner', 'tests', 'review', 'publish']);

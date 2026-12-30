@@ -680,7 +680,8 @@ export class TursoSync {
   restoreProject() {
     if (!this.keeps) return { sent: 0 };
     let sent = 0;
-    this.store.transaction(() => { for (const kind of TursoSync.PROJECT_KINDS) for (const item of this.store.list(kind)) if (!this.store.isPrivate(kind, item)) { this.record(kind, item.id, item); sent += 1; } });
+    const send = (kind, item) => { if (this.store.isPrivate(kind, item)) return; this.record(kind, item.id, item); sent += 1; };
+    this.store.transaction(() => { for (const kind of TursoSync.PROJECT_KINDS) for (const item of this.store.list(kind)) send(kind, item); });
     this.schedule(); void this.files.run?.(); return { sent };
   }
   agentRuns(agentId) {

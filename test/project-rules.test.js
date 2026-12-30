@@ -84,17 +84,19 @@ test('a project kept out of the cloud also keeps its tasks, rooms, room messages
     for (const name of ['projects/shop.md', 'projects/web.md', 'projects/index.md', 'playbooks/shop.json', 'playbooks/shop--feature.json', 'playbooks/web.json', 'scan.json']) {
       mkdirSync(path.dirname(path.join(memory, name)), { recursive: true }); writeFileSync(path.join(memory, name), `# ${name}\n\nReal notes.\n`);
     }
-    const uploads = () => files.walk().map(item => item.key).filter(key => /^memory\/(projects|playbooks|scan)/.test(key)).sort();
+    const uploads = () => files.walk().map(item => item.key).filter(key => /^memory\/(projects|playbooks|scan)/.test(key)).sort((a, b) => a.localeCompare(b));
     assert.equal(uploads().length, 7, 'before the rule, every project page is backed up');
 
     writes.length = 0;
     desk.projectRules.set('shop', { noCloud: true });
-    const deleted = writes.filter(item => /^DELETE FROM rex_records/.test(item.sql)).map(item => `${item.args[1]}/${item.args[2]}`).sort();
-    assert.deepEqual(deleted.filter(item => /^(task|room|roommsg)\//.test(item)), ['room/room-shop', 'roommsg/m-shop', 'task/t-lane', 'task/t-shop'], 'what was uploaded before is deleted, and nothing else');
-    assert.deepEqual(deleted.filter(item => /^run\//.test(item)), ['run/r-shop-room'], 'another agent\'s turn in the kept room is deleted too, its other rooms are not');
-    assert.ok(writes.some(item => /^DELETE FROM rex_events/.test(item.sql) && item.args[1] === 'r-shop-room'));
-    const goneFiles = writes.filter(item => /^DELETE FROM rex_files/.test(item.sql)).map(item => item.args[1]);
-    assert.ok(['memory/projects/index.md', 'memory/scan.json', 'data/artifacts/r-shop-room/%'].every(file => goneFiles.includes(file)), 'the lists that name every project and the kept room\'s evidence leave at once; its own pages leave with its notes');
+    const deleted = writes.filter(item => item.sql.startsWith('DELETE FROM rex_records')).map(item => `${item.args[1]}/${item.args[2]}`).sort();
+    const before = ['room/room-shop', 'roommsg/m-shop', 'task/t-lane', 'task/t-shop'];
+    assert.deepEqual(deleted.filter(item => /^(task|room|roommsg)\//.test(item)), before, 'what was uploaded before is deleted, and nothing else');
+    assert.deepEqual(deleted.filter(item => item.startsWith('run/')), ['run/r-shop-room'], 'another agent\'s turn in the kept room is deleted too, its other rooms are not');
+    assert.ok(writes.some(item => item.sql.startsWith('DELETE FROM rex_events') && item.args[1] === 'r-shop-room'));
+    const goneFiles = writes.filter(item => item.sql.startsWith('DELETE FROM rex_files')).map(item => item.args[1]);
+    const leaveAtOnce = ['memory/projects/index.md', 'memory/scan.json', 'data/artifacts/r-shop-room/%'];
+    assert.ok(leaveAtOnce.every(file => goneFiles.includes(file)), 'the lists that name every project and the kept room\'s evidence leave at once; its own pages leave with its notes');
     assert.deepEqual(uploads(), ['memory/playbooks/web.json', 'memory/projects/web.md'], 'its page and playbooks stay here, and so do the lists that name every project');
 
     writes.length = 0;
@@ -106,16 +108,16 @@ test('a project kept out of the cloud also keeps its tasks, rooms, room messages
     store.put('run', 'r-shop-room', { ...store.get('run', 'r-shop-room'), state: 'running' });
     store.event('r-shop-room', 'agent-text', { text: 'more internal detail, read back' }, true);
     assert.equal(wrote(writes, 'run'), 0, 'an ordinary agent\'s turn in the kept room stays here');
-    assert.ok(!writes.some(item => /^INSERT INTO rex_events/.test(item.sql) && item.args.includes('r-shop-room')), 'and so do its replies');
+    assert.ok(!writes.some(item => item.sql.startsWith('INSERT INTO rex_events') && item.args.includes('r-shop-room')), 'and so do its replies');
 
     writes.length = 0;
     desk.projectRules.sweep();
-    assert.equal(writes.filter(item => /^DELETE/.test(item.sql)).length, 0, 'it is cleaned once, not on every sweep');
+    assert.equal(writes.filter(item => item.sql.startsWith('DELETE')).length, 0, 'it is cleaned once, not on every sweep');
 
     writes.length = 0;
     desk.projectRules.set('shop', { noCloud: false });
     assert.ok(wrote(writes, 'task') >= 2 && wrote(writes, 'room') >= 1 && wrote(writes, 'roommsg') >= 2, 'turned off: its tasks, rooms and messages go back up');
-    assert.ok(writes.some(item => /^INSERT INTO rex_records/.test(item.sql) && item.args[1] === 'run' && item.args[2] === 'r-shop-room'), 'and the room turns too');
+    assert.ok(writes.some(item => item.sql.startsWith('INSERT INTO rex_records') && item.args[1] === 'run' && item.args[2] === 'r-shop-room'), 'and the room turns too');
     assert.equal(uploads().length, 7, 'and its pages are backed up again');
   } finally { await close(); }
 });

@@ -311,10 +311,23 @@ export function createMcp(desk, scope) {
     { runId, back: z.boolean().default(false).describe('Owner move only: true to send the task back to the step before this one, false to move it forward.'), note: z.string().max(300).optional().describe('One short line on why, kept in the move history.'),
       verdict: z.enum(['approved', 'changes']).optional().describe('Reviewer only, on a Review step: "approved" moves it on, "changes" sends it back to the build step as round 2.'), commit: z.string().max(120).optional().describe('The commit or version the verdict covers, so a later change is not read as already approved.'), task: z.string().optional().describe('Manager or Rex Agent only, with verdict: the task (like L895) whose review a reviewer that is not a Rex Desk agent (a qa-reviewer subagent) gave; name it and what it said in note.') },
     input => input.verdict ? desk.reviewVerdict(resolveRun(input.runId), { result: input.verdict, note: input.note || '', commit: input.commit || '', taskId: input.task || '' }) : desk.stepByOwner(resolveRun(input.runId), input));
-  tool('desk_criteria', 'Read, set or mark a task\'s acceptance criteria. Each is NOT TESTED, PASS, FAIL or BLOCKED. PASS needs the evidenceId of real proof from desk_share_evidence or desk_verify; FAIL and BLOCKED need a note. A criterion never marked stays NOT TESTED, which is never PASS. While any is not PASS the task is not ready and an agent cannot mark it done; when the last one becomes PASS, a playbook step with the criteria signal moves on.',
-    { runId, taskId: z.string().optional().describe('Task id or number. Defaults to the task you have in hand.'), set: z.array(z.string().min(3).max(300)).max(20).optional().describe('The whole list of criteria. One kept word for word keeps its status; a new or reworded one starts at NOT TESTED.'),
-      mark: z.object({ id: z.string().describe('Criterion id, like c1.'), status: z.enum(CRITERION_STATUSES), evidence: z.array(z.string()).max(10).optional().describe('evidenceId values; required for PASS.'), note: z.string().max(500).optional().describe('What you saw; required for FAIL and BLOCKED.') }).optional() },
-    input => criteriaAction(desk, resolveRun(input.runId), input));
+  const criteriaHelp = [
+    'Read, set or mark a task\'s acceptance criteria. Each is NOT TESTED, PASS, FAIL or BLOCKED.',
+    'PASS needs the evidenceId of real proof from desk_share_evidence or desk_verify; FAIL and BLOCKED need a note.',
+    'A criterion never marked stays NOT TESTED, which is never PASS.',
+    'While any is not PASS the task is not ready and an agent cannot mark it done; when the last one becomes PASS, a playbook step with the criteria signal moves on.',
+  ].join(' ');
+  const criterionMark = z.object({
+    id: z.string().describe('Criterion id, like c1.'), status: z.enum(CRITERION_STATUSES),
+    evidence: z.array(z.string()).max(10).optional().describe('evidenceId values; required for PASS.'),
+    note: z.string().max(500).optional().describe('What you saw; required for FAIL and BLOCKED.'),
+  });
+  tool('desk_criteria', criteriaHelp,
+    { runId, taskId: z.string().optional().describe('Task id or number. Defaults to the task you have in hand.'),
+      set: z.array(z.string().min(3).max(300)).max(20).optional()
+        .describe('The whole list of criteria. One kept word for word keeps its status; a new or reworded one starts at NOT TESTED.'),
+      mark: criterionMark.optional() },
+    input => criteriaAction(desk, resolveRun(input.runId), input, text => findAnyTask(desk.store, text)));
   tool('desk_monitor', 'Main agent only: what uses this computer\'s memory right now: Rex Desk agents working, previews, test browsers, things left behind, Claude Code opened outside Rex Desk, and the biggest other programs, each with its pid, size and whether it is busy.', {}, async () => { desk.authorize(scope, null, { coordinator: true }); return { text: await desk.monitor.summary() }; }, true);
   tool('desk_free_memory', 'Main agent only: free memory nobody uses: previews and test browsers of runs that are not working, leftover tool servers and old Rex Desk servers. Never stops a working agent or anything the person opened.', {}, async () => { desk.authorize(scope, null, { coordinator: true }); return desk.monitor.clean({ reason: 'Rex Agent freed memory' }); });
   tool('desk_end_process', 'Main agent only: end one process from desk_monitor by its pid. A Rex Desk agent is stopped. Claude Code opened outside Rex Desk is ended only after the person approves it here.',

@@ -23,7 +23,8 @@ async function setup(name) {
   writeFileSync(path.join(original, '.ax-free'), 'fixture\n');
   await git(original, ['add', '.']); await git(original, ['commit', '-m', 'Initial test fixture']);
   const store = new Store(temporary(`${name}-store`));
-  store.saveConfig({ ...defaults, autonomy: false, repositories: [{ id: 'repo', name: 'app', path: original, baseBranch: 'develop', targetBranch: 'develop', testCommand: 'node -e "process.exit(0)"' }] });
+  const repository = { id: 'repo', name: 'app', path: original, baseBranch: 'develop', targetBranch: 'develop', testCommand: 'node -e "process.exit(0)"' };
+  store.saveConfig({ ...defaults, autonomy: false, repositories: [repository] });
   const desk = new Desk(store, { root: temporary(`${name}-root`), memoryDirectory: temporary(`${name}-memory`), runnerFactory: idle });
   desk.memory.scan({ roots: [root] });
   desk.memory.setPlaybook('app', STEPS);
@@ -38,7 +39,7 @@ async function setup(name) {
   const call = async input => {
     const answer = await client.callTool({ name: 'desk_run', arguments: { use: 'desk_criteria', input } });
     const text = answer.content?.[0]?.text || '';
-    if (answer.isError) { let message = text; try { message = JSON.parse(text).error || text; } catch {} throw new Error(message); }
+    if (answer.isError) { let message = text; try { message = JSON.parse(text).error || text; } catch { /* not JSON: the text itself is the message */ } throw new Error(message); }
     try { return JSON.parse(text); } catch { return text; }
   };
   const evidence = (result = 'passed') => desk.evidence.attach('run-v', 'proof.txt', 'Proof', 'text/plain', { taskId: task.id, result }).id;

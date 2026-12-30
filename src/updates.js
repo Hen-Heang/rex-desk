@@ -25,6 +25,8 @@ export const ownKeys = ['MCowBQYDK2VwAyEAbHzX8L+Ep0Bh7opyOTDy5PggZS6SiLz+hTDcbsT
 ${key}
 -----END PUBLIC KEY-----`));
 export const ownManifestUrl = 'https://github.com/Hen-Heang/rex-desk/releases/download/desktop-updates/latest.json';
+const ownBuildHere = () => process.env.REX_DESK_OWN_BUILD === '1' && !process.env.REX_UPDATE_MANIFEST;
+const keysFor = ownBuild => (ownBuild ? ownKeys : releaseKeys);
 // Each system has its own file, so it gets a version as soon as that system's build is out. latest.json is for older apps.
 export const updateFiles = { 'win32-x64': 'latest-windows.json', 'darwin-arm64': 'latest-macos.json', 'linux-x64': 'latest-linux.json' };
 const manifestUrls = platform => process.env.REX_UPDATE_MANIFEST ? [process.env.REX_UPDATE_MANIFEST] : [updateFiles[platform], 'latest.json'].map(name => `${downloadsUrl}/${process.env.REX_UPDATE_CHANNEL || 'stable'}/${name}`);
@@ -82,14 +84,15 @@ nohup "$APP" >/dev/null 2>&1 &
 }
 
 export class Updates {
-  constructor(dataDirectory, { ownBuild = process.env.REX_DESK_OWN_BUILD === '1' && !process.env.REX_UPDATE_MANIFEST, fetcher = fetch, version = process.env.REX_DESK_VERSION, executable = process.env.REX_DESK_EXE, key = ownBuild ? ownKeys : releaseKeys, platform = `${process.platform}-${process.arch}`, appImage = appImageOf(), msi = fromMsi } = {}) {
+  constructor(dataDirectory, { ownBuild = ownBuildHere(), fetcher = fetch, version = process.env.REX_DESK_VERSION, executable = process.env.REX_DESK_EXE, key = keysFor(ownBuild), platform = `${process.platform}-${process.arch}`, appImage = appImageOf(), msi = fromMsi } = {}) {
     // On Linux only an AppImage updates itself, and the file to swap is the AppImage, not the program inside its mount.
     if (platform.startsWith('linux')) { executable = appImage || ''; if (!appImage) platform = `${platform}-deb`; }
     if (platform.startsWith('win32') && executable && msi(executable)) platform = `${platform}-msi`;
-    Object.assign(this, { fetcher, version, executable, key, platform, manifestUrls: ownBuild ? () => [ownManifestUrl] : () => manifestUrls(this.platform), directory: path.join(dataDirectory, 'updates') });
+    Object.assign(this, { fetcher, version, executable, key, platform, ownBuild, directory: path.join(dataDirectory, 'updates') });
     this.state = { supported: Boolean(version && executable && updaters[platform]), current: version || '', checkedAt: '', available: null, ready: false, error: '', installFailed: null };
     this.state.installFailed = this.lastInstall();
   }
+  manifestUrls() { return this.ownBuild ? [ownManifestUrl] : manifestUrls(this.platform); }
   lastInstall() {
     if (!this.state.supported) return null;
     const settingsFile = path.join(this.directory, 'install-update.json');

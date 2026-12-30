@@ -449,9 +449,10 @@ test('mac: an app opened from its disk image or a translocated copy is told to m
 
 test('the fork\'s own build asks only the fork\'s GitHub release and refuses an installer not signed with the fork\'s key', async () => {
   const asked = [], other = generateKeyPairSync('ed25519'), bytes = Buffer.from('upstream installer');
-  const manifest = { version: '0.2.0', platforms: { 'win32-x64': { url: 'https://example.test/Rex-Desk_0.2.0_x64-setup.exe', sha256: createHash('sha256').update(bytes).digest('hex'), signature: sign(null, bytes, other.privateKey).toString('base64') } } };
-  const fetcher = async url => { asked.push(String(url)); return String(url).endsWith('latest.json') ? new Response(JSON.stringify(manifest)) : new Response(bytes); };
-  const own = new Updates(temporary('own-build'), { ownBuild: true, version: '0.1.0', executable: 'C:/Rex Desk/rex-desk.exe', platform: 'win32-x64', fetcher });
+  const signed = { sha256: createHash('sha256').update(bytes).digest('hex'), signature: sign(null, bytes, other.privateKey).toString('base64') };
+  const upstreamManifest = { version: '0.2.0', platforms: { 'win32-x64': { url: 'https://example.test/Rex-Desk_0.2.0_x64-setup.exe', ...signed } } };
+  const serve = async url => { asked.push(String(url)); return String(url).endsWith('latest.json') ? new Response(JSON.stringify(upstreamManifest)) : new Response(bytes); };
+  const own = new Updates(temporary('own-build'), { ownBuild: true, version: '0.1.0', executable: 'C:/Rex Desk/rex-desk.exe', platform: 'win32-x64', fetcher: serve });
   assert.equal(own.status().supported, true);
   const status = await own.check();
   assert.equal(asked[0], ownManifestUrl);
