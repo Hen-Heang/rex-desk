@@ -2,9 +2,12 @@
 
 Run only the files your change touches. GitHub CI runs everything on every push to `dev`, `release`, `hotfix`, and `master`.
 
+There a test file that failed runs once more by itself (`test/twice.mjs`, at most four files). Red twice stays red. A test that needed the second try stands in the summary of the run under "Needed a second try": repair it, it is hasty or has found a fault that shows only sometimes.
+
 | To run | Command |
 |---|---|
 | One or more test files | `npm run test:one -- test/team.test.js test/waits.test.js` |
+| The browser tests of your change, twice on a slowed page: before you hand in | `npm run test:slow` |
 | One test by name | `npm run test:one -- --test-name-pattern="part of the name" test/team.test.js` |
 | Which tests a change can break | `node lint/tests-for.mjs <from>..<to>` (nothing behind it: what is not committed yet) |
 | Lint | `npm run lint`, or `npm run lint -- src/team.js` for one file (rules: [CODE-RULES.md](CODE-RULES.md)) |
